@@ -737,7 +737,7 @@ class InputProcessor:
             torch.tensor(position_ids_f.shape, device=position_ids_f.device, dtype=torch.int32),
         ])
 
-        max_length = cu_seqlens.diff().max()  # position_ids_f.max() + 1
+        max_length = int(cu_seqlens.diff().max())  # host int for CSA2 THD attention
         if 'megatron.core' in sys.modules:
             from megatron.core.packed_seq_params import PackedSeqParams as _PackedSeqParams
         else:

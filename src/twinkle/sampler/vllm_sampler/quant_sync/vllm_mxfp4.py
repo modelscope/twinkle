@@ -14,17 +14,33 @@ _MXFP4_SF_BLOCK = 32
 _MXFP4_LIVE_ATTR = '_swift_mxfp4_live_params'
 
 
-def is_deepseek_v4_model(model) -> bool:
-    """Whether ``model`` is a DeepSeek-V4, checked through the usual config chain."""
+DEEPSEEK_V4_FAMILY_MODEL_TYPES = frozenset({
+    'deepseek_v4', 'deepseek_v4_text', 'deepseek_v41', 'deepseek_v41_text'
+})
+
+
+def model_family_type(model) -> Optional[str]:
+    """The DeepSeek model_type on ``model``'s config chain, or None if absent."""
     if model is None:
-        return False
+        return None
+    config = getattr(model, 'config', None)
+    for obj in (model, config, getattr(config, 'hf_config', None), getattr(model, 'hf_config', None)):
+        model_type = getattr(obj, 'model_type', None)
+        if model_type:
+            return model_type
+    text_config = getattr(config, 'text_config', None)
+    return getattr(text_config, 'model_type', None)
 
-    for obj in (model, getattr(model, 'config', None), getattr(model, 'hf_config', None)):
-        if obj is not None and getattr(obj, 'model_type', None) is not None:
-            return obj.model_type == 'deepseek_v4'
 
-    text_config = getattr(getattr(model, 'config', None), 'text_config', None)
-    return getattr(text_config, 'model_type', None) == 'deepseek_v4'
+def is_deepseek_v41_model(model) -> bool:
+    """Whether ``model`` is a DeepSeek-V4.1 (composite or text) model."""
+    model_type = model_family_type(model)
+    return model_type in ('deepseek_v41', 'deepseek_v41_text')
+
+
+def is_deepseek_v4_model(model) -> bool:
+    """Whether ``model`` is a DeepSeek-V4 family model (V4 or V4.1)."""
+    return model_family_type(model) in DEEPSEEK_V4_FAMILY_MODEL_TYPES
 
 
 def iter_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]]) -> Iterable[Tuple[str, torch.Tensor]]:

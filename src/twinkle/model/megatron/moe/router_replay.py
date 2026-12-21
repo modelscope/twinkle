@@ -332,6 +332,56 @@ corrupt an MoE policy's importance ratio."""
         return all_layer
 
     @staticmethod
+    def _hybrid_routing_slots(tf_config: Any, num_layers: int, routed_layers: int) -> Optional[List[Optional[int]]]:
+        """Map sampler routing rows to physical hybrid layer slots, or ``None`` if not hybrid.
+
+        Handles both sampler conventions: one row per MoE layer (matched to the pattern's
+        ``E`` slots in order), and one row per logical block (matched to its FFN sublayer,
+        dropping dense ``-`` blocks). Returns ``None`` when the pattern does not describe a
+        mapping for this shape, so the caller keeps its existing pass-through/error path.
+        """
+        raw_pattern = getattr(tf_config, 'hybrid_layer_pattern', None)
+        pattern = str(raw_pattern).split('/')[0].replace('|', '') if raw_pattern else ''
+        if len(pattern) != num_layers or routed_layers <= 0:
+            return None
+        moe_slots = [index for index, symbol in enumerate(pattern) if symbol == 'E']
+        if len(moe_slots) == routed_layers:
+            return list(moe_slots)
+        # Two-sublayer hybrid stacks (DeepSeek-V4.1/GLM5): logical block i is
+        # (attention symbol, FFN symbol), where the FFN slot is 2*i+1 ('E' or '-' dense).
+        if num_layers == 2 * routed_layers:
+            slots: List[Optional[int]] = []
+            for block in range(routed_layers):
+                attn, ffn = pattern[2 * block], pattern[2 * block + 1]
+                if ffn not in ('-', 'E') or attn in ('-', 'E'):
+                    return None
+                slots.append(2 * block + 1 if ffn == 'E' else None)
+            if not any(slot is not None for slot in slots):
+                return None
+            return slots
+        return None
+
+    @staticmethod
+    def _expand_hybrid_routing_layers(routed: torch.Tensor, tf_config: Any, num_layers: int) -> torch.Tensor:
+        """Map per-HF-layer routing rows onto a hybrid stack's physical layer slots.
+
+        A hybrid stack (e.g. DeepSeek-V4.1's ``DE`` pattern) splits each HF layer into an
+        attention-only layer and an MLP/MoE layer, so the sampler exports one routing row per
+        logical HF layer while ``tf_config.num_layers`` counts both halves.  Place each logical
+        row on its MoE (``E``) slot and leave the other slots zero-filled.
+        """
+        slots = RouterReplay._hybrid_routing_slots(tf_config, num_layers, routed.shape[0])
+        if slots is None:
+            return routed
+        # Sampler payloads may be uint16 (e.g. 384 experts), which torch cannot index-assign;
+        # the caller casts targets to int64 anyway, so build the expanded tensor in int64.
+        expanded = torch.zeros((num_layers, *routed.shape[1:]), dtype=torch.int64, device=routed.device)
+        for logical, slot in enumerate(slots):
+            if slot is not None:
+                expanded[slot] = routed[logical].to(torch.int64)
+        return expanded
+
+    @staticmethod
     def set_router_replay_data(routed_experts: torch.Tensor | None,
                                model: Any,
                                packed_seq_params: Any = None,
@@ -356,6 +406,9 @@ corrupt an MoE policy's importance ratio."""
                                                          3).flatten(0, 1).transpose(0,
                                                                                     1).to(Platform.get_local_device())
         num_layers = tf_config.num_layers
+        if layers_topk_idx_reshape.shape[0] != num_layers:
+            layers_topk_idx_reshape = RouterReplay._expand_hybrid_routing_layers(layers_topk_idx_reshape,
+                                                                                tf_config, num_layers)
         if layers_topk_idx_reshape.shape[0] != num_layers:
             raise RuntimeError(
                 f'router replay expects an all-layer routing tensor with {num_layers} layer rows (the model\'s '

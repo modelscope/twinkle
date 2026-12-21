@@ -591,7 +591,9 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
                     'base_sync_done': base_sync_done,
                     'peft_config': peft_config
                 })
-            if not base_sync_done:
+            if base_sync_done and peft_config:
+                await self.engine.refresh_synced_lora()
+            elif not base_sync_done:
                 self.engine.invalidate_synced_lora()
 
         self._run_in_loop(receive())

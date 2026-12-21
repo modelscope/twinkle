@@ -17,8 +17,16 @@ def _config_attr(hf_config: Any, name: str) -> Any:
     return getattr(hf_config, name, None)
 
 
-def _quant_method(hf_config: Any) -> Optional[str]:
+def _quantization_config(hf_config: Any) -> Any:
     quant_config = _config_attr(hf_config, 'quantization_config')
+    if quant_config is None:
+        text_config = _config_attr(hf_config, 'text_config')
+        quant_config = _config_attr(text_config, 'quantization_config')
+    return quant_config
+
+
+def _quant_method(hf_config: Any) -> Optional[str]:
+    quant_config = _quantization_config(hf_config)
     if quant_config is None:
         return None
     if isinstance(quant_config, dict):
@@ -26,9 +34,28 @@ def _quant_method(hf_config: Any) -> Optional[str]:
     return getattr(quant_config, 'quant_method', None)
 
 
-def _targets_routed_experts(target_modules: Any) -> bool:
-    """Whether the adapter's target set covers routed-expert linears; ``all-linear`` (and None,
-    the default) adapts everything including the experts."""
+def _is_deepseek_v4_family(hf_config: Any, model_type: Optional[str]) -> bool:
+    types = {'deepseek_v4', 'deepseek_v4_text', 'deepseek_v41', 'deepseek_v41_text'}
+    if model_type in types:
+        return True
+    if _config_attr(hf_config, 'model_type') in types:
+        return True
+    text_config = _config_attr(hf_config, 'text_config')
+    return _config_attr(text_config, 'model_type') in types
+
+
+def _expert_dtype(hf_config: Any) -> Optional[str]:
+    expert_dtype = _config_attr(hf_config, 'expert_dtype')
+    if expert_dtype is not None:
+        return expert_dtype
+    quant_config = _quantization_config(hf_config)
+    if isinstance(quant_config, dict):
+        return quant_config.get('expert_dtype')
+    return getattr(quant_config, 'expert_dtype', None)
+
+
+def targets_routed_experts(target_modules: Any) -> bool:
+    """Whether the adapter's target set covers routed-expert linears; None adapts everything."""
     if target_modules is None:
         return True
     if isinstance(target_modules, str):
@@ -46,11 +73,10 @@ def check_quantized_weight_sync(hf_config: Any, model_type: Optional[str], tuner
     backend = getattr(rollout_config, 'rollout_sampler', 'vllm')
     if backend != 'vllm':
         return
-    model_type = model_type or _config_attr(hf_config, 'model_type')
-    if model_type != 'deepseek_v4':
+    if not _is_deepseek_v4_family(hf_config, model_type):
         return
 
-    expert_dtype = _config_attr(hf_config, 'expert_dtype')
+    expert_dtype = _expert_dtype(hf_config)
     sleep_level = getattr(rollout_config, 'sleep_level', None)
     if expert_dtype == 'fp4' and sleep_level == 2:
         raise NotImplementedError(
@@ -66,7 +92,7 @@ def check_quantized_weight_sync(hf_config: Any, model_type: Optional[str], tuner
     # experts is fine there. Only a quantized engine is refused.
     if _quant_method(hf_config) not in ('fp8', 'mxfp4') and expert_dtype not in ('fp4', 'fp8'):
         return
-    if _targets_routed_experts(getattr(tuner_config, 'target_modules', None)):
+    if targets_routed_experts(getattr(tuner_config, 'target_modules', None)):
         raise NotImplementedError(
             'LoRA on DeepSeek-V4 routed experts cannot be synchronized into a quantized rollout engine: a '
             'merged delta is far below the MXFP4 grid step, so re-packing replaces the update with '

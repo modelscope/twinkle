@@ -29,6 +29,15 @@ def _close_writers(writers):
 
 def _run_with_parent_watch(reader, target, args, kwargs):
     """Start the parent-death monitor before initializing the engine core."""
+    # The engine core builds VllmConfig in this process and validates LoRA support against the
+    # registered entry class before any worker exists; the same patch the worker loads via
+    # VLLMLoraWeights must be in place here first.
+    try:
+        from twinkle.patch.vllm_lora_weights import _enable_deepseek_v41_vl_lora
+
+        _enable_deepseek_v41_vl_lora()
+    except Exception:
+        pass
     finished = threading.Event()
 
     def monitor():

@@ -70,7 +70,7 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
         if not self._quantized_base_sync(peft_config, base_sync_done):
             return False
         if self._quant_reload_state is None:
-            self._quant_reload_state = prepare_quanted_weights_for_loading(self.model_runner.model)
+            self._quant_reload_state = prepare_quanted_weights_for_loading(self.model_runner.model, peft_config)
         return True
 
     def _close_quant_reload(self) -> None:
@@ -120,6 +120,11 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
 
     def _load_weights(self, weights: list[tuple[str, Any]], peft_config: dict | None, base_sync_done: bool) -> None:
         """Load one bucket; quantize it when a quantized base sync is open."""
+        if not _base_sync(peft_config, base_sync_done):
+            # LoRA-only sync (peft_config + base_sync_done): the bucket contains only adapter
+            # tensors, so stripping them leaves nothing. Forward to TwinkleWorkerExtension so
+            # the adapter reaches add_lora(); the quantized base path must not touch it.
+            return super()._load_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
         base = _strip_adapter_weights(weights)
         if not base:
             return

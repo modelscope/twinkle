@@ -678,7 +678,15 @@ class TwinkleWorkerExtension:
                 lora_tensors=converted,
                 load_inplace=True,
             )
-            self.add_lora(lora_request)
+            if not getattr(self.__class__, '_lora_names_logged', False):
+                self.__class__._lora_names_logged = True
+                logger.info('vLLM LoRA request: n=%d target_modules=%s sample=%s', len(converted),
+                            peft_config.get('target_modules'), list(converted)[:2])
+            added = self.add_lora(lora_request)
+            if added is False:
+                logger.error('vLLM rejected LoRA adapter (%d tensors)', len(converted))
+            else:
+                logger.info('vLLM loaded LoRA adapter (%d tensors)', len(converted))
         else:
             # Base model mode — weights arrive in canonical HF format
             converted = [(n, t) for n, t in weights
@@ -690,10 +698,27 @@ class TwinkleWorkerExtension:
             # FusedMoEWithLoRA exposes no load_weights, so dispatch the expert slice straight to
             # the wrapped runner's fused/per-expert loader.
             remaining = self._load_lora_wrapped_moe_experts(converted)
-            self.model_runner.model.load_weights(remaining)
+            try:
+                self.model_runner.model.load_weights(remaining)
+            except Exception:
+                # A refit whose per-tensor layout disagrees with the engine fails inside a batch
+                # load, where the traceback names neither the tensor nor the shapes. Replay one
+                # tensor at a time so the console carries the exact key the loader rejected.
+                self._probe_weight_load(converted)
+                raise
             self._load_drafter_weights(converted)
             self._repack_derived_weights(self.model_runner.model)
             logger.debug(f'Loaded {len(converted)} base weights')
+
+    def _probe_weight_load(self, weights: List[Tuple[str, torch.Tensor]]) -> None:
+        """Replay the refit stream one tensor at a time and log the first key the engine rejects."""
+        for name, tensor in weights:
+            try:
+                self.model_runner.model.load_weights([(name, tensor)])
+            except Exception as exc:
+                logger.error('refit load rejected %s shape=%s dtype=%s: %s', name, tuple(tensor.shape),
+                             tensor.dtype, exc)
+                return
 
     def _load_lora_wrapped_moe_experts(self, weights: List[Tuple[str, torch.Tensor]]) -> List[Tuple[str, torch.Tensor]]:
         """Load expert tensors of LoRA-wrapped MoE layers via the wrapped runner (the wrapper has no

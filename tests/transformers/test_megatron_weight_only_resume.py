@@ -152,6 +152,40 @@ def test_mcore_optimizer_save_uses_versioned_torch_dist_strategy(tmp_path, monke
     assert (tmp_path / 'latest_checkpointed_iteration.txt').read_text() == '1'
 
 
+def test_prune_frozen_sharded_entries_keeps_only_trainable_entries():
+    pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
+    from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
+
+    from twinkle.model.megatron.lora_export import prune_frozen_sharded_entries
+
+    trainable = torch.nn.Parameter(torch.ones(2), requires_grad=True)
+    frozen = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+
+    def sharded(key, tensor):
+        return ShardedTensor(
+            key=key,
+            data=tensor,
+            dtype=tensor.dtype,
+            local_shape=tuple(tensor.shape),
+            global_shape=tuple(tensor.shape),
+            global_offset=(0, ),
+            axis_fragmentations=(1, ),
+        )
+
+    state = {
+        'decoder.layers.0.linear.weight': sharded('frozen', frozen),
+        'decoder.layers.0.linear.lora_A.default.weight': sharded('trainable', trainable),
+        'decoder.layers.0._extra_state': ShardedObject('extra', {'x': 1}, (1, ), (0, )),
+        'empty_branch': {'only_frozen': sharded('frozen2', frozen)},
+    }
+    pruned = prune_frozen_sharded_entries(state)
+    assert 'decoder.layers.0.linear.weight' not in pruned
+    assert 'decoder.layers.0.linear.lora_A.default.weight' in pruned
+    assert pruned['decoder.layers.0.linear.lora_A.default.weight'].data is trainable
+    assert 'decoder.layers.0._extra_state' in pruned
+    assert 'empty_branch' not in pruned
+
+
 def test_mixed_precision_optimizer_checkpoint_uses_the_actual_main_param_order():
     pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
     from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -186,9 +220,17 @@ def test_mcore_persisted_classifier_config(monkeypatch):
         hf_to_mcore_config=lambda config: {'untie_embeddings_and_output_weights': False},
     )
     monkeypatch.setitem(sys.modules, 'mcore_bridge', bridge)
+    monkeypatch.setitem(
+        sys.modules, 'mcore_bridge.model',
+        SimpleNamespace(get_mcore_model_type=lambda model_type: model_type,
+                        get_model_meta=lambda model_type: SimpleNamespace(config_cls=None)))
     monkeypatch.setattr(Platform, 'get_platform', lambda: SimpleNamespace(
         configure_model_config=lambda config: None))
-    strategy = SimpleNamespace(params_type='float32', sequence_parallel=False, variable_seq_lengths=False)
+    strategy = SimpleNamespace(
+        params_type='float32',
+        sequence_parallel=False,
+        variable_seq_lengths=False,
+        mixed_precision='bf16')
     hf_config = SimpleNamespace(architectures=['Qwen2ForSequenceClassification'], num_labels=3)
 
     config = MCoreBridgeBackend().build_model_config(
