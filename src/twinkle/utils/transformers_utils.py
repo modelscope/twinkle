@@ -72,7 +72,10 @@ def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[s
         return state_dict
     if isinstance(model, PeftModel):
         state_dict = {name.replace('.base_layer.', '.'): tensor for name, tensor in state_dict.items()}
-    return revert_weight_conversion(model, state_dict)
+    converted = revert_weight_conversion(model, state_dict)
+    # Publication walks these keys one collective at a time; transformers' reversion does not
+    # promise a rank-invariant order, so fix it here for every sender.
+    return dict(sorted(converted.items()))
 
 
 def is_flash_attention_implementation(attn_implementation: Any) -> bool:
