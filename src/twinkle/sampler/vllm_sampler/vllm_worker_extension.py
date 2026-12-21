@@ -667,10 +667,10 @@ class TwinkleWorkerExtension:
                 'vllm_worker', 'recv', _seq, _name, _tensor, tag=f'rank{getattr(self, "local_rank", 0)}')
 
         if peft_config and base_sync_done:
-            from twinkle.patch.vllm_lora_weights import TensorLoRARequest
+            from twinkle.patch.vllm_lora_weights import make_tensor_lora_request
 
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}
-            lora_request = TensorLoRARequest(
+            lora_request = make_tensor_lora_request(
                 lora_name=VLLM_LORA_NAME,
                 lora_int_id=VLLM_LORA_INT_ID,
                 lora_path=VLLM_LORA_PATH,
@@ -681,7 +681,8 @@ class TwinkleWorkerExtension:
             if not getattr(self.__class__, '_lora_names_logged', False):
                 self.__class__._lora_names_logged = True
                 logger.info('vLLM LoRA request: n=%d target_modules=%s sample=%s', len(converted),
-                            peft_config.get('target_modules'), list(converted)[:2])
+                            peft_config.get('target_modules'),
+                            list(converted)[:2])
             added = self.add_lora(lora_request)
             if added is False:
                 logger.error('vLLM rejected LoRA adapter (%d tensors)', len(converted))
@@ -716,8 +717,8 @@ class TwinkleWorkerExtension:
             try:
                 self.model_runner.model.load_weights([(name, tensor)])
             except Exception as exc:
-                logger.error('refit load rejected %s shape=%s dtype=%s: %s', name, tuple(tensor.shape),
-                             tensor.dtype, exc)
+                logger.error('refit load rejected %s shape=%s dtype=%s: %s', name, tuple(tensor.shape), tensor.dtype,
+                             exc)
                 return
 
     def _load_lora_wrapped_moe_experts(self, weights: List[Tuple[str, torch.Tensor]]) -> List[Tuple[str, torch.Tensor]]:

@@ -13,8 +13,7 @@ from twinkle.data_format.sampling import (PoolingParams, PoolingResponse, Sample
 from twinkle.sampler.base_engine import BaseSamplerEngine
 from twinkle.utils import Platform
 from twinkle.utils.framework import Torch
-
-from .vllm_engine_compat import apply_pre_engine_config_patches, normalize_engine_hf_config
+from .vllm_engine_compat import normalize_engine_hf_config
 
 logger = get_logger()
 
@@ -387,9 +386,6 @@ class VLLMEngine(BaseSamplerEngine):
             logger.warning(f'VLLMEngine: Filtered out invalid arguments: {invalid_args}')
         # Create engine using vLLM v1 API
         engine_args = AsyncEngineArgs(**filtered_engine_config)
-        # VllmConfig validates the registered model class in this process before any
-        # EngineCore/worker exists, so model-side patches must be installed first.
-        apply_pre_engine_config_patches()
         vllm_config = engine_args.create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
         normalize_engine_hf_config(vllm_config)
 

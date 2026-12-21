@@ -16,9 +16,8 @@ from .checks import targets_routed_experts
 from .fp8_kernel import scaled_fp8_blockwise, scaled_fp8_per_tensor
 from .mxfp4_kernel import quantize_mxfp4_e2m1
 from .vllm_fp8 import build_fp8_method_patchers, process_fp8_weights_after_loading, stage_fp8_params_for_loading
-from .vllm_mxfp4 import (DEEPSEEK_V4_FAMILY_MODEL_TYPES, has_mxfp4_experts, is_deepseek_v4_model,
-                         is_deepseek_v41_model, model_family_type, process_mxfp4_moe_weights_after_loading,
-                         stage_mxfp4_moe_params_for_loading)
+from .vllm_mxfp4 import (DEEPSEEK_V4_FAMILY_MODEL_TYPES, has_mxfp4_experts, is_deepseek_v4_model, is_deepseek_v41_model,
+                         model_family_type, process_mxfp4_moe_weights_after_loading, stage_mxfp4_moe_params_for_loading)
 
 logger = get_logger()
 

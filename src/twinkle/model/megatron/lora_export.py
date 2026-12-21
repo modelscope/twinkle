@@ -31,7 +31,7 @@ def prune_frozen_sharded_entries(value: Any) -> Any:
     return value
 
 
-def merged_lora_target_modules(optimizer_group: Any, default_group: Any) -> Optional[List[str]]:
+def merged_lora_target_modules(optimizer_group: Any, default_group: Any) -> list[str] | None:
     """Plain leaf module names an active LoRA adapter targets, or None for unfiltered export."""
     try:
         optimizer_config = optimizer_group.get(default_group)
@@ -46,8 +46,12 @@ def merged_lora_target_modules(optimizer_group: Any, default_group: Any) -> Opti
     return names
 
 
-def hf_export_kwargs(bridge_export: Any, optimizer_group: Any, default_group: Any,
-                     only_adapted_modules: bool, *, model: Any = None,
+def hf_export_kwargs(bridge_export: Any,
+                     optimizer_group: Any,
+                     default_group: Any,
+                     only_adapted_modules: bool,
+                     *,
+                     model: Any = None,
                      allow_skip_unsupported: bool = False) -> dict:
     """Optional export filters supported by the bridge, for adapter-only or partial refits."""
     kwargs = {}
@@ -59,12 +63,7 @@ def hf_export_kwargs(bridge_export: Any, optimizer_group: Any, default_group: An
         if targets:
             if model is not None:
                 models = model if isinstance(model, (list, tuple)) else [model]
-                available = {
-                    name.rsplit('.', 1)[-1]
-                    for item in models
-                    for name, _ in item.named_modules()
-                    if name
-                }
+                available = {name.rsplit('.', 1)[-1] for item in models for name, _ in item.named_modules() if name}
                 missing = sorted(set(targets) - available)
                 if missing:
                     raise ValueError(f'LoRA target modules {missing} do not match any model leaf module; '

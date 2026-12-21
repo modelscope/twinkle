@@ -332,7 +332,7 @@ corrupt an MoE policy's importance ratio."""
         return all_layer
 
     @staticmethod
-    def _hybrid_routing_slots(tf_config: Any, num_layers: int, routed_layers: int) -> Optional[List[Optional[int]]]:
+    def _hybrid_routing_slots(tf_config: Any, num_layers: int, routed_layers: int) -> list[int | None] | None:
         """Map sampler routing rows to physical hybrid layer slots, or ``None`` if not hybrid.
 
         Handles both sampler conventions: one row per MoE layer (matched to the pattern's
@@ -350,7 +350,7 @@ corrupt an MoE policy's importance ratio."""
         # Two-sublayer hybrid stacks (DeepSeek-V4.1/GLM5): logical block i is
         # (attention symbol, FFN symbol), where the FFN slot is 2*i+1 ('E' or '-' dense).
         if num_layers == 2 * routed_layers:
-            slots: List[Optional[int]] = []
+            slots: list[int | None] = []
             for block in range(routed_layers):
                 attn, ffn = pattern[2 * block], pattern[2 * block + 1]
                 if ffn not in ('-', 'E') or attn in ('-', 'E'):
@@ -407,8 +407,8 @@ corrupt an MoE policy's importance ratio."""
                                                                                     1).to(Platform.get_local_device())
         num_layers = tf_config.num_layers
         if layers_topk_idx_reshape.shape[0] != num_layers:
-            layers_topk_idx_reshape = RouterReplay._expand_hybrid_routing_layers(layers_topk_idx_reshape,
-                                                                                tf_config, num_layers)
+            layers_topk_idx_reshape = RouterReplay._expand_hybrid_routing_layers(layers_topk_idx_reshape, tf_config,
+                                                                                 num_layers)
         if layers_topk_idx_reshape.shape[0] != num_layers:
             raise RuntimeError(
                 f'router replay expects an all-layer routing tensor with {num_layers} layer rows (the model\'s '

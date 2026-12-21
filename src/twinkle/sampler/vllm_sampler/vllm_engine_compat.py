@@ -7,13 +7,6 @@ from typing import Any
 _DEEPSEEK_V41_TYPES = frozenset({'deepseek_v41', 'deepseek_v41_text'})
 
 
-def apply_pre_engine_config_patches() -> None:
-    """Install model patches that must precede ``VllmConfig`` model validation."""
-    from twinkle.patch.vllm_lora_weights import _enable_deepseek_v41_vl_lora
-
-    _enable_deepseek_v41_vl_lora()
-
-
 def normalize_engine_hf_config(vllm_config: Any) -> None:
     """Fill optional DeepSeek-V4.1 fields the vLLM model entry assumes non-empty."""
     hf_cfg = getattr(getattr(vllm_config, 'model_config', None), 'hf_config', None)

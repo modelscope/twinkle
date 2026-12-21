@@ -4,13 +4,17 @@ import torch
 from dataclasses import field
 from typing import Dict, Optional
 
-from twinkle import requires
 from .base import Patch
 
 try:
     from vllm.lora.request import LoRARequest
+    try:
+        from vllm.lora.request import _TensorLoRARequest as NativeTensorLoRARequest
+    except ImportError:
+        NativeTensorLoRARequest = None
 except (ModuleNotFoundError, ImportError):
     LoRARequest = object
+    NativeTensorLoRARequest = None
 
 
 class TensorLoRARequest(LoRARequest):
@@ -27,123 +31,26 @@ class TensorLoRARequest(LoRARequest):
         return self.lora_embeddings
 
 
-def _enable_deepseek_v41_vl_lora() -> None:
-    """Declare LoRA support on the DeepSeek-V4.1 multimodal entry class.
-
-    ``DeepseekV41LLMForCausalLM`` implements ``SupportsLoRA`` and its packed mapping, but the
-    registered wrapper ``DeepseekV41ForCausalLM`` (nvidia/vl_model.py) omits the flag — unlike
-    the V4 multimodal entry, which carries it. vLLM checks ``supports_lora`` on the registered
-    class, so ``enable_lora`` refuses the checkpoint before the inner language model is reached.
-    Mirror the V4 wrapper's attributes; the inner module still does the real LoRA work.
-
-    The registry caches the inspected ``_ModelInfo`` from a subprocess (and on disk), so the
-    class flag alone is not enough: also force ``supports_lora`` on that cached info.
-    """
-    try:
-        from vllm.models.deepseek_v41.nvidia.vl_model import DeepseekV41ForCausalLM
-    except Exception:
-        return
-    if not getattr(DeepseekV41ForCausalLM, 'supports_lora', False):
-        DeepseekV41ForCausalLM.supports_lora = True
-        DeepseekV41ForCausalLM.packed_modules_mapping = {
-            'gate_up_proj': ['w1', 'w3'],
-            'fused_wqa_wkv': ['wq_a', 'wkv'],
-            'fused_wkv_wgate': ['wkv', 'wgate'],
-            'wqkv': ['wqkv'],
-            'w1': ['w1'],
-        }
-        DeepseekV41ForCausalLM.embedding_modules = {}
-        DeepseekV41ForCausalLM.lora_skip_prefixes = ['language_model.model.mtp.']
-    # The worker's LoRA manager checks the full SupportsLoRA protocol on the *instance*; every
-    # annotated attribute must exist (the class-flag check only needs the first three).
-    DeepseekV41ForCausalLM.is_3d_moe_weight = False
-    DeepseekV41ForCausalLM.is_non_gated_moe = False
-    if not hasattr(DeepseekV41ForCausalLM, 'lora_manager'):
-        DeepseekV41ForCausalLM.lora_manager = None
-    try:
-        import dataclasses
-
-        from vllm.model_executor.models import registry as vllm_registry
-        inspect_cls = vllm_registry._LazyRegisteredModel.inspect_model_cls
-        if not getattr(inspect_cls, '_deepseek_v41_lora', False):
-            original = inspect_cls
-
-            def inspect_model_cls(self):
-                mi = original(self)
-                if mi is not None and mi.architecture == 'DeepseekV41ForCausalLM' and not mi.supports_lora:
-                    mi = dataclasses.replace(mi, supports_lora=True)
-                return mi
-
-            inspect_model_cls._deepseek_v41_lora = True
-            vllm_registry._LazyRegisteredModel.inspect_model_cls = inspect_model_cls
-        vllm_registry._try_inspect_model_cls.cache_clear()
-    except Exception:
-        pass
-
-
-def _dsv41_mega_attn_wq_b_perm(model):
-    """Row permutation vLLM applies to attention ``wq_b`` under MegaAttn, or None.
-
-    ``DeepseekV4MegaAttnAttention.__init__`` installs ``q_fused_permutation`` as a
-    post-load row gather on each rank's ``wq_b`` base weight. vLLM's LoRA loader
-    fills the adapter's ``lora_b`` independently, so without the same gather the
-    adapter delta is added to the permuted base output in the wrong layout.
-    """
-    mega = None
-    for module in model.modules():
-        if type(module).__name__ == 'DeepseekV4MegaAttnAttention':
-            mega = module
-            break
-    if mega is None:
-        return None
-    n_local = int(mega.n_local_heads)
-    head_dim = int(mega.head_dim)
-    wq_b = mega.wq_b
-    tp_size = getattr(wq_b, 'tp_size', None)
-    if not tp_size:
-        tp_size = getattr(getattr(wq_b, 'base_layer', wq_b), 'tp_size', None)
-    tp_size = 1 if tp_size is None else int(tp_size)
-    try:
-        from vllm.models.deepseek_v41.common.ops.fused_layout import q_fused_permutation
-        local = q_fused_permutation(n_local, head_dim)
-    except Exception:
-        chunk = 16
-        h = torch.arange(n_local).view(n_local, 1)
-        d = torch.arange(head_dim).view(1, head_dim)
-        fused = (d // chunk) * (n_local * chunk) + h * chunk + d % chunk
-        local = torch.empty(n_local * head_dim, dtype=torch.long)
-        local[fused.reshape(-1)] = torch.arange(n_local * head_dim)
-    local_out = n_local * head_dim
-    return torch.cat([local + r * local_out for r in range(tp_size)])
-
-
-def _align_dsv41_mega_wq_b_lora(lora, model):
-    """Match ``attn.wq_b`` LoRA rows to the base weight's MegaAttn row layout."""
-    perm = _dsv41_mega_attn_wq_b_perm(model)
-    if perm is None:
-        return
-    permuted = 0
-    for module_name, weights in (getattr(lora, 'loras', None) or {}).items():
-        if not module_name.endswith('attn.wq_b'):
-            continue
-        lora_b = getattr(weights, 'lora_b', None)
-        if not torch.is_tensor(lora_b):
-            continue
-        if lora_b.shape[0] != perm.numel():
-            raise ValueError(
-                f'DeepSeek-V4.1 mega-attention wq_b LoRA rows {lora_b.shape[0]} do not match '
-                f'the base weight permutation length {perm.numel()} ({module_name})')
-        weights.lora_b = lora_b.index_select(0, perm.to(lora_b.device)).contiguous()
-        permuted += 1
-    if permuted:
-        global _DSV41_WQB_PERM_LOGGED
-        if not _DSV41_WQB_PERM_LOGGED:
-            _DSV41_WQB_PERM_LOGGED = True
-            from twinkle import get_logger
-            get_logger().info('DeepSeek-V4.1 mega-attention: permuted wq_b LoRA B rows for %d modules', permuted)
-
-
-_DSV41_WQB_PERM_LOGGED = False
+def make_tensor_lora_request(*, lora_name: str, lora_int_id: int, lora_path: str, peft_config: dict, lora_tensors: dict,
+                             **kwargs):
+    """Build an in-memory adapter request, using vLLM's native private class when available."""
+    if NativeTensorLoRARequest is not None:
+        return NativeTensorLoRARequest(
+            lora_name=lora_name,
+            lora_int_id=lora_int_id,
+            lora_path=lora_path,
+            _peft_config=peft_config,
+            _lora_tensors=lora_tensors,
+            **kwargs,
+        )
+    return TensorLoRARequest(
+        lora_name=lora_name,
+        lora_int_id=lora_int_id,
+        lora_path=lora_path,
+        peft_config=peft_config,
+        lora_tensors=lora_tensors,
+        **kwargs,
+    )
 
 
 class VLLMLoraWeights(Patch):
@@ -152,7 +59,6 @@ class VLLMLoraWeights(Patch):
         from twinkle.patch.vllm_moe_loader import patch_qwen35_moe_is_3d_moe_weight_false
 
         patch_qwen35_moe_is_3d_moe_weight_false()
-        _enable_deepseek_v41_vl_lora()
 
         _sampler_ref = sampler
 
@@ -245,7 +151,6 @@ class VLLMLoraWeights(Patch):
             except Exception as e:
                 raise e
 
-            _align_dsv41_mega_wq_b_lora(lora, self._adapter_manager.model)
             if hasattr(self.lora_config, 'lora_extra_vocab_size'):
                 if lora.extra_vocab_size > self.lora_config.lora_extra_vocab_size:
                     raise ValueError(f'LoRA added vocab size {lora.extra_vocab_size} is greater than '
@@ -283,9 +188,10 @@ class VLLMLoraWeights(Patch):
             return _ensure_max_token_id(tokenizer)
 
         if not hasattr(LRUCacheWorkerLoRAManager, '_old_load_adapter'):
-            _old_load_adapter = LRUCacheWorkerLoRAManager._load_adapter
-            LRUCacheWorkerLoRAManager._load_adapter = patched_load_adapter
-            LRUCacheWorkerLoRAManager._old_load_adapter = _old_load_adapter
+            if NativeTensorLoRARequest is None:
+                _old_load_adapter = LRUCacheWorkerLoRAManager._load_adapter
+                LRUCacheWorkerLoRAManager._load_adapter = patched_load_adapter
+                LRUCacheWorkerLoRAManager._old_load_adapter = _old_load_adapter
             if TokenizerGroup is not None:
                 TokenizerGroup._old_get_lora_tokenizer = TokenizerGroup.get_lora_tokenizer
                 TokenizerGroup.get_lora_tokenizer = patched_get_lora_tokenizer

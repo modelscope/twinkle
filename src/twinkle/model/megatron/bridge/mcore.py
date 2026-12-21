@@ -78,6 +78,7 @@ class MCoreBridgeBackend:
     def create_model(self, config: Any, model_dir: str, *, load_weights: bool, move_to_gpu) -> list[Any]:
         import torch.distributed as dist
         from mcore_bridge import get_mcore_model
+
         from twinkle.utils import torch_util
 
         mg_models = get_mcore_model(config)

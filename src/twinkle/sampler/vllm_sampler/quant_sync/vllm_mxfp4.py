@@ -13,10 +13,7 @@ logger = get_logger()
 _MXFP4_SF_BLOCK = 32
 _MXFP4_LIVE_ATTR = '_swift_mxfp4_live_params'
 
-
-DEEPSEEK_V4_FAMILY_MODEL_TYPES = frozenset({
-    'deepseek_v4', 'deepseek_v4_text', 'deepseek_v41', 'deepseek_v41_text'
-})
+DEEPSEEK_V4_FAMILY_MODEL_TYPES = frozenset({'deepseek_v4', 'deepseek_v4_text', 'deepseek_v41', 'deepseek_v41_text'})
 
 
 def model_family_type(model) -> Optional[str]:
