@@ -404,12 +404,22 @@ class MultiLoraTransformersModel:
             norm_type=norm_type,
             **kwargs)
 
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type: int = 2, **kwargs) -> None:
-        """Clip gradient norm and execute optimizer step in one call."""
-        self._submit(
+    def clip_grad_and_step(self,
+                           max_grad_norm: float = 1.0,
+                           norm_type: int = 2,
+                           *,
+                           return_metrics: bool = False,
+                           **kwargs) -> model_types.CalculateMetricResponse | None:
+        """Clip gradients and step, optionally consuming training metrics in the same task.
+
+        With ``return_metrics=True`` the response matches ``calculate_metric(is_training=True)``.
+        A metric failure can occur after the optimizer ran. Do not resubmit the step to retry metrics.
+        """
+        return self._submit(
             'clip_grad_and_step',
             model_types.ClipGradAndStepRequest,
-            None,
+            model_types.CalculateMetricResponse if return_metrics else None,
+            return_metrics=None if return_metrics is False else return_metrics,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,
             **kwargs)

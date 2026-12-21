@@ -2,38 +2,22 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from tests.server.state.fake_backend import future_state
 from twinkle_server.deployment import twinkle_server_error_handler
 from twinkle_server.exceptions import TwinkleServerError
 from twinkle_server.gateway.twinkle_handlers import _register_gateway_twinkle_routes
 
 
-class _State:
-    """A fake ServerState whose get_future returns a fixed record (or None)."""
-
-    async def assert_future_owner(self, request_id, token):
-        return None
-
-    def __init__(self, record):
-        self._record = record
-
-    async def get_future(self, request_id: str):
-        return self._record
-
-
-class _Gateway:
-
-    def __init__(self, record):
-        self.state = _State(record)
-
-
 def _client(record) -> TestClient:
     app = FastAPI()
     app.add_exception_handler(TwinkleServerError, twinkle_server_error_handler)
-    _register_gateway_twinkle_routes(app, lambda: _Gateway(record))
+    state = future_state(record)
+    _register_gateway_twinkle_routes(app, lambda: SimpleNamespace(state=state))
     return TestClient(app)
 
 
