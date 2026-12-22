@@ -166,17 +166,16 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 | `{Qwen3RMSNorm: {'npu': NpuRMSNorm}}`（设备条件 dict） | `{Qwen3RMSNorm: NpuRMSNorm}` 或 `KernelChoice(op='rms_norm', backends=('npu',))` |
 | `from twinkle.kernel.npu_impls.x import ...` | `from twinkle.kernel.ops.<op>.npu import ...` |
 | `from twinkle.kernel.liger_impls.x import ...` | `from twinkle.kernel.ops.<op>.liger import ...` |
+| `kernels` 列表中的 `gated_rms_norm` | 移除该项，无需替换 |
 
 `npu_builtin()` / `liger_builtin()` / 设备条件 dict（`{'npu': impl}`）已删除，无兼容层；平台判断收进 `KernelImpl.available()`。CUDA 上 `kernelize(model)` 从 no-op 变为应用默认配置（liger 可用即生效，未装 ≈ no-op）。
-
-Qwen3.5 和 Qwen3.5-MoE 的 Gated RMSNorm 由 Transformers 处理。如果显式配置了 `kernels` 列表，请移除其中的 `gated_rms_norm`。`rms_norm` 仍用于普通 RMSNorm。
 
 ## 环境变量
 
 只有两个保留：
 
 - `TWINKLE_NPU_FLA`：Qwen3.5 FLA 开关（默认开，设为 `0`/`false` 关闭）
-- `TWINKLE_NPU_GATED_RMSNorm_FP32`：强制 NPU 的 `rms_norm` 算子使用 FP32 计算（默认关）
+- `TWINKLE_NPU_GATED_RMSNorm_FP32`：仅对 NPU 上的普通 RMSNorm（`rms_norm`）启用 FP32 计算（默认关）
 
 `TransformersModel` 与 `MultiLoraTransformersModel` 支持 `kernels` 参数，按 `DEFAULT_KERNEL_CONFIG` 中的 op 名选择要安装的 kernel，例如 `kernels=['fla']`（server 的 model 部署中写作 `kernels: [fla]`），条目由 `twinkle.kernel.select_kernel_ops` 选出。是否生效由各 op 自己的可用性检查决定，当前设备不支持的 op 保留原实现。开启 `kernels: [fla]` 后，Qwen3.5、Qwen3.5-MoE 与 Qwen4Exp 的 GatedDeltaNet 会在昇腾上使用 FLA（无论是否开启 Ulysses 序列并行）。安装与当前 TorchNPU 及 Triton Ascend 环境配套的 `flash-linear-attention` 与 `fla-core` 后，**非 packed 与 packed 路径都会使用昇腾 FLA 算子**；仅在未安装该依赖或启动 worker 前设置了 `TWINKLE_NPU_FLA=0` 时，非 packed 路径会自动告警并回退到原生 PyTorch 实现，而 `padding_free` / packed GatedDeltaNet 没有 PyTorch 回退路径，必须依赖昇腾 FLA 算子。
 

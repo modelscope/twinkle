@@ -194,7 +194,7 @@ Twinkle enables the model-layer patches on NPU by default. You can control them 
 | Environment variable | Description | Default |
 | --- | --- | --- |
 | `TWINKLE_NPU_FLA` | Enables Qwen3.5 Flash Linear Attention; set to `0` to force the fallback to the torch implementation | `1` (enabled) |
-| `TWINKLE_NPU_GATED_RMSNorm_FP32` | Forces the NPU `rms_norm` kernel to compute in FP32 | `0` (disabled) |
+| `TWINKLE_NPU_GATED_RMSNorm_FP32` | Enables FP32 computation only for standard RMSNorm (`rms_norm`) on NPU | `0` (disabled) |
 
 **Usage example**:
 
