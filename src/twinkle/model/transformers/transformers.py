@@ -37,7 +37,7 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
-from twinkle.model.lora_merge import merge_and_restore_base
+from twinkle.model.lora_merge import merged_lora_adapters
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, merge_micro_batch_outputs,
                                        plan_micro_batches, select_batch)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
@@ -3620,10 +3620,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         def buckets():
                             merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model',
                                                                                   None) is not model
-                            # Ordinary exports restore the frozen bytes; ZeRO-3 discards its gathered read buffer.
-                            restore = not (isinstance(self.strategy, DeepSpeedStrategy)
-                                           and self.strategy.is_zero_stage(3))
-                            with merge_and_restore_base([model] if merge_here else [], restore=restore):
+                            with merged_lora_adapters([model] if merge_here else []):
                                 names = []
                                 for name, tensor in model.state_dict().items():
                                     if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:

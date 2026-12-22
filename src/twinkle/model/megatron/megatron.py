@@ -33,7 +33,7 @@ from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args
-from twinkle.model.lora_merge import merge_and_restore_base
+from twinkle.model.lora_merge import merged_lora_adapters
 from twinkle.model.megatron.lora_export import hf_export_kwargs, prune_frozen_sharded_entries
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
                                        plan_micro_batches_contiguous, sequence_length)
@@ -2668,7 +2668,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         @contextmanager
         def merge_lora():
-            with merge_and_restore_base(self.strategy.unwrap_model(self.model), restore=True):
+            with merged_lora_adapters(self.strategy.unwrap_model(self.model)):
                 yield
 
         # A merged publication carries the policy and must fold the adapter in on EVERY call;
@@ -2747,7 +2747,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         backend's paired EMA).
         """
         models = self.strategy.unwrap_model(self.model)
-        with merge_and_restore_base(models, restore=True):
+        with merged_lora_adapters(models):
             yield models
 
     def _get_local_weight_generator(self):
