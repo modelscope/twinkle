@@ -330,3 +330,80 @@ def test_distributed_optimizer_load_keeps_rank_zero_broadcast():
         save_options = strategy._prepare_optimizer_state_dict_options(for_load=False)
     assert load_options.broadcast_from_rank0
     assert not save_options.broadcast_from_rank0
+
+
+def _ep_optimizer_worker(rank, directory):
+    import torch.distributed as dist
+    from torch.distributed.tensor import Shard, distribute_tensor
+    from twinkle.model.multi_lora import MultiLora
+    from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
+
+    os.environ.update(RANK=str(rank), WORLD_SIZE='4')
+    dist.init_process_group('gloo', init_method=(directory / 'init').as_uri(), rank=rank, world_size=4)
+    try:
+        for ep_size in (4, 2):
+            mesh = dist.device_mesh.init_device_mesh('cpu', (ep_size, 4 // ep_size), mesh_dim_names=('ep', 'ep_fsdp'))
+            strategy = NativeFSDPStrategy(device_mesh=MagicMock(), enable_ep=False)
+            strategy.ep_fsdp_device_mesh = mesh
+            path = str(directory / f'ep{ep_size}.pt')
+            ep_rank = mesh['ep'].get_local_rank()
+
+            def build(slot, loading):
+                model = torch.nn.Module()
+                model._ep_patched = True
+                model.experts = torch.nn.Module()
+                wrapper = torch.nn.Module()
+                model.experts._twinkle_lora_gate_up_proj = wrapper
+                tensor = torch.ones(4, 4, 8)
+                if mesh['ep_fsdp'].size() > 1:
+                    tensor = distribute_tensor(tensor, mesh['ep_fsdp'], [Shard(0)])
+                wrapper.lora_A = torch.nn.ParameterDict({slot: torch.nn.Parameter(tensor)})
+                model.shared = torch.nn.Parameter(torch.ones(4))
+                optimizer = torch.optim.AdamW([dict(params=list(model.parameters()),
+                                                    param_names=list(dict(model.named_parameters())))], foreach=False)
+                adapter = MultiLora.__new__(MultiLora)
+                adapter.max_r = 4
+                adapter.find_lora_by_tenant = lambda _: SimpleNamespace(adapter_name=slot,
+                                                                        tenant_config=SimpleNamespace(r=2))
+                host = SimpleNamespace(multi_adapter=adapter, task_head_slots=None)
+                mapping = MultiLoraTransformersModel._optimizer_param_name_mapping(host, 'tenant', optimizer)
+                if loading:
+                    mapping = {v: k for k, v in mapping.items()}
+                kwargs = dict(param_name_mapping=mapping,
+                              param_state_transform=adapter.optimizer_state_transform('tenant', loading))
+                return model, optimizer, kwargs
+
+            model, optimizer, kwargs = build('lora_0', False)
+            model.shared.grad = torch.ones_like(model.shared)
+            expert = model.experts._twinkle_lora_gate_up_proj.lora_A['lora_0']
+            expert.grad = torch.ones_like(expert) * (ep_rank + 1)
+            local = expert.grad.to_local() if hasattr(expert.grad, 'to_local') else expert.grad
+            local[:, 2:] = 0
+            optimizer.step()
+            with patch.object(native_fsdp.Platform, 'get_local_device', return_value='cpu'):
+                strategy.save_optimizer_checkpoint(model, optimizer, path, **kwargs)
+            dist.barrier()
+            restored, resumed, kwargs = build('lora_1', True)
+            strategy.load_optimizer_checkpoint(restored, resumed, path, **kwargs)
+            pairs = list(zip(model.parameters(), restored.parameters(), strict=True))
+            for source, target in pairs:
+                with torch.no_grad():
+                    target.copy_(source)
+                target.grad = source.grad.clone()
+                for key in ('exp_avg', 'exp_avg_sq', 'step'):
+                    expected, actual = optimizer.state[source][key], resumed.state[target][key]
+                    if hasattr(expected, 'to_local'):
+                        expected, actual = expected.to_local(), actual.to_local()
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            optimizer.step()
+            resumed.step()
+            for source, target in pairs:
+                if hasattr(source, 'to_local'):
+                    source, target = source.to_local(), target.to_local()
+                torch.testing.assert_close(target, source, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ep_optimizer_resume_in_different_slot(tmp_path):
+    torch.multiprocessing.spawn(_ep_optimizer_worker, args=(tmp_path,), nprocs=4)

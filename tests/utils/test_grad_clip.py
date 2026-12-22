@@ -28,6 +28,24 @@ def _parameter(grad_value):
 
 class TestNormalizeAndClipGradNorm:
 
+    @pytest.mark.parametrize('divisor, tokens, expert_grad, dense_grad', [(4, 2, 24, 8), (1, 2, 6, 8), (4, 0, 12, 4)])
+    def test_ep_clip_only_updates_the_requested_parameters(self, monkeypatch, divisor, tokens, expert_grad, dense_grad):
+        from twinkle import Platform
+
+        monkeypatch.setattr(Platform, 'get_local_device', lambda: 'cpu')
+        expert, dense = _parameter(expert_grad), _parameter(dense_grad)
+        other_expert, other_dense = _parameter(12), _parameter(16)
+        groups = {'ep': [expert, other_expert], 'non_ep': [dense, other_dense]}
+        norm = normalize_and_clip_grad_norm(
+            [expert, dense], num_tokens=tokens, max_grad_norm=2.5, norm_type=2,
+            ep_param_groups=groups, ep_grad_divisor=divisor)
+
+        assert norm == pytest.approx(5.0)
+        assert expert.grad.item() == pytest.approx(1.5)
+        assert dense.grad.item() == pytest.approx(2.0)
+        assert other_expert.grad.item() == 12
+        assert other_dense.grad.item() == 16
+
     def test_grads_are_divided_by_num_tokens(self):
         parameters = [_parameter(3.0), _parameter(4.0)]
         norm = normalize_and_clip_grad_norm(

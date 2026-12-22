@@ -27,9 +27,14 @@ def test_released_head_restores_nonpersistent_calibration():
     a, b = host.task_heads['a'], host.task_heads['b']
     temperature = a.temperature
     a.temperature.fill_(9)
+    inputs = torch.ones(1, 2)
+    (a(inputs) + b(inputs)).sum().backward()
     slots.release('a', host, _write)
     slots.bind('c', host, 'decision')
     assert host.task_heads['c'].temperature is temperature
+    assert all(p.grad is None for p in host.task_heads['c'].parameters())
+    for p in b.parameters():
+        torch.testing.assert_close(p.grad, torch.ones_like(p))
     torch.testing.assert_close(temperature, torch.tensor([1., 2.]))
     torch.testing.assert_close(b.temperature, torch.tensor([1., 2.]))
 

@@ -74,6 +74,16 @@ def test_custom_model_class_rejects_incompatible_training_modes(mutation, mode):
         ServerConfig(applications=[app])
 
 
+def test_dsv4_cookbook_configures_two_tenants_on_one_32_rank_instance(monkeypatch):
+    for key in ('DSV4_NNODES', 'DSV4_NPUS_PER_NODE', 'DSV4_NPUS'):
+        monkeypatch.delenv(key, raising=False)
+    path = 'cookbook/client/server/transformer/server_config_dsv4_0731_npu_multinode.yaml'
+    spec = ServerConfig.from_yaml(path).training_config.get('dsv4', 'lora')
+    assert (spec.config.num_nodes, spec.config.num_devices, spec.config.max_replicas, spec.capacity) == (2, 32, 1, 2)
+    assert spec.config.device_mesh.fsdp_size == spec.config.device_mesh.ep_size == 32
+    assert set(spec.config.target_parameters) == {'mlp.experts.gate_up_proj', 'mlp.experts.down_proj'}
+
+
 def test_st_example_is_a_cold_on_demand_custom_model():
     config = ServerConfig.from_yaml('cookbook/client/swift_model/sentence_transformer_config.yaml')
     model = config.training_config.models[0]
