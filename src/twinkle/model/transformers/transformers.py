@@ -42,7 +42,7 @@ from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count
                                        select_batch, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
-                                            normalize_adapter_keys, verify_saved_checkpoint_keys)
+                                            merged_lora_adapters, normalize_adapter_keys, verify_saved_checkpoint_keys)
 from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj
 from twinkle.model.transformers.moe import apply_expert_parallel
 from twinkle.model.transformers.strategy import AccelerateStrategy, DeepSpeedStrategy, NativeFSDPStrategy
@@ -3674,9 +3674,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         def buckets():
                             merge_here = isinstance(model, PeftModel) and getattr(self, '_lent_merged_model',
                                                                                   None) is not model
-                            try:
-                                if merge_here:
-                                    model.merge_adapter()
+                            with merged_lora_adapters([model] if merge_here else []):
                                 names = []
                                 for name, tensor in model.state_dict().items():
                                     if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
@@ -3686,11 +3684,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                     names.append(name)
                                     yield name, tensor
                                 print_weight_example(names)
-                            finally:
-                                # A borrowed-device publication stays merged on CPU until reclaim.
-                                # Ordinary exports still own their temporary merge/unmerge pair.
-                                if merge_here:
-                                    model.unmerge_adapter()
 
                         yield from buckets()
                     else:

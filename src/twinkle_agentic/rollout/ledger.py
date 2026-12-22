@@ -324,8 +324,10 @@ class TurnLedger(_TrajectoryLedger):
             out['rollout_logps'] = sampled_token_logprobs(out['response_token_ids'], self._logprobs)
             out['rollout_topk_ids'], out['rollout_topk_logps'] = topk_head(out['response_token_ids'], self._logprobs)
         if 'routed_experts' in self._trajectory:
-            out['replay_mask'] = (
-                list(completion_mask) if completion_mask is not None else [int(label != -100) for label in labels])
+            # Replay the sampler's complete routing (prompt + response). Prompt rows are
+            # captured by vLLM too; leaving them native lets a near-tie prompt routing
+            # flip drift every later token. align_routed_experts trims the padded tail.
+            out['replay_mask'] = [1] * len(labels)
         out.pop('sampling_masks', None)
         if self._sampling_masks is not None:
             out['sampling_masks'] = SamplingMask(

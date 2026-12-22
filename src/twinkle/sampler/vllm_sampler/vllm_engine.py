@@ -13,6 +13,7 @@ from twinkle.data_format.sampling import (PoolingParams, PoolingResponse, Sample
 from twinkle.sampler.base_engine import BaseSamplerEngine
 from twinkle.utils import Platform
 from twinkle.utils.framework import Torch
+from .vllm_engine_compat import normalize_engine_hf_config
 
 logger = get_logger()
 
@@ -386,6 +387,7 @@ class VLLMEngine(BaseSamplerEngine):
         # Create engine using vLLM v1 API
         engine_args = AsyncEngineArgs(**filtered_engine_config)
         vllm_config = engine_args.create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+        normalize_engine_hf_config(vllm_config)
 
         engine = AsyncLLM.from_vllm_config(
             vllm_config=vllm_config,
