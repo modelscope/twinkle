@@ -108,6 +108,25 @@ class TestPaddingFreeMode:
         assert batch['packed_seq_params'] is not None
         assert 'attention_mask' not in batch
 
+    def test_dense_mask_fast_path_still_unpacks_explicitly_packed_batch(self):
+        proc = InputProcessor()
+        padded = {
+            'labels': torch.tensor([[1, 2, 3]]),
+            'position_ids': torch.tensor([[0, 1, 2]]),
+            'attention_mask': torch.ones(1, 3, dtype=torch.bool),
+        }
+        inputs, _ = proc.unpack_packed_sequences(padded)
+        assert inputs['labels'].tolist() == [[1, 2, 3]]
+
+        packed = {
+            'labels': torch.tensor([[1, 2, 3, 4]]),
+            'position_ids': torch.tensor([[0, 1, 0, 1]]),
+            'attention_mask': torch.ones(1, 4, dtype=torch.bool),
+            'packed_seq_params': SimpleNamespace(),
+        }
+        inputs, _ = proc.unpack_packed_sequences(packed)
+        assert inputs['labels'].tolist() == [[1, 2], [3, 4]]
+
     def test_megatron_packed_text_positions_restart_per_row(self, monkeypatch):
         monkeypatch.setattr(Platform, 'get_local_device', staticmethod(lambda: 'cpu'))
         proc = InputProcessor(framework='megatron', padding_free=True)

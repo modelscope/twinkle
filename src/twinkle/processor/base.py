@@ -820,8 +820,9 @@ class InputProcessor(PrecollateMixin):
 
         boundaries = (pos_flat == 0).nonzero(as_tuple=True)[0]
         total_len = pos_flat.shape[0]
-        boundaries = torch.cat([boundaries, pos_flat.new_tensor([total_len])])
-        n_seqs = boundaries.shape[0] - 1
+        # One host transfer: per-boundary tensor slicing below would sync the accelerator for every sequence.
+        boundaries = torch.cat([boundaries, pos_flat.new_tensor([total_len])]).tolist()
+        n_seqs = len(boundaries) - 1
 
         if padding_values is None:
             padding_values = [0] * len(tensors)
@@ -859,10 +860,19 @@ class InputProcessor(PrecollateMixin):
 
         if labels is None or position_ids is None:
             return inputs, outputs
-        if not self._is_packed_position_ids(position_ids):
-            return inputs, outputs
-
-        from copy import copy
+        attention_mask = inputs.get('attention_mask')
+        # Explicit packed metadata already states the batch is packed; no need to read position_ids.
+        packed_meta = any(
+            inputs.get(key) is not None
+            for key in ('packed_seq_params', 'cu_seqlens_q', 'cu_seqlens_kv', 'cu_seq_lens_q', 'cu_seq_lens_k'))
+        if not packed_meta:
+            # A dense mask marks a padded batch; reading packed position_ids would sync the accelerator
+            # after the backward launch just to prove what the mask already states.
+            if (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim in (2, 4)
+                    and attention_mask.shape[-1] == position_ids.shape[-1]):
+                return inputs, outputs
+            if not self._is_packed_position_ids(position_ids):
+                return inputs, outputs
 
         # ``loss_scale``/``completion_mask`` share the labels' index space and must unpack with
         # them; ``channel`` stays sample-level metadata.

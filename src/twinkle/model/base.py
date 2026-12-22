@@ -433,7 +433,11 @@ class TrainableModel(ABC):
         ...
 
     @abstractmethod
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs) -> None:
+    def clip_grad_and_step(self,
+                           max_grad_norm: float = 1.0,
+                           norm_type=2,
+                           return_metrics: bool = False,
+                           **kwargs) -> None:
         ...
 
     @abstractmethod
@@ -1018,6 +1022,15 @@ class TrainableModel(ABC):
         """
         group = self.optimizer_group.get(self._get_default_group())
         return group.optimizer if group is not None else None
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def set_eval_mode(self, enabled: bool = True) -> None:
+        """Put this rank's module tree in eval (enabled) or train mode, blocking on every rank."""
+        model = self.strategy.unwrap_model(self.model)
+        modules = model if isinstance(model, (list, tuple)) else [model]
+        for module in modules:
+            module.train(not enabled)
+        self._eval_mode = bool(enabled)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def freeze_parameters(

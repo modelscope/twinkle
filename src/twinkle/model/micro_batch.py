@@ -335,6 +335,19 @@ def agree_micro_batch_count(
                              'make the input batch divisible by the model data-parallel size')
 
 
+def _collective_device(group):
+    """Device for small int tensor metadata collectives; CPU for Gloo, accelerator otherwise."""
+    try:
+        backend = str(dist.get_backend(group)).lower()
+    except (RuntimeError, ValueError, TypeError):
+        backend = ''
+    if backend in ('', 'gloo'):
+        return torch.device('cpu')
+    from twinkle import Platform
+
+    return Platform.get_local_device()
+
+
 def equalize_packed_micro_batch_plan(
     row_count: int,
     micro_batch_size: int,
@@ -351,20 +364,29 @@ def equalize_packed_micro_batch_plan(
     group, no dummy micro-batches. When equalization needs dummy data, every rank raises the same
     error from the gathered state (never rank-locally).
     """
+    world_size = dist.get_world_size(dp_group)
+    if world_size <= 1:
+        return None
     local_count = math.ceil(row_count / micro_batch_size)
-    state = {'count': local_count, 'rows': row_count, 'packed': bool(packed)}
-    states = [None] * dist.get_world_size(dp_group)
-    dist.all_gather_object(states, state, group=dp_group)
-    counts = [gathered['count'] for gathered in states]
+    # Small fixed-size metadata rides an int tensor collective; object all-gather pays pickle +
+    # host/device staging every step even though the common outcome is "all ranks agree".
+    local_state = torch.tensor([local_count, row_count, int(bool(packed))],
+                               dtype=torch.int64,
+                               device=_collective_device(dp_group))
+    gathered = [torch.empty_like(local_state) for _ in range(world_size)]
+    dist.all_gather(gathered, local_state, group=dp_group)
+    states = [tensor.tolist() for tensor in gathered]
+    counts = [int(state[0]) for state in states]
     if all(count == counts[0] for count in counts):
         return None
     target = max(counts)
-    if not (variable_length_ok or any(gathered['packed'] for gathered in states)):
+    if not (variable_length_ok or any(bool(state[2]) for state in states)):
         raise ValueError(f'fixed micro-batch counts differ across model DP ranks ({counts}); distribute inputs so '
                          'all ranks execute the same number of non-empty micro-batches.')
-    if any(target > gathered['rows'] for gathered in states):
+    rank_rows = [int(state[1]) for state in states]
+    if any(target > rows for rows in rank_rows):
         raise ValueError(f'packed micro-batch counts {counts} cannot be equalized to {target} without dummy '
-                         f'micro-batches (rank row counts {[gathered["rows"] for gathered in states]}); make the '
+                         f'micro-batches (rank row counts {rank_rows}); make the '
                          'packed input distribution divisible by the model data-parallel size.')
     base, extra = divmod(row_count, target)
     plan = []
@@ -430,9 +452,9 @@ def sample_mean_micro_batch_scales(inputs, loss_instance, plan, dp_group=None):
     if not weighted or dp_group is None or dist.get_world_size(dp_group) == 1:
         return scales
     world_size = dist.get_world_size(dp_group)
-    totals = [None] * world_size
-    dist.all_gather_object(totals, local_total, group=dp_group)
-    global_total = sum(totals)
+    global_total = torch.tensor(local_total, dtype=torch.int64, device=_collective_device(dp_group))
+    dist.all_reduce(global_total, op=dist.ReduceOp.SUM, group=dp_group)
+    global_total = int(global_total.item())
     if global_total <= 0:
         raise ValueError('sample-mean micro-batches must contain at least one sample across DP ranks')
     correction = local_total * world_size / global_total

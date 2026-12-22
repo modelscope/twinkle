@@ -160,27 +160,66 @@ class LazyCollect:
         return self._project('getitem', key)
 
     def split(self, parts):
-        """Slice the collected value along its first axis in ONE remote projection.
+        """Slice the collected value along its first axis lazily.
 
-        One task collects once and emits every slice as its own object, instead of one full
-        collect per part. ``parts`` is a sequence of ``slice`` objects (or int indices).
+        The parts are views over this handle: nothing is fetched until a consumer materialises
+        its own slice. ``parts`` is a sequence of ``slice`` objects (or int indices).
         """
-        import ray
-
         self._notify_read()
-        remote = RayHelper._get_remote_component(_split_collected)
-        refs = ray.get(
-            remote.options(num_cpus=0).remote(self._futures, self._method, self._collect_func, self.device_mesh,
-                                              list(parts), self._timeout))
-        # The returned list holds the slice refs themselves: ``ray.get`` of the outer ref opens the
-        # list only, and an inner ObjectRef is passed through as a reference, not dereferenced.
-        return [LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout) for ref in refs]
+        return [_LazyView(self, part=part) for part in parts]
+
+    def field(self, key, default=None):
+        """A lazy view of one mapping field, resolved where the value is consumed."""
+        self._notify_read()
+        return _LazyView(self, key=key, default=default)
 
     def get(self, key, default=None):
         return self._project('get', key, default)
 
     def __contains__(self, key):
         return self._project('contains', key).result()
+
+
+class _LazyView(LazyCollect):
+    """A lazy field/slice view over another handle's collected value.
+
+    Resolving the view collects the source in the consuming process, so passing it to a worker
+    avoids driver-side collection and intermediate projection tasks.
+    """
+
+    def __init__(self, source: LazyCollect, *, part: Any = None, key: Any = None, default: Any = None):
+        super().__init__(
+            source._futures, source._method, source._collect_func, source.device_mesh, timeout=source._timeout)
+        self._source = source
+        self._part = part
+        self._key = key
+        self._default = default
+
+    def _notify_read(self) -> None:
+        super()._notify_read()
+        self._source._notify_read()
+
+    def _get_result(self, fetched: Optional[Dict[Any, Any]] = None):
+        import ray
+        self._notify_read()
+        if not self._has_result:
+            value = self._source._get_result(fetched=fetched)
+            while RayHelper._is_handle(value):
+                value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=self._timeout)
+            value = value.get(self._key, self._default) if self._key is not None else value[self._part]
+            self._result = value
+            self._has_result = True
+        return self._result
+
+    def _project(self, operation, *arguments):
+        self._notify_read()
+        remote = RayHelper._get_remote_component(_project_lazy_value)
+        ref = remote.options(num_cpus=0).remote(self, operation, arguments, self._timeout)
+        return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
+
+    def split(self, parts):
+        self._notify_read()
+        return [_LazyView(self, part=part) for part in parts]
 
 
 def _completion_token(refs):
@@ -190,26 +229,11 @@ def _completion_token(refs):
         ray.wait(refs, num_returns=len(refs), fetch_local=False)
 
 
-def _split_collected(futures, method, collect_func, device_mesh, parts, timeout):
-    """Collect once and put each first-axis slice as its own object; returns the refs in ``parts`` order."""
-    import ray
-
-    value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
-    while RayHelper._is_handle(value):
-        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
-    return [ray.put(value[part]) for part in parts]
-
-
-def _project_collected(futures, method, collect_func, device_mesh, operation, arguments, timeout):
-    """Project a collected value without assuming any domain-specific fields."""
+def _apply_projection(value, operation, arguments):
+    """Apply one projection verb to a collected value without assuming domain-specific fields."""
     import operator
-    import ray
     from collections.abc import Mapping
 
-    value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
-    # Open only the container; unselected stashed channels must remain references.
-    while RayHelper._is_handle(value):
-        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
     if operation == 'structure':
         if isinstance(value, Mapping):
             return 'mapping', tuple(value)
@@ -227,6 +251,25 @@ def _project_collected(futures, method, collect_func, device_mesh, operation, ar
         'len': len
     }
     return operations[operation](value, *arguments)
+
+
+def _project_lazy_value(view, operation, arguments, timeout):
+    import ray
+
+    value = view._get_result()
+    while RayHelper._is_handle(value):
+        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    return _apply_projection(value, operation, arguments)
+
+
+def _project_collected(futures, method, collect_func, device_mesh, operation, arguments, timeout):
+    import ray
+
+    value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
+    # Open only the container; unselected stashed channels must remain references.
+    while RayHelper._is_handle(value):
+        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    return _apply_projection(value, operation, arguments)
 
 
 class RayHelper:
@@ -915,6 +958,7 @@ class RayHelper:
                 _torch_setup.EXTRA_TORCH_KWARGS_ENV: _torch_setup.to_env_value(extra_torch_kwargs),
             })
             if device_type_upper != 'CPU':
+                env_vars.setdefault('OMP_NUM_THREADS', '1')
                 gpu_ranks = placement['gpu_rank']
                 if device_type_upper == 'NPU':
                     # Ascend requires ascending visible IDs. Normalize each worker's assigned devices
@@ -924,8 +968,7 @@ class RayHelper:
                     str(r) for r in gpu_ranks)
                 env_vars['MASTER_ADDR'] = ip
                 env_vars['MASTER_PORT'] = str(port)
-                # Prevent Ray from overriding CUDA_VISIBLE_DEVICES set in runtime_env
-                # This is critical for multi-GPU workers (gpus_per_worker > 1)
+                # Ray must not override the visible-device list, including multi-GPU workers.
                 Platform.get_platform(device_type_upper).set_extra_envs(env_vars)
                 env_vars.update(ResourceManager.noset_env())
             if max_concurrency is not None:

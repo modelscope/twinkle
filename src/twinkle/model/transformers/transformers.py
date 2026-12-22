@@ -1503,7 +1503,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         kwargs.pop('compute_loss', None)
         self._fill_deepspeed_auto(kwargs)
         self._lazy_wrap_model()
-        self.model.eval()
+        if self.model.training:
+            self.model.eval()
         with torch.no_grad():
             processor: InputProcessor = optimizer_config.processor
             assert isinstance(processor, InputProcessor), 'Set InputProcessor correctly before forwarding'
@@ -2021,7 +2022,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             **kwargs,
         )
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict')
+    @remote_function(dispatch='slice_dp', collect='tensor_dict', defer_unread=True)
     @timed
     def forward_backward(
         self,
@@ -2033,6 +2034,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         **kwargs,
     ):
         """Run one homogeneous loss RPC and optionally finalize a two-RPC backward transaction."""
+        return_outputs = kwargs.pop('return_outputs', True)
         _, output_fields, _ = self.resolve_output_frame_request(kwargs)
         if output_fields is not None:
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
@@ -2058,6 +2060,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             **kwargs,
         )
         if not transactional:
+            if not return_outputs:
+                return ModelOutput()
             return self._detach_outputs(outputs)
 
         metric_step = optimizer_config.cur_step - 1 if finalize_gradients else optimizer_config.cur_step
@@ -2067,6 +2071,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         status.outputs = None
         total_loss = optimizer_config.record_transaction_loss(outputs.get('loss', 0.0), finalize_gradients)
         if not finalize_gradients:
+            if not return_outputs:
+                return ModelOutput()
             return self._detach_outputs(outputs)
 
         dp_world_size = self.device_mesh._get_dp_fsdp_world_size() if self.device_mesh is not None else 1
@@ -2137,9 +2143,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     # No sync: an actor runs calls in submission order, so the next remote call observes the stepped
     # parameters; a failed step surfaces through the caller's unread-result check at its next call.
-    @remote_function(dispatch='all')
+    @remote_function(dispatch='all', collect='first')
     @timed
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs):
+    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, return_metrics: bool = False, **kwargs):
         probe = os.environ.get('TWINKLE_STEP_DELTA_PROBE')
         # stepped=True at both loop-level sites: engine_backward already ran engine.step for this
         # step, so the engine's counter reads the step being digested, not the one before it.
@@ -2160,6 +2166,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._write_step_probe(probe, pre, grad, master_pre=master_pre, **kwargs)
         self.zero_grad(**kwargs)
         self.lr_step(**kwargs)
+        if return_metrics:
+            return self.calculate_metric(True, **kwargs)
 
     @staticmethod
     def _shard(tensor):

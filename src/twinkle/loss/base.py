@@ -15,6 +15,9 @@ class Loss:
     fused_lm_head = False
     #: Mean-reduced sample losses weight micro-batches with ``micro_batch_scale``.
     sample_mean_micro_batches = False
+    #: True when the loss is elementwise over token positions and accepts a packed
+    #: ``[1, total_tokens]`` batch without unpacking sequences first.
+    accepts_packed_sequences = False
 
     def __call__(self, inputs: InputFeature, outputs: ModelOutput, **kwargs) -> LossOutput:
         ...

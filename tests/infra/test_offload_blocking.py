@@ -60,6 +60,34 @@ for _name in dir(_Component):
 _Actor = ray.remote(max_concurrency=256)(_Component)
 
 
+class _DeferredComponent:
+
+    def __init__(self, fail=False):
+        self.fail = fail
+
+    @remote_function(dispatch='all', lazy_collect=True, defer_unread=True)
+    def deferred_succeed(self):
+        return 7
+
+    @remote_function(dispatch='all', lazy_collect=True, defer_unread=True)
+    def deferred_fail(self):
+        raise ValueError('deferred step failed')
+
+    @remote_function(dispatch='all', lazy_collect=True, defer_unread=True)
+    def deferred_maybe_fail(self):
+        if self.fail:
+            raise ValueError('deferred step failed')
+        return 7
+
+    @remote_function(dispatch='all', lazy_collect=False)
+    def bump_counter(self):
+        self.counter = getattr(self, 'counter', 0) + 1
+        return self.counter
+
+
+_DeferredActor = ray.remote(_DeferredComponent)
+
+
 @pytest.fixture(scope='module', autouse=True)
 def _ray_and_ray_mode():
     ray.init(address='local', ignore_reinit_error=True, num_cpus=4, include_dashboard=False, logging_level='ERROR')
@@ -153,6 +181,49 @@ def test_offload_outcome_fidelity():
         assert _Component.receive_value(h) == 42
         with pytest.raises(ValueError):
             _Component.receive_raise(h)
+    finally:
+        ray.kill(h._actors[0], no_restart=True)
+
+
+def test_deferred_unread_failure_blocks_the_next_call_before_body():
+    h = SimpleNamespace(_actors=[_DeferredActor.remote()], _max_concurrency=None)
+    try:
+        _DeferredComponent.deferred_succeed(h)
+        assert _DeferredComponent.bump_counter(h) == 1
+        _DeferredComponent.deferred_fail(h)
+        with pytest.raises(ValueError, match='deferred step failed'):
+            _DeferredComponent.bump_counter(h)
+        # The failed predecessor blocked the body: the next clean call increments 1 -> 2, not 2 -> 3.
+        assert _DeferredComponent.bump_counter(h) == 2
+    finally:
+        ray.kill(h._actors[0], no_restart=True)
+
+
+def test_deferred_unread_failure_blocks_all_dp_actors_before_body():
+    h = SimpleNamespace(
+        _actors=[_DeferredActor.remote(fail=True), _DeferredActor.remote(fail=False)],
+        _max_concurrency=None)
+    try:
+        assert _DeferredComponent.bump_counter(h) == [1, 1]
+        _DeferredComponent.deferred_maybe_fail(h)
+        with pytest.raises(ValueError, match='deferred step failed'):
+            _DeferredComponent.bump_counter(h)
+        assert _DeferredComponent.bump_counter(h) == [2, 2]
+    finally:
+        for actor in h._actors:
+            ray.kill(actor, no_restart=True)
+
+
+def test_ready_deferred_dependencies_are_settled_without_read():
+    from twinkle.infra.dispatch import _raise_pending_failures
+
+    h = SimpleNamespace(_actors=[_DeferredActor.remote()], _max_concurrency=None)
+    try:
+        _DeferredComponent.deferred_succeed(h)
+        deps = list(h._pending_dependencies)
+        ray.wait(deps, num_returns=len(deps), timeout=30, fetch_local=False)
+        _raise_pending_failures(h)
+        assert h._pending_dependencies == []
     finally:
         ray.kill(h._actors[0], no_restart=True)
 

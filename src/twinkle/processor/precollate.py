@@ -1,17 +1,64 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
+import numpy as np
 import torch
-from typing import Any
+from typing import Any, NamedTuple
 
 from twinkle import Platform
 from twinkle.utils.torch_utils import to_device
+
+
+class _PackedTensor(NamedTuple):
+    """CPU tensor shipped as its numpy view; Ray/Arrow moves ndarrays without torch pickle overhead."""
+    array: Any
+
+
+def _pack_precollated(value: Any) -> Any:
+    if torch.is_tensor(value):
+        if value.device.type == 'cpu' and not value.requires_grad:
+            try:
+                return _PackedTensor(value.detach().contiguous().numpy())
+            except (TypeError, RuntimeError):
+                return value
+        return value
+    if isinstance(value, dict):
+        return {key: _pack_precollated(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_pack_precollated(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_pack_precollated(item) for item in value)
+    return value
+
+
+def _unpack_precollated(value: Any) -> Any:
+    if isinstance(value, _PackedTensor):
+        array = value.array
+        if isinstance(array, np.ndarray):
+            if not array.flags.writeable:
+                array = array.copy()
+            return torch.from_numpy(array)
+        return array
+    if isinstance(value, dict):
+        return {key: _unpack_precollated(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_unpack_precollated(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_unpack_precollated(item) for item in value)
+    return value
+
+
+def _rebuild_precollated_batch(items: dict[str, Any]) -> PrecollatedBatch:
+    return PrecollatedBatch({key: _unpack_precollated(value) for key, value in items.items()})
 
 
 class PrecollatedBatch(dict):
     """A batch whose worker-safe CPU processing is already complete."""
     marker = '__precollated__'
     sample_count_key = '__sample_count__'
+
+    def __reduce__(self):
+        return (_rebuild_precollated_batch, ({key: _pack_precollated(value) for key, value in self.items()}, ))
 
 
 def make_precollated_batch(batch: dict, sample_count: int) -> PrecollatedBatch:
@@ -80,8 +127,12 @@ class PrecollateMixin:
         rows = list(inputs)
         sample_count = len(rows)
         kwargs = {**kwargs, 'to_device': False}
-        for pipe in self.worker_pipeline:
+        for index, pipe in enumerate(self.worker_pipeline):
             rows = pipe(rows, **kwargs)
+            if index == 0 and isinstance(rows, list):
+                # prepare_inputs may expand packed / embedding / reranker groups into per-sequence rows;
+                # collate_fn below collapses them into one macro-batch, so count before that collapse.
+                sample_count = len(rows)
         outputs = [rows] if isinstance(rows, dict) else list(rows)
         if len(outputs) != 1:
             raise ValueError(f'precollate_rows expects one collated batch, got {len(outputs)}')

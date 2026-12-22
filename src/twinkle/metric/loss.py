@@ -13,6 +13,15 @@ class LossMetric(Metric):
         process_group: The process group to collect data from
     """
 
+    _scalar_gather = True
+    _scalar_gather_schema = (
+        ('loss', 'float'),
+        ('count', 'int'),
+        ('grad_norm', 'float'),
+        ('num_tokens', 'int'),
+    )
+    _scalar_gather_optional_keys = ('channel_loss', )
+
     def __init__(self, device_mesh, process_group, is_training=True, **kwargs):
         super().__init__(device_mesh, process_group, **kwargs)
         self.is_training = is_training
@@ -32,7 +41,10 @@ class LossMetric(Metric):
         if loss_reduction == 'sum':
             output_num_tokens = outputs.get('num_tokens')
             if output_num_tokens is not None:
-                self.num_tokens += output_num_tokens.item() if hasattr(output_num_tokens, 'item') else output_num_tokens
+                count = output_num_tokens.item() if hasattr(output_num_tokens, 'item') else output_num_tokens
+                # Sum-reduction losses return float tensors (e.g. CrossEntropyLoss mask.sum().float());
+                # token denominators are integral, so keep the metric counter an int.
+                self.num_tokens += int(round(count))
             else:
                 if not isinstance(inputs, list):
                     inputs = [inputs]

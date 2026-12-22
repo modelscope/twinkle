@@ -8,7 +8,7 @@ from twinkle.loss.dpo import DPOLoss
 from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.optimizer_group import BaseOptimizerGroup
 from twinkle.model.transformers.transformers import OptimizerGroup, TransformersModel
-from twinkle.processor import InputProcessor, PrecollatedBatch
+from twinkle.processor import InputProcessor, PrecollatedBatch, precollated_sample_counts
 
 
 def _dp_sample_scale_worker(rank, init_file, output_dir):
@@ -79,8 +79,8 @@ def test_single_precollated_batch_uses_dp_sample_mean_scale(monkeypatch):
     optimizer_config._ensure_dp_group = lambda: None
     optimizer_config._dp_group = object()
     monkeypatch.setattr(micro_batch.dist, 'get_world_size', lambda group: 2)
-    monkeypatch.setattr(
-        micro_batch.dist, 'all_gather_object', lambda output, value, group: output.__setitem__(slice(None), [4, 2]))
+    monkeypatch.setattr(micro_batch.dist, 'get_backend', lambda group: 'gloo')
+    monkeypatch.setattr(micro_batch.dist, 'all_reduce', lambda tensor, op, group: tensor.fill_(6))
     seen = []
 
     class Harness:
@@ -122,6 +122,24 @@ def test_precollate_rows_rejects_worker_micro_batching():
         processor.precollate_rows([{'input_ids': [1]}, {'input_ids': [2]}], micro_batch_size=1)
 
 
+def test_precollate_rows_counts_rows_after_worker_expansion():
+    class ExpandingProcessor(InputProcessor):
+
+        def prepare_inputs(self, inputs, **kwargs):
+            return [row for group in inputs for row in group]
+
+        def align_routed_experts(self, rows, **kwargs):
+            return rows
+
+        def collate_fn(self, rows, **kwargs):
+            return {'rows': len(rows)}
+
+    batches = ExpandingProcessor().precollate_rows([[{'id': 1}, {'id': 2}], [{'id': 3}, {'id': 4}]])
+
+    assert precollated_sample_counts(batches) == [4]
+    assert batches[0]['rows'] == 4
+
+
 @pytest.mark.parametrize('model_cls', [TransformersModel, MegatronModel])
 @pytest.mark.parametrize('pending', [False, True])
 def test_precollated_preference_rejection_preserves_transaction_state(model_cls, pending):
@@ -151,8 +169,8 @@ def test_precollated_preference_scales_use_global_dp_samples(monkeypatch):
     from twinkle.model.micro_batch import sample_mean_micro_batch_scales
 
     monkeypatch.setattr(micro_batch.dist, 'get_world_size', lambda group: 2)
-    monkeypatch.setattr(
-        micro_batch.dist, 'all_gather_object', lambda output, value, group: output.__setitem__(slice(None), [4, 2]))
+    monkeypatch.setattr(micro_batch.dist, 'get_backend', lambda group: 'gloo')
+    monkeypatch.setattr(micro_batch.dist, 'all_reduce', lambda tensor, op, group: tensor.fill_(6))
     loss = DPOLoss(reference_free=True)
     inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=4)]
 
