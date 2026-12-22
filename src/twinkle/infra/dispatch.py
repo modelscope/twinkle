@@ -713,6 +713,16 @@ def _peek_pending_dependencies(handle):
         return list(deps) if deps else None
 
 
+def _await_dependencies(dependencies) -> None:
+    """Wait for deferred predecessors one at a time so a failure beats a stranded peer."""
+    import ray
+
+    pending = list(dependencies)
+    while pending:
+        ready, pending = ray.wait(pending, num_returns=1, fetch_local=False)
+        ray.get(ready)
+
+
 def _clear_pending_dependencies(handle, refs) -> None:
     if getattr(handle, '_pending_lock', None) is None:
         return
@@ -740,8 +750,12 @@ def _settle_ready_dependencies(handle) -> None:
         return
     try:
         ray.get(ready)
-    finally:
-        _clear_pending_dependencies(handle, ready)
+    except BaseException:
+        # A failed rank can strand its collective peers forever; dropping only the ready refs
+        # would hand those stranded refs to the next call's worker wait and poison the handle.
+        _clear_pending_dependencies(handle, snapshot)
+        raise
+    _clear_pending_dependencies(handle, ready)
 
 
 def _raise_pending_failures(handle) -> None:
@@ -881,7 +895,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                     sticky_key: Optional[Union[str, Callable]] = None,
                     stash: Optional[Union[bool, Sequence[Union[int, str]]]] = None,
                     offload_blocking: bool = False,
-                    defer_unread: bool = False):
+                    defer_unread: Union[bool, Callable[..., bool]] = False):
     """Patch each method called from remote(which class should be decorated with `remote_class`) with this decorator.
 
     Args:
@@ -945,7 +959,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
         defer_unread: Return without waiting for this call's result and do not poll it before the
             next call. Instead the next call carries these refs as hidden dependencies resolved by
             Ray before any worker body runs, so a failed predecessor still blocks every rank's next
-            step without a driver-side round trip.
+            step without a driver-side round trip. A callable takes ``(args, kwargs)`` and selects
+            the behavior per call.
     """ # noqa
     if sticky_key is not None and not enable_continous_work:
         raise ValueError('remote_function(sticky_key=...) requires enable_continous_work=True.')
@@ -1065,7 +1080,8 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             _local_lazy_collect = infra._lazy_collect if lazy_collect is None else lazy_collect
             if _local_lazy_collect:
                 if not sync:
-                    if defer_unread:
+                    defer_this = defer_unread(*args, **kwargs) if callable(defer_unread) else defer_unread
+                    if defer_this:
                         _track_deferred_dependency(self, result, result_func)
                     else:
                         _track_unread(self, result, result_func, deferred=offload_blocking)
@@ -1100,8 +1116,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                 # Resolved before the worker body runs; popping avoids leaking it to the method.
                 dependencies = kwargs.pop('_twinkle_dependency', None)
                 if dependencies:
-                    import ray
-                    ray.get(dependencies)
+                    _await_dependencies(dependencies)
                 if infra._mode == 'local':
                     # The same entry the ray path runs: Future resolution, the drain check and
                     # stash apply here too (stash is a no-op outside a worker).
@@ -1162,8 +1177,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             dispatch_context = kwargs.pop('_dispatch_context', None)
             dependencies = kwargs.pop('_twinkle_dependency', None)
             if dependencies:
-                import ray
-                ray.get(dependencies)
+                _await_dependencies(dependencies)
             try:
                 return _run_here(self, args, kwargs, dispatch_context)
             except WorkerDraining:

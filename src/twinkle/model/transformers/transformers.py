@@ -1503,7 +1503,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         kwargs.pop('compute_loss', None)
         self._fill_deepspeed_auto(kwargs)
         self._lazy_wrap_model()
-        if self.model.training:
+        if not getattr(self, '_eval_mode', False) and self.model.training:
             self.model.eval()
         with torch.no_grad():
             processor: InputProcessor = optimizer_config.processor
@@ -2047,7 +2047,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             **kwargs,
         )
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', defer_unread=True)
+    @remote_function(
+        dispatch='slice_dp',
+        collect='tensor_dict',
+        defer_unread=lambda *args, **kwargs: kwargs.get('return_outputs') is False)
     @timed
     def forward_backward(
         self,
@@ -3447,6 +3450,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 gradient_accumulation_steps: The number of gradient accumulation steps
         """
         self._patch_adapter(adapter_name, config_or_dir, **kwargs)
+        # New adapter modules may be created in training mode; invalidate the frozen-actor shortcut.
+        self._eval_mode = False
 
     @remote_function()
     @timed

@@ -11,6 +11,9 @@ from typing import Any, Callable, Literal
 
 from twinkle.processor.precollate import precollated_sample_counts
 from twinkle.processor.tasks import get_task_spec
+from twinkle.utils import get_logger
+
+logger = get_logger()
 
 
 @dataclass(frozen=True)
@@ -48,6 +51,9 @@ class MicroBatchConfig:
         if 'micro_batch_size' in kwargs and kwargs['micro_batch_size'] is None:
             if kwargs.get('dynamic_batching') or kwargs.get('max_tokens_per_micro_batch') is not None:
                 raise ValueError('micro_batch_size is required when configuring micro-batching')
+            ignored = {name: kwargs[name] for name in ('packing_algorithm', 'micro_batch_order') if name in kwargs}
+            if ignored:
+                logger.warning('micro_batch_size is None; ignoring micro-batch options: %s', sorted(ignored))
             for name in option_names:
                 kwargs.pop(name, None)
             return None
@@ -441,14 +447,24 @@ def global_loss_normalizer(local_normalizer, dp_group, device, cp_size=1):
     return normalizer
 
 
-def sample_mean_micro_batch_scales(inputs, loss_instance, plan, dp_group=None):
-    """Weight sample-mean micro-batches so a DP average is the global sample mean."""
+def sample_mean_micro_batch_scales(inputs, loss_instance, plan, dp_group=None, *, batch_size=None):
+    """Weight sample-mean micro-batches so a DP average is the global sample mean.
+
+    ``batch_size`` names the index space ``plan`` addresses when flattened rows are planned
+    separately from the packed groups in ``inputs``; omitted, plans index ``inputs`` directly.
+    """
     weighted = loss_instance.sample_mean_micro_batches
     counts = precollated_sample_counts(inputs) if weighted else None
-    local_total = sum(counts) if counts is not None else len(inputs)
+    if counts is not None:
+        local_total = sum(counts)
+    else:
+        local_total = len(inputs) if batch_size is None else batch_size
     if weighted and local_total <= 0:
         raise ValueError('sample-mean micro-batches must contain at least one sample')
-    scales = [loss_instance.micro_batch_scale(inputs, indices) for indices in plan]
+    if batch_size is not None and batch_size != len(inputs):
+        scales = [loss_instance.micro_batch_scale(inputs, indices, batch_size=batch_size) for indices in plan]
+    else:
+        scales = [loss_instance.micro_batch_scale(inputs, indices) for indices in plan]
     if not weighted or dp_group is None or dist.get_world_size(dp_group) == 1:
         return scales
     world_size = dist.get_world_size(dp_group)

@@ -29,8 +29,8 @@ class RewardLoss(Loss):
         super().__init__()
         self.center_rewards_coefficient = center_rewards_coefficient or 0.0
 
-    def micro_batch_scale(self, inputs, indices):
-        return self.sample_mean_micro_batch_scale(inputs, indices)
+    def micro_batch_scale(self, inputs, indices, *, batch_size=None):
+        return self.sample_mean_micro_batch_scale(inputs, indices, batch_size=batch_size)
 
     def __call__(self, inputs, outputs, **kwargs) -> LossOutput:
         import torch  # noqa: F811 - runtime import; the module-level one is TYPE_CHECKING only

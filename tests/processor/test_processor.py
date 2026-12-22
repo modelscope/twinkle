@@ -196,7 +196,7 @@ class TestContextParallelMode:
         assert row['input_ids'].shape == (1, 8)
         assert row['input_ids'].tolist() == [[1, 2, 3, 4, 5, 6, 0, 0]]
         assert row['labels'].tolist() == [[1, 2, 3, 4, 5, 6, -100, -100]]
-        assert row['position_ids'].tolist() == [[0, 1, 2, 3, 4, 5, 0, 1]]
+        assert row['position_ids'].tolist() == [[0, 1, 2, 3, 4, 5, 2, 3]]
         assert row['loss_scale'].tolist() == [[1.0] * 6 + [0.0, 0.0]]
         assert row['reward'].shape == (1, 3) and row['labels_scalar'] == 1
         left_padded = proc.pad_cp_batch([{
@@ -208,6 +208,22 @@ class TestContextParallelMode:
         untouched = [{'input_ids': torch.arange(6)}]
         assert InputProcessor(framework='megatron').pad_cp_batch(untouched) is untouched
         assert untouched[0]['input_ids'].shape == (6, )
+
+    def test_pad_cp_batch_single_pad_does_not_look_packed(self):
+        mesh = SimpleNamespace(cp_world_size=2, cp_rank=0, tp_world_size=1, sequence_parallel=False)
+        proc = InputProcessor(device_mesh=mesh, framework='megatron')
+        proc.device_mesh = mesh
+        input_row = {
+            'input_ids': torch.tensor([[1, 2, 3]]),
+            'labels': torch.tensor([[1, 2, 3]]),
+            'position_ids': torch.tensor([[0, 1, 2]]),
+        }
+
+        padded = proc.pad_cp_batch([input_row])[0]
+
+        assert padded['position_ids'].tolist() == [[0, 1, 2, 3]]
+        assert not proc._is_packed_position_ids(padded['position_ids'])
+        assert 'packed_seq_params' not in proc.add_extra_padding_free_args([padded], padding_free=False)[0]
 
     def test_packed_single_token_segment_is_padded_per_segment_under_cp(self):
         mesh = SimpleNamespace(cp_world_size=2, cp_rank=0, tp_world_size=1, sequence_parallel=False)

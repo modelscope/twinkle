@@ -3,6 +3,9 @@ from typing import Any, Dict, List, Tuple, Union
 
 from twinkle import Platform, torch_util
 from twinkle.data_format import InputFeature, ModelOutput
+from twinkle.utils import get_logger
+
+logger = get_logger()
 
 
 def format_grad_norm(grad_norm: float) -> str:
@@ -108,9 +111,13 @@ class Metric:
         for tensor in gathered:
             data = tensor.tolist()
             if data[-1] < 0.5:
+                logger.warning_once('%s scalar gather schema mismatch; falling back to gather_object',
+                                    type(self).__name__)
                 return None
             optional = data[len(schema) * 2:len(schema) * 2 + len(optional_keys)]
             if any(flag > 0.5 for flag in optional):
+                logger.warning_once('%s scalar gather has optional keys; falling back to gather_object',
+                                    type(self).__name__)
                 return None
             reconstructed = {}
             offset = 0

@@ -1030,6 +1030,9 @@ class TrainableModel(ABC):
         modules = model if isinstance(model, (list, tuple)) else [model]
         for module in modules:
             module.train(not enabled)
+        wrappers = self.model if isinstance(self.model, (list, tuple)) else [self.model]
+        for module in wrappers:
+            module.training = not enabled
         self._eval_mode = bool(enabled)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)

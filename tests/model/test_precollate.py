@@ -203,6 +203,15 @@ def test_slice_loss_kwargs_unwraps_only_reference_logps():
     assert sliced[0]['label'] == [True]
 
 
+def test_sample_mean_scales_use_plan_index_space_for_packed_groups():
+    from twinkle.model.micro_batch import sample_mean_micro_batch_scales
+
+    loss = DPOLoss(reference_free=True)
+    inputs = [[{'labels': [1]}, {'labels': [2]}], [{'labels': [3]}, {'labels': [4]}]]
+    scales = sample_mean_micro_batch_scales(inputs, loss, [[0, 1], [2, 3]], batch_size=4)
+    assert scales == [pytest.approx(0.5), pytest.approx(0.5)]
+
+
 def test_sample_mean_scales_reject_zero_count_before_division():
     from twinkle.model.micro_batch import sample_mean_micro_batch_scales
 

@@ -33,6 +33,29 @@ class LossMetric(Metric):
         self.num_tokens = 0
         self.channel_loss = {}
 
+    @staticmethod
+    def _deferred_tensor(value):
+        device = getattr(value, 'device', None)
+        if hasattr(value, 'detach') and device is not None and getattr(device, 'type', None) != 'cpu':
+            return value.detach().float()
+        return None
+
+    @classmethod
+    def _sum_value(cls, current, value, *, integral=False):
+        tensor = cls._deferred_tensor(value)
+        if tensor is not None:
+            return current + tensor
+        number = value.item() if hasattr(value, 'item') else value
+        if integral:
+            number = int(round(number))
+        return current + number
+
+    @staticmethod
+    def _number(value, *, integral=False):
+        if hasattr(value, 'detach') and hasattr(value, 'item'):
+            value = value.detach().item()
+        return int(round(value)) if integral else value
+
     def accumulate(self, inputs: Union[InputFeature, List[InputFeature]], outputs: ModelOutput, **kwargs):
         if 'loss' not in outputs:
             return
@@ -41,29 +64,26 @@ class LossMetric(Metric):
         if loss_reduction == 'sum':
             output_num_tokens = outputs.get('num_tokens')
             if output_num_tokens is not None:
-                count = output_num_tokens.item() if hasattr(output_num_tokens, 'item') else output_num_tokens
                 # Sum-reduction losses return float tensors (e.g. CrossEntropyLoss mask.sum().float());
                 # token denominators are integral, so keep the metric counter an int.
-                self.num_tokens += int(round(count))
+                self.num_tokens = self._sum_value(self.num_tokens, output_num_tokens, integral=True)
             else:
                 if not isinstance(inputs, list):
                     inputs = [inputs]
                 for input in inputs:
                     # Fallback for losses that do not expose an explicit token denominator in outputs.
                     labels = input['labels']
-                    self.num_tokens += (labels >= 0).sum().item()
+                    self.num_tokens = self._sum_value(self.num_tokens, (labels >= 0).sum(), integral=True)
         grad_norm = kwargs.get('grad_norm')
         if grad_norm is not None:
             self.grad_norm = grad_norm
 
-        self.total_loss += loss.item() if hasattr(loss, 'item') else loss
+        self.total_loss = self._sum_value(self.total_loss, loss)
         self.total_count += 1
         for channel, stats in outputs.get('channel_loss', {}).items():
-            loss_sum = stats[0].item() if hasattr(stats[0], 'item') else stats[0]
-            token_count = stats[1].item() if hasattr(stats[1], 'item') else stats[1]
             current = self.channel_loss.setdefault(channel, [0.0, 0.0])
-            current[0] += loss_sum
-            current[1] += token_count
+            current[0] = self._sum_value(current[0], stats[0])
+            current[1] = self._sum_value(current[1], stats[1])
 
     def reset(self):
         self.total_loss = 0
@@ -74,11 +94,14 @@ class LossMetric(Metric):
 
     def calculate(self):
         local_results = [{
-            'loss': self.total_loss,
+            'loss': self._number(self.total_loss),
             'count': self.total_count,
             'grad_norm': self.grad_norm,
-            'num_tokens': self.num_tokens,
-            'channel_loss': self.channel_loss,
+            'num_tokens': self._number(self.num_tokens, integral=True),
+            'channel_loss': {
+                channel: [self._number(stats[0]), self._number(stats[1])]
+                for channel, stats in self.channel_loss.items()
+            },
         }]
         all_results = self.gather_results(local_results)
 

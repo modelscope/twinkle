@@ -160,13 +160,23 @@ class LazyCollect:
         return self._project('getitem', key)
 
     def split(self, parts):
-        """Slice the collected value along its first axis lazily.
+        """Slice the collected value along its first axis in ONE remote projection.
 
-        The parts are views over this handle: nothing is fetched until a consumer materialises
-        its own slice. ``parts`` is a sequence of ``slice`` objects (or int indices).
+        The projection task runs asynchronously; each returned view waits for that single
+        collection and fetches only its own slice when consumed, so consumers neither each
+        collect the full source nor make the driver wait for collection.
         """
         self._notify_read()
-        return [_LazyView(self, part=part) for part in parts]
+        parts = list(parts)
+        if not parts:
+            return []
+        remote = RayHelper._get_remote_component(_split_collected)
+        split_ref = remote.options(num_cpus=0).remote(self._futures, self._method, self._collect_func, self.device_mesh,
+                                                      parts, self._timeout)
+        return [
+            _LazySplitView(self, split_ref, index, self._collect_func, self.device_mesh, self._timeout)
+            for index in range(len(parts))
+        ]
 
     def field(self, key, default=None):
         """A lazy view of one mapping field, resolved where the value is consumed."""
@@ -220,6 +230,55 @@ class _LazyView(LazyCollect):
     def split(self, parts):
         self._notify_read()
         return [_LazyView(self, part=part) for part in parts]
+
+
+class _LazySplitView(LazyCollect):
+    """One slice of an asynchronous split projection; fetching it does not re-collect the source."""
+
+    def __init__(self, source: LazyCollect, split_ref, index: int, collect_func, device_mesh, timeout=None):
+        super().__init__([split_ref], 'none', collect_func, device_mesh, timeout=timeout)
+        self._source = source
+        self._split_ref = split_ref
+        self._index = index
+
+    def _notify_read(self) -> None:
+        super()._notify_read()
+        self._source._notify_read()
+
+    def _get_result(self, fetched: Optional[Dict[Any, Any]] = None):
+        import ray
+        self._notify_read()
+        if not self._has_result:
+            values = dict(fetched or {})
+            refs = values.get(self._split_ref)
+            if refs is None:
+                refs = ray.get(self._split_ref, timeout=self._timeout)
+            slice_ref = refs[self._index]
+            self._result = values.get(slice_ref, None)
+            if slice_ref not in values:
+                self._result = ray.get(slice_ref, timeout=self._timeout)
+            self._has_result = True
+        return self._result
+
+    def _project(self, operation, *arguments):
+        self._notify_read()
+        remote = RayHelper._get_remote_component(_project_lazy_value)
+        ref = remote.options(num_cpus=0).remote(self, operation, arguments, self._timeout)
+        return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
+
+    def split(self, parts):
+        self._notify_read()
+        return [_LazyView(self, part=part) for part in parts]
+
+
+def _split_collected(futures, method, collect_func, device_mesh, parts, timeout):
+    """Collect once and put each first-axis slice as its own object; returns the refs in ``parts`` order."""
+    import ray
+
+    value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
+    while RayHelper._is_handle(value):
+        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    return [ray.put(value[part]) for part in parts]
 
 
 def _completion_token(refs):

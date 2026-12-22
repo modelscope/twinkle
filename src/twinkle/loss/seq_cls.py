@@ -30,8 +30,8 @@ class SeqClsLoss(Loss):
         self.problem_type = problem_type
         self.num_labels = num_labels
 
-    def micro_batch_scale(self, inputs, indices):
-        return self.sample_mean_micro_batch_scale(inputs, indices)
+    def micro_batch_scale(self, inputs, indices, *, batch_size=None):
+        return self.sample_mean_micro_batch_scale(inputs, indices, batch_size=batch_size)
 
     def __call__(self, inputs, outputs, **kwargs) -> LossOutput:
         logits = outputs['logits']

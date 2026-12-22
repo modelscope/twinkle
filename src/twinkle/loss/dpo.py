@@ -35,8 +35,8 @@ class PreferenceLossBase(Loss):
     def __init__(self, ignore_index: int = -100):
         self.ignore_index = ignore_index
 
-    def micro_batch_scale(self, inputs, indices):
-        return self.sample_mean_micro_batch_scale(inputs, indices)
+    def micro_batch_scale(self, inputs, indices, *, batch_size=None):
+        return self.sample_mean_micro_batch_scale(inputs, indices, batch_size=batch_size)
 
     def _compute_logps_from_logits(
         self,

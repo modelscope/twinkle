@@ -79,6 +79,11 @@ class _DeferredComponent:
             raise ValueError('deferred step failed')
         return 7
 
+    @remote_function(dispatch='all', lazy_collect=True,
+                     defer_unread=lambda *args, **kwargs: kwargs.get('defer') is True)
+    def deferred_conditional(self, defer=False):
+        return 11
+
     @remote_function(dispatch='all', lazy_collect=False)
     def bump_counter(self):
         self.counter = getattr(self, 'counter', 0) + 1
@@ -226,6 +231,20 @@ def test_ready_deferred_dependencies_are_settled_without_read():
         assert h._pending_dependencies == []
     finally:
         ray.kill(h._actors[0], no_restart=True)
+
+
+def test_defer_unread_callable_selects_per_call():
+    h1 = SimpleNamespace(_actors=[_DeferredActor.remote()], _max_concurrency=None)
+    h2 = SimpleNamespace(_actors=[_DeferredActor.remote()], _max_concurrency=None)
+    try:
+        _DeferredComponent.deferred_conditional(h1, defer=False)
+        assert not getattr(h1, '_pending_dependencies', None)
+        assert getattr(h1, '_pending_refs', None)
+        _DeferredComponent.deferred_conditional(h2, defer=True)
+        assert getattr(h2, '_pending_dependencies', None)
+    finally:
+        ray.kill(h1._actors[0], no_restart=True)
+        ray.kill(h2._actors[0], no_restart=True)
 
 
 def test_local_mode_unchanged():

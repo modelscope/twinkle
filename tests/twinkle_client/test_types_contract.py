@@ -83,7 +83,6 @@ def test_void_response_names_are_canonical_ok_response_aliases() -> None:
         'LoadResponse',
         'SetTemplateResponse',
         'SetProcessorResponse',
-        'ClipGradAndStepResponse',
         'ApplyPatchResponse',
         'AddMetricResponse',
     ):

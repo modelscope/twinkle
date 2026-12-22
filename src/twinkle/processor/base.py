@@ -494,8 +494,7 @@ class InputProcessor(PrecollateMixin):
                     batch[key] = self._pad_token_column(value, segments, divisor, pad_value).movedim(-1, 1)
                 elif key == 'position_ids' and len(segments) == 1 and not precollated:
                     pad = (-seq_len) % divisor
-                    tail = torch.arange(
-                        divisor, dtype=value.dtype, device=value.device).repeat(pad // divisor + 1)[:pad]
+                    tail = torch.arange(divisor - pad, divisor, dtype=value.dtype, device=value.device)
                     tail = tail.view(*([1] * (value.ndim - 1)), -1).expand(*value.shape[:-1], pad)
                     batch[key] = torch.cat([value, tail], dim=-1)
                 elif key == 'attention_mask' and value.dim() == 4:

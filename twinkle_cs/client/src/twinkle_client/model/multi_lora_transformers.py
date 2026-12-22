@@ -404,14 +404,21 @@ class MultiLoraTransformersModel:
             norm_type=norm_type,
             **kwargs)
 
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type: int = 2, **kwargs) -> None:
+    def clip_grad_and_step(self,
+                           max_grad_norm: float = 1.0,
+                           norm_type: int = 2,
+                           return_metrics: bool = False,
+                           **kwargs) -> model_types.ClipGradAndStepResponse | None:
         """Clip gradient norm and execute optimizer step in one call."""
-        self._submit(
+        values = {'return_metrics': True} if return_metrics else {}
+        response_cls = model_types.ClipGradAndStepResponse if return_metrics else None
+        return self._submit(
             'clip_grad_and_step',
             model_types.ClipGradAndStepRequest,
-            None,
+            response_cls,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,
+            **values,
             **kwargs)
 
     # ── Plugin setters ──

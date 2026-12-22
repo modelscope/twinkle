@@ -716,7 +716,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         """Let runtimes observe failures in an operation that can affect other ranks."""
         return contextlib.nullcontext()
 
-    @remote_function(dispatch='slice_dp', collect='tensor_dict', defer_unread=True)
+    @remote_function(
+        dispatch='slice_dp',
+        collect='tensor_dict',
+        defer_unread=lambda *args, **kwargs: kwargs.get('return_outputs') is False)
     @timed
     def forward_backward(self,
                          *,
@@ -908,8 +911,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             ]
         micro_batch_scales = None
         if compute_loss and loss_instance.sample_mean_micro_batches:
-            micro_batch_scales = sample_mean_micro_batch_scales(precollated_inputs, loss_instance, loss_plan,
-                                                                dp_cp_group)
+            micro_batch_scales = sample_mean_micro_batch_scales(
+                precollated_inputs, loss_instance, loss_plan, dp_cp_group, batch_size=plan_batch_size)
         loss_extra_kwargs_per_mb = slice_loss_kwargs(
             loss_instance, precollated_inputs, kwargs, loss_plan, batch_size=plan_batch_size)
         _mb_counter = [0]  # mutable counter for closure

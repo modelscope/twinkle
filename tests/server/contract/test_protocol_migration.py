@@ -41,6 +41,22 @@ def test_protocol_exports_match_committed_snapshot() -> None:
 
 
 
+def test_backend_request_fields_keep_new_training_arguments_on_wire() -> None:
+    from twinkle.protocol.types import ClipGradAndStepRequest, ClipGradAndStepResponse, ForwardBackwardTaskRequest
+    from twinkle_server.lifecycle.submit import backend_kwargs
+    from twinkle_client._request_builder import build_request
+
+    clip = build_request(
+        ClipGradAndStepRequest, training_id='training-1', adapter_name='default', return_metrics=True)
+    assert clip.return_metrics is True
+    assert backend_kwargs(clip)['return_metrics'] is True
+    assert ClipGradAndStepResponse.model_validate({'result': {'loss': '0.1'}}).result == {'loss': '0.1'}
+    forward = build_request(
+        ForwardBackwardTaskRequest, training_id='training-1', adapter_name='default', inputs=[], return_outputs=False)
+    assert forward.return_outputs is False
+    assert backend_kwargs(forward)['return_outputs'] is False
+
+
 def test_sampler_patch_request_has_no_training_handle() -> None:
     from twinkle.protocol.types import ApplyPatchRequest, SamplerApplyPatchRequest
     from twinkle_server.lifecycle.submit import backend_kwargs

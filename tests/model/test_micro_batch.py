@@ -836,7 +836,7 @@ class TestMicroBatchConfigFromKwargs:
         assert MicroBatchConfig.from_kwargs({}) is None
         assert MicroBatchConfig.from_kwargs({'learning_rate': 0.1}) is None
 
-    def test_none_micro_batch_size_disables_micro_batching(self):
+    def test_none_micro_batch_size_disables_micro_batching(self, caplog):
         kwargs = {
             'micro_batch_size': None,
             'dynamic_batching': False,
@@ -847,6 +847,7 @@ class TestMicroBatchConfigFromKwargs:
 
         assert MicroBatchConfig.from_kwargs(kwargs) is None
         assert kwargs == {'learning_rate': 0.1}
+        assert 'ignoring micro-batch options' in caplog.text
 
     def test_none_micro_batch_size_rejects_dynamic_batching(self):
         with pytest.raises(ValueError, match='micro_batch_size is required'):

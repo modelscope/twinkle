@@ -431,12 +431,14 @@ def _register_model_twinkle_routes(app: FastAPI, self_fn: Callable[[], ModelMana
         self: ModelManagement = Depends(self_fn)) -> types.TaskEnvelope:
 
         async def _call(self, body, adapter_name, token):
-            await self.call_backend(
+            ret = await self.call_backend(
                 self.model.clip_grad_and_step,
                 max_grad_norm=body.max_grad_norm,
                 norm_type=body.norm_type,
                 adapter_name=self.resolve_model_adapter_name(adapter_name),
                 **backend_kwargs(body))
+            if body.return_metrics:
+                return {'result': ret}
 
         return await run_submit(self, request, body, task_type='clip_grad_and_step', backend_call=_call)
 

@@ -89,6 +89,7 @@ class ClipGradAndStepRequest(ClipGradNormRequest):
     """Body of ``POST /twinkle/clip_grad_and_step``."""
 
     optim_params: dict[str, JsonValue] | None = backend_kwarg(default=None)
+    return_metrics: bool | None = backend_kwarg(default=None)
 
 
 class CalculateMetricRequest(TrainingRequest):
@@ -161,6 +162,7 @@ class ForwardBackwardTaskRequest(_InlineForwardBase):
     seq_id: int | None = None
     sync_gradients: bool | None = backend_kwarg(default=None)
     loss_scale: float | None = backend_kwarg(default=None)
+    return_outputs: bool | None = backend_kwarg(default=None)
 
 
 # Data-plane forward family: ``input_refs``/``input_field``/``kwarg_fields`` are control fields;
@@ -399,7 +401,7 @@ SetLrSchedulerResponse = OkResponse
 LoadResponse = OkResponse
 SetTemplateResponse = OkResponse
 SetProcessorResponse = OkResponse
-ClipGradAndStepResponse = OkResponse
+ClipGradAndStepResponse = ModelResult
 ApplyPatchResponse = OkResponse
 AddMetricResponse = OkResponse
 
