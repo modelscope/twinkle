@@ -2083,7 +2083,15 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     def _mcore_async_calls_queue(self):
         """The mcore-native async write queue, owned per model instance (no megatron global args)."""
         if self._mcore_async_queue is None:
-            from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue
+            try:
+                from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue
+            except ImportError:
+                from megatron.core.dist_checkpointing.strategies.nvrx import NVRX_MIN_VERSION, is_nvrx_min_version
+                if not is_nvrx_min_version():
+                    raise ImportError(
+                        f'megatron-core async checkpointing requires nvidia-resiliency-ext>={NVRX_MIN_VERSION}; '
+                        'install it to enable async saves.') from None
+                from nvidia_resiliency_ext.checkpointing.async_ckpt.core import AsyncCallsQueue
             self._mcore_async_queue = AsyncCallsQueue(persistent=False)
         return self._mcore_async_queue
 

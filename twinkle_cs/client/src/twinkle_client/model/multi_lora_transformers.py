@@ -407,18 +407,20 @@ class MultiLoraTransformersModel:
     def clip_grad_and_step(self,
                            max_grad_norm: float = 1.0,
                            norm_type: int = 2,
+                           *,
                            return_metrics: bool = False,
                            **kwargs) -> model_types.ClipGradAndStepResponse | None:
-        """Clip gradient norm and execute optimizer step in one call."""
-        values = {'return_metrics': True} if return_metrics else {}
-        response_cls = model_types.ClipGradAndStepResponse if return_metrics else None
+        """Clip gradients and step, optionally consuming training metrics in the same call.
+
+        A metric failure can occur after the optimizer ran. Do not resubmit the step to retry metrics.
+        """
         return self._submit(
             'clip_grad_and_step',
             model_types.ClipGradAndStepRequest,
-            response_cls,
+            model_types.ClipGradAndStepResponse if return_metrics is True else None,
+            return_metrics=None if return_metrics is False else return_metrics,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,
-            **values,
             **kwargs)
 
     # ── Plugin setters ──

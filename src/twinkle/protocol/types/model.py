@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pydantic import UUID4, Field, JsonValue, StrictInt, field_validator, model_validator
+from pydantic import UUID4, Field, JsonValue, StrictBool, StrictInt, field_validator, model_validator
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from .base import ResponseModel, StrictRequest, backend_kwarg, backend_only, passthrough
@@ -89,7 +89,7 @@ class ClipGradAndStepRequest(ClipGradNormRequest):
     """Body of ``POST /twinkle/clip_grad_and_step``."""
 
     optim_params: dict[str, JsonValue] | None = backend_kwarg(default=None)
-    return_metrics: bool | None = backend_kwarg(default=None)
+    return_metrics: StrictBool | None = backend_kwarg(default=None)
 
 
 class CalculateMetricRequest(TrainingRequest):

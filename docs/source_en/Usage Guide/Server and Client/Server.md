@@ -4,6 +4,8 @@
 
 Before starting the Server, **you must start and configure the Ray nodes first**. Only after the Ray nodes are configured correctly can the Server allocate and occupy resources (GPU, CPU, etc.) correctly.
 
+For Megatron reproducibility checks, export `NVTE_ALLOW_NONDETERMINISTIC_ALGO=0` on each training node before starting Ray. This selects deterministic attention kernels where supported by Transformer Engine. It may reduce throughput and does not guarantee full training reproducibility.
+
 ### Start Ray nodes
 
 A Ray cluster consists of multiple nodes, and each node can be configured with different resources. The steps are as follows:

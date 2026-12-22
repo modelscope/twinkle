@@ -11,7 +11,7 @@ if TYPE_CHECKING:
     from .app import ModelManagement
 
 from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager
-from twinkle_server.exceptions import RequestRejectedError
+from twinkle_server.exceptions import MissingGradientsError, RequestRejectedError
 from twinkle_server.lifecycle.submit import submit_training_task
 from twinkle_server.validation import assert_sampler_weights_supported
 from twinkle_server.validation.tinker_loss import validate_tinker_loss
@@ -172,8 +172,9 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             self.assert_resource_exists(adapter_name)
             model_adapter = self.resolve_model_adapter_name(adapter_name)
             if not self.get_training_state(adapter_name).grad_ready:
-                raise RuntimeError(f'No accumulated gradients for adapter={adapter_name}; '
-                                   'call forward_backward before optim_step')
+                raise MissingGradientsError(
+                    'No accumulated gradients. Run forward_backward successfully before each optim_step.',
+                    seq_id=body.seq_id)
             await self.call_backend(self.model.tinker_step, adam_params=body.adam_params, adapter_name=model_adapter)
             self.get_training_state(adapter_name).grad_ready = False
             metrics = await self.call_backend(

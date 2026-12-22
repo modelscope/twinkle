@@ -92,6 +92,58 @@ class _SchedulingManagement:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['legacy', 'metrics', 'metric_failure'])
+async def test_step_and_metrics_share_one_task_and_training_handle(mode):
+    from unittest.mock import AsyncMock
+
+    from tests.server.state.fake_backend import FakeBackend
+    from twinkle_server.state import ServerState
+
+    management = _SchedulingManagement()
+    calls = []
+
+    def step(**kwargs):
+        calls.append(('step', kwargs))
+        if mode == 'metric_failure':
+            raise RuntimeError('metric failed')
+        return {'loss': 1.25} if kwargs.get('return_metrics') else None
+
+    management.clip_grad_and_step = step
+    app = FastAPI()
+    _register_model_twinkle_routes(app, lambda: management)
+    route = next(r for r in app.routes if getattr(r, 'path', None) == '/twinkle/clip_grad_and_step')
+    request = Request({'type': 'http', 'headers': []})
+    request.state.session_id = 'session'
+
+    class LegacyStep(types.ClipGradNormRequest):
+        optim_params: dict | None = types.backend_kwarg(default=None)
+
+    kwargs = dict(training_id='owned', adapter_name='label', optim_params={'lr': 0.01})
+    if mode == 'legacy':
+        body = LegacyStep(**kwargs)
+    else:
+        body = types.ClipGradAndStepRequest(
+            **kwargs, return_metrics=True, seq_id=7 if mode == 'metric_failure' else None)
+
+    if mode == 'metric_failure':
+        management.state = ServerState(backend=FakeBackend())
+        management.sequence_retention_s = 3600
+        management.state.get_future = AsyncMock(return_value={'status': 'failed'})
+        management._peek_terminal = AsyncMock(return_value='prior failure')
+        with pytest.raises(RuntimeError, match='metric failed'):
+            await route.endpoint(request, body, management)
+        assert await route.endpoint(request, body, management) == 'prior failure'
+    else:
+        response = await route.endpoint(request, body, management)
+        assert response.result == (None if mode == 'legacy' else {'result': {'loss': 1.25}})
+    expected = [('step', dict(adapter_name='owned', max_grad_norm=1.0, norm_type=2, optim_params={'lr': 0.01}))]
+    if mode != 'legacy':
+        expected[0][1]['return_metrics'] = True
+    assert calls == expected
+    assert len(management.scheduled) == 1
+
+
+@pytest.mark.asyncio
 async def test_forward_only_does_not_shard_output_field_names():
     from twinkle.infra.dispatch import _dispatch_args
     from twinkle.utils.device_mesh import DeviceMesh

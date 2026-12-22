@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 import pytest
+import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.requests import Request
@@ -216,6 +217,92 @@ class _SaveWeightsDummyManagement:
 
     async def call_backend(self, fn, /, *args, fence_on_error=False, wait_on_cancel=False, **kwargs):
         return fn(*args, **kwargs)
+
+
+@pytest_asyncio.fixture
+async def optim_step_queue(caplog):
+    import logging
+
+    from tests.server.state.fake_backend import FakeBackend
+    from tests.server.task_queue.helpers import _DummyQueue
+    from twinkle_server.state import ServerState
+    from twinkle_server.task_queue.worker import logger
+
+    management = _SaveWeightsDummyManagement()
+    management.model.tinker_calculate_metric.return_value = {}
+    queue = _DummyQueue()
+    queue.state = ServerState(backend=FakeBackend())
+    management.state = queue.state
+    management.sequence_retention_s = 60
+    management.schedule_task = queue.schedule_task
+    queue.enable_compute_worker()
+    metrics = MagicMock()
+    queue._compute_worker._task_metrics = metrics
+    app = FastAPI()
+    _register_model_tinker_routes(app, lambda: management)
+    endpoint = next(r.endpoint for r in app.routes if getattr(r, 'path', '') == '/tinker/optim_step')
+
+    async def submit(seq):
+        body = types.OptimStepRequest(model_id='model1', adam_params=types.AdamParams(), seq_id=seq)
+        ref = await endpoint(Request({'type': 'http', 'headers': []}), body, management)
+        return ref['request_id']
+
+    caplog.set_level(logging.INFO, logger=logger.name)
+    logger.addHandler(caplog.handler)
+    try:
+        yield management, submit, metrics
+    finally:
+        logger.removeHandler(caplog.handler)
+        await queue._compute_worker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('seq_id', [0, None, 2])
+async def test_optim_step_without_gradients_is_a_user_rejection(optim_step_queue, caplog, seq_id):
+    from tests.server.training.helpers import settle
+    from twinkle_server.gateway.tinker_handlers import _tinker_error_from_failure
+
+    management, submit, metrics = optim_step_queue
+    first = await submit(1)
+    assert (await settle(management.state, first))['status'] == 'completed'
+    assert management.training_state.grad_ready is False
+    assert await submit(1) == first
+
+    request_id = await submit(seq_id)
+    record = await settle(management.state, request_id)
+    management.model.tinker_step.assert_called_once()
+    assert record['status'] == 'failed'
+    failure = record['failure']
+    assert failure['reason_code'] == 'missing_gradients'
+    assert failure['attribution'] == 'user' and not failure.get('diagnostic')
+    error = _tinker_error_from_failure(failure, request_id=request_id)
+    assert (error['category'], error['error_code']) == ('user', 400)
+    assert 'forward_backward' in error['error'] and 'traceback' not in error
+    assert metrics.tasks_total.add.call_args.kwargs['attributes']['status'] == 'refused'
+    log, = [r for r in caplog.records if getattr(r, 'twinkle_task_id', None) == request_id]
+    assert log.twinkle_task_outcome == 'refused' and log.twinkle_reason_code == 'missing_gradients'
+    assert log.twinkle_grad_ready is False
+    if seq_id is None:
+        assert not hasattr(log, 'twinkle_seq_id')
+    else:
+        assert log.twinkle_seq_id == seq_id
+
+
+@pytest.mark.asyncio
+async def test_optim_step_backend_failure_remains_a_server_error(optim_step_queue):
+    from tests.server.training.helpers import settle
+    from twinkle_server.gateway.tinker_handlers import _tinker_error_from_failure
+
+    management, submit, metrics = optim_step_queue
+    management.model.tinker_step.side_effect = RuntimeError('optimizer failed')
+    request_id = await submit(1)
+    record = await settle(management.state, request_id)
+    assert record['status'] == 'failed'
+    assert record['failure']['reason_code'] == 'internal_error'
+    error = _tinker_error_from_failure(record['failure'], request_id=request_id)
+    assert (error['category'], error['error_code']) == ('server', 500)
+    assert 'optimizer failed' in error['traceback']
+    assert metrics.tasks_total.add.call_args.kwargs['attributes']['status'] == 'failed'
 
 
 @pytest.mark.asyncio
