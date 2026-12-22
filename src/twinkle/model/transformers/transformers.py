@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import contextlib
 import json
+import math
 import numpy as np
 import os
 import random
@@ -1872,6 +1873,76 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             dist.all_reduce(global_normalizer, op=dist.ReduceOp.SUM, group=optimizer_config._dp_group)
         return global_normalizer
 
+    def _global_streaming_units(self, inputs, loss_instance, optimizer_config):
+        units, local_scale = loss_instance.streaming_normalizer(inputs)
+        units = float(units)
+        local_scale = float(local_scale)
+        if not math.isfinite(units) or units < 0:
+            raise ValueError(f'streaming units must be finite and non-negative, got {units}')
+        if not math.isfinite(local_scale) or local_scale < 0:
+            raise ValueError(f'streaming local scale must be finite and non-negative, got {local_scale}')
+        reduced = torch.as_tensor(units, device=Platform.get_local_device(), dtype=torch.float32)
+        optimizer_config._ensure_dp_group()
+        if optimizer_config._dp_group is not None:
+            dist.all_reduce(reduced, op=dist.ReduceOp.SUM, group=optimizer_config._dp_group)
+        return float(reduced.item()), local_scale
+
+    def _streaming_unsupported_reason(self, optimizer_config, loss_instance) -> Optional[str]:
+        if self.strategy.owns_update_step():
+            return 'Streaming updates require the model to own the optimizer step; this strategy owns it internally.'
+        if optimizer_config.gradient_accumulation_steps != 1:
+            return ('Streaming updates already accumulate chunks inside one optimizer update; '
+                    f'set gradient_accumulation_steps=1 (got {optimizer_config.gradient_accumulation_steps}).')
+        if optimizer_config.optimizer is None:
+            return 'Streaming updates require an optimizer.'
+        if not getattr(loss_instance, 'supports_streaming', False):
+            return getattr(
+                loss_instance,
+                'streaming_unsupported_reason',
+                f'{type(loss_instance).__name__} does not support streaming updates.',
+            )
+        return None
+
+    @remote_function(dispatch='all', collect='first', lazy_collect=False)
+    def streaming_unsupported_reason(self,
+                                     adapter_name: Optional[str] = None,
+                                     loss_key: Optional[str] = None) -> Optional[str]:
+        """Return why chunked streaming backward cannot preserve the current update semantics, or None."""
+        adapter_name = adapter_name or self._get_default_group()
+        try:
+            optimizer_config = self.optimizer_group[adapter_name]
+            loss_instance = optimizer_config.get_loss(loss_key)
+        except (KeyError, ValueError) as exc:
+            return str(exc)
+        return self._streaming_unsupported_reason(optimizer_config, loss_instance)
+
+    def _scale_pending_gradients(self, adapter_name: str, factor: float) -> None:
+        """Scale the active adapter's accumulated gradients before the final streaming chunk."""
+        if not math.isfinite(factor) or factor <= 0:
+            raise ValueError(f'gradient scale must be finite and positive, got {factor}')
+        for parameter in self._get_trainable_parameters(adapter_name).values():
+            if parameter.grad is not None:
+                parameter.grad.mul_(factor)
+
+    def _check_pending_grad_scale(self, optimizer_config) -> None:
+        scaler = optimizer_config.scaler
+        saved = optimizer_config.pending_grad_scale
+        if scaler is None or saved is None:
+            return
+        current = float(scaler.get_scale())
+        if not math.isclose(current, saved, rel_tol=0.0, abs_tol=0.0):
+            raise RuntimeError(f'GradScaler scale changed from {saved} to {current} during a streaming update.')
+
+    def _record_pending_grad_scale(self, optimizer_config) -> None:
+        scaler = optimizer_config.scaler
+        current = None if scaler is None else float(scaler.get_scale())
+        if optimizer_config.pending_grad_scale is None:
+            optimizer_config.pending_grad_scale = current
+        elif current is not None and not math.isclose(
+                current, optimizer_config.pending_grad_scale, rel_tol=0.0, abs_tol=0.0):
+            raise RuntimeError(f'GradScaler scale changed from {optimizer_config.pending_grad_scale} to {current} '
+                               'during a streaming update.')
+
     def _forward_backward_micro_batch(
         self,
         *,
@@ -1923,6 +1994,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         loss_key,
         loss_weight,
         global_normalizer,
+        loss_scale_override=1.0,
         sync_gradients,
         increment_step,
         **kwargs,
@@ -1939,7 +2011,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             for key in ('output_frame', 'output_fields'):
                 if key in kwargs:
                     micro_kwargs[key] = kwargs[key]
-            micro_loss_scale = loss_instance.micro_batch_scale(inputs, indices)
+            micro_loss_scale = loss_instance.micro_batch_scale(inputs, indices) * loss_scale_override
             is_last_micro_batch = micro_batch_index == len(plan) - 1
             outputs = self._forward_backward_micro_batch(
                 inputs=[inputs[index] for index in indices],
@@ -1963,6 +2035,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         loss_key,
         loss_weight,
         normalize_globally,
+        global_normalizer=None,
+        loss_scale_override=1.0,
         sync_gradients,
         increment_step,
         **kwargs,
@@ -1979,8 +2053,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             inputs = optimizer_config.template.batch_encode(inputs)
 
         loss_instance = optimizer_config.get_loss(loss_key)
-        global_normalizer = (
-            self._global_loss_normalizer(inputs, loss_instance, optimizer_config) if normalize_globally else None)
+        if global_normalizer is None and normalize_globally:
+            global_normalizer = self._global_loss_normalizer(inputs, loss_instance, optimizer_config)
         micro_batch_config = MicroBatchConfig.from_kwargs(kwargs)
         if micro_batch_config is not None:
             return self._forward_backward_micro_batches(
@@ -1990,6 +2064,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 loss_key=loss_key,
                 loss_weight=loss_weight,
                 global_normalizer=global_normalizer,
+                loss_scale_override=loss_scale_override,
                 sync_gradients=sync_gradients,
                 increment_step=increment_step,
                 **kwargs,
@@ -2003,7 +2078,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             loss_key=loss_key,
             loss_weight=loss_weight,
             global_normalizer=global_normalizer,
-            loss_scale=1.0,
+            loss_scale=loss_scale_override,
             sync_gradients=sync_gradients,
             increment_step=increment_step,
             **kwargs,
@@ -2018,9 +2093,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         loss_key: Optional[str] = None,
         loss_weight: float = 1.0,
         finalize_gradients: bool = True,
+        streaming: bool = False,
         **kwargs,
     ):
-        """Run one homogeneous loss RPC and optionally finalize a two-RPC backward transaction."""
+        """Run one homogeneous loss RPC and optionally finalize a backward transaction.
+
+        ``streaming=True`` accumulates any number of complete-group chunks into one
+        optimizer update. The final chunk uses the update-wide additive denominator, so
+        chunk boundaries do not change the objective.
+        """
         _, output_fields, _ = self.resolve_output_frame_request(kwargs)
         if output_fields is not None:
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
@@ -2028,27 +2109,72 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=True)
         adapter_name = kwargs.get('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
-        completing_pending = optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
-        transactional = not finalize_gradients or completing_pending
+        loss_instance = optimizer_config.get_loss(loss_key)
+        if streaming:
+            requested_accumulation = kwargs.get('gradient_accumulation_steps')
+            if requested_accumulation not in (None, 1):
+                raise ValueError('Streaming updates already accumulate chunks inside one optimizer update; '
+                                 f'set gradient_accumulation_steps=1 (got {requested_accumulation}).')
+            reason = self._streaming_unsupported_reason(optimizer_config, loss_instance)
+            if reason:
+                raise ValueError(reason)
+            units, local_scale = self._global_streaming_units(inputs, loss_instance, optimizer_config)
+            total_units = optimizer_config.streaming_total_units(units)
+        else:
+            units = local_scale = total_units = None
+        completing_pending = optimizer_config.prepare_backward_transaction(
+            finalize_gradients,
+            loss_weight,
+            streaming=streaming,
+            loss_key=loss_key,
+        )
+        transactional = streaming or not finalize_gradients or completing_pending
         requested_sync = kwargs.pop('sync_gradients', None)
+        global_normalizer = None
+        loss_scale_override = 1.0
+        raw_scale = 1.0
+        if streaming:
+            loss_scale_override = local_scale
+            if finalize_gradients:
+                self._check_pending_grad_scale(optimizer_config)
+                dp_world_size = self.device_mesh._get_dp_fsdp_world_size() if self.device_mesh is not None else 1
+                raw_scale = dp_world_size / total_units if total_units > 0 else 1.0
+                self._scale_pending_gradients(adapter_name, raw_scale)
+                if total_units > 0:
+                    global_normalizer = torch.as_tensor(
+                        total_units,
+                        device=Platform.get_local_device(),
+                        dtype=torch.float32,
+                    )
         outputs = self._forward_backward_single(
             inputs=inputs,
             loss_key=loss_key,
             loss_weight=loss_weight,
-            normalize_globally=transactional,
+            normalize_globally=transactional and (not streaming or (finalize_gradients and total_units > 0)),
+            global_normalizer=global_normalizer,
+            loss_scale_override=loss_scale_override,
             sync_gradients=requested_sync if finalize_gradients else False,
             increment_step=finalize_gradients,
             **kwargs,
         )
+        if streaming and not finalize_gradients:
+            self._record_pending_grad_scale(optimizer_config)
         if not transactional:
             return self._detach_outputs(outputs)
 
         metric_step = optimizer_config.cur_step - 1 if finalize_gradients else optimizer_config.cur_step
-        optimizer_config.accumulate_metrics(True, include_default=False, metric_step=metric_step)
+        if not streaming:
+            optimizer_config.accumulate_metrics(True, include_default=False, metric_step=metric_step)
         status = optimizer_config.train_status
         status.inputs = None
         status.outputs = None
-        total_loss = optimizer_config.record_transaction_loss(outputs.get('loss', 0.0), finalize_gradients)
+        if streaming:
+            raw_loss = float(outputs.get('loss', 0.0))
+            if finalize_gradients:
+                raw_loss /= raw_scale
+            total_loss = optimizer_config.record_streaming_transaction(raw_loss, units, finalize_gradients)
+        else:
+            total_loss = optimizer_config.record_transaction_loss(outputs.get('loss', 0.0), finalize_gradients)
         if not finalize_gradients:
             return self._detach_outputs(outputs)
 
@@ -2058,7 +2184,24 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         status.outputs = ModelOutput(loss=total_loss)
         status.forward_kwargs = {}
         status.loss_reduction = 'mean'
+        if streaming:
+            optimizer_config.accumulate_metrics(True, include_default=False, metric_step=metric_step)
         return ModelOutput(loss=total_loss)
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def cancel_streaming_update(self, adapter_name: Optional[str] = None):
+        """Discard gradients from an incomplete streaming target step."""
+        adapter_name = adapter_name or self._get_default_group()
+        optimizer_config = self.optimizer_group[adapter_name]
+        optimizer_config.reset_backward_transaction()
+        for parameter in self._get_trainable_parameters(adapter_name).values():
+            parameter.grad = None
+        status = optimizer_config.train_status
+        if status is not None:
+            status.inputs = None
+            status.outputs = None
+            status.loss_value = None
+            status.num_tokens = 0
 
     @remote_function()
     def clip_grad_norm(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs):

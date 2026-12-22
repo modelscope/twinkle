@@ -9,6 +9,8 @@ import importlib
 _EXPORTS = {
     'ClusterAdapter': 'cluster_adapter',
     'StreamingDriver': 'streaming_driver',
+    'StreamingGRPOTrainer': 'streaming_grpo',
+    'StreamingUpdate': 'streaming_grpo',
     'resource_device_groups': 'cluster_adapter',
 }
 

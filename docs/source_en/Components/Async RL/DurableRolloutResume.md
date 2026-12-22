@@ -53,6 +53,12 @@ A LoRA sync with `merge_and_sync=False` has two phases: the first syncs the base
 
 The state snapshot above does not modify admission, staleness, or sampling scheduling state. **Delivered but unacknowledged batches are still written into the snapshot**: `consumed_batches` only catches up to `handed` on the next pull, so with "save at every optimizer step", the snapshots taken during the first several steps of a batch are necessarily mid-batch. If that batch's queries were dropped, after resume there would be neither data to replay nor remaining budget, and the run would **end silently with zero updates** (`handed >= ceil(max_steps / steps_per_batch)`), violating consistency guarantee ③ below.
 
+Chunked streaming GRPO checkpoints are valid only after the target optimizer step succeeds and
+commits. `StreamingGRPOTrainer` calls `driver.commit_streaming_step()` after
+`clip_grad_and_step()`, and only then calls `driver.state_dict(...)` and `model.save(...)`.
+`StreamingDriver.state_dict()` rejects an uncommitted streaming transaction so half of an
+optimizer step is never treated as a resumable boundary.
+
 On resume the driver itself decides how to handle this batch from `replay_skip_rows`; the caller does not take part:
 
 - **mid-batch** (`replay_skip_rows < batch_size`): replay the batch's queries, with the first delivery giving only the untrained rows (the rows / facts columns are trimmed by the same offset), and the trainer's slice loop consumes as usual.

@@ -28,6 +28,14 @@ class KLCovLoss(GRPOLoss):
         self.kl_cov_ratio = kl_cov_ratio
         self.ppo_kl_coef = ppo_kl_coef
 
+    @property
+    def supports_streaming(self) -> bool:
+        return False
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        return 'KLCovLoss selects tokens using batch-global covariance, so chunk boundaries change its objective.'
+
     def _reduce_loss(
         self,
         logps: 'torch.Tensor',

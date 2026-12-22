@@ -40,3 +40,22 @@ class Loss:
     def batch_normalizer(self, inputs: list[InputFeature]):
         """Return this batch's additive reduction denominator, or ``None`` for mean-reduced losses."""
         return None
+
+    @property
+    def supports_streaming(self) -> bool:
+        """Whether one optimizer update may be split into independently normalized chunks."""
+        return False
+
+    @property
+    def streaming_unsupported_reason(self) -> str:
+        return f'{type(self).__name__} does not define an additive streaming reduction.'
+
+    def streaming_normalizer(self, inputs: list[InputFeature]):
+        """Return ``(units, local_scale)`` for a multi-RPC streaming update.
+
+        ``units`` is the additive denominator of the objective over this chunk.
+        ``local_scale`` converts the chunk's local aggregate to its unnormalized additive
+        value. Losses that cannot preserve their full-batch semantics across independently
+        normalized chunks must leave ``supports_streaming`` false.
+        """
+        raise NotImplementedError(self.streaming_unsupported_reason)

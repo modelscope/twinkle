@@ -40,6 +40,7 @@ driver.close()
 | `max_group_regenerations` | Number of times a group may be replaced (by `on_group` or to fill missing members); once exhausted, the group is accepted as is, and dropped if incomplete |
 | `cluster_adapter` | `ClusterAdapter`, see [ClusterAdapter](ClusterAdapter.md) |
 | `max_no_slot_wait` | Wall-clock limit (in seconds) for a member to retry because the env pool is full; default 1800; beyond it the whole group is dropped |
+| `streaming` | Whether to split one target optimizer step into complete-group chunks; default `False`, see "Chunked streaming GRPO" below |
 
 ## Iteration
 
@@ -86,3 +87,96 @@ When there is an active partial rollout, publishing in place must pause generati
 ## checkpoint
 
 `state_dict(trained_rows)` / `load_state_dict(state)` save and restore the original queries, the dataloader cursor, and delivered-but-unacknowledged batches, see [Agentic RL training resume](DurableRolloutResume.md).
+
+## Chunked streaming GRPO
+
+Agentic rollouts have long and uneven completion times. In the default mode the trainer waits
+until all `batch_size` rows are ready. `streaming=True` splits one target optimizer step into
+multiple complete-group chunks. Use the high-level `StreamingGRPOTrainer`, which owns the chunk
+transaction, global normalization, zero-advantage skipping, failure cleanup, and driver commit:
+
+```python
+from twinkle_agentic.async_rl import StreamingDriver, StreamingGRPOTrainer
+
+driver = StreamingDriver(
+    dataloader,
+    rollout,
+    batch_size=64,
+    num_generations=8,
+    streaming=True,
+)
+trainer = StreamingGRPOTrainer(
+    driver,
+    model,
+    advantage_fn,
+    micro_batch_size=2,
+    max_grad_norm=1.0,
+)
+for update in trainer:
+    if update.updated:
+        checkpoint_manager.sync_weights()
+```
+
+The existing recipes expose one boolean switch:
+
+- `cookbook/client/async_rl/streaming_multi_turn_grpo.py`: `train(chunked_updates=True)`;
+- `cookbook/client/async_rl/client_orchestrated_grpo.py`: `train(chunked_updates=True)`;
+- `cookbook/rl/async_rl/durable_multi_turn_grpo.py`: the existing `--streaming` flag.
+
+The default remains the original full-batch path. Before enabling chunking, the recipes call
+`model.streaming_unsupported_reason()` and automatically fall back to the non-chunked path with
+a warning when the model strategy, loss, or gradient configuration is unsupported. Client and
+server versions should carry the same capability so the remote preflight and cancellation
+endpoints are available. Custom loops may iterate `StreamingDriver(streaming=True)` directly,
+but must compute advantages locally per complete group rather than using cross-chunk batch-level
+normalization.
+
+For every target step, the driver delivers complete-group chunks as they become ready. For
+larger targets it waits for roughly a quarter of the target groups before releasing the first
+chunk so the first delivery is not a single group followed by one large tail. Partial gradients
+accumulate across chunks. On the final chunk, the model applies one global sequence- or
+token-count normalization, calls `clip_grad_and_step()` once, and publishes weights once. If
+every advantage in the target step is zero, partial gradients are discarded and the optimizer
+step is skipped while the target groups are consumed. On failure, the trainer calls
+`model.cancel_streaming_update()` and `driver.abort_streaming_step()` so uncommitted groups are
+returned to the ready queue. After a successful optimizer step, it calls
+`driver.commit_streaming_step()`; direct driver consumers auto-commit a completed target on
+their next pull.
+
+`StreamingGRPOTrainer` yields one `StreamingUpdate` per completed target step with
+`optimizer_step`, merged target-step `facts`, per-chunk advantage summaries, and an `updated`
+flag. Partial chunks are never exposed to the training loop.
+
+Each chunk fact additionally contains `streaming`, `streaming_final`, `streaming_step`,
+`streaming_chunk`, `streaming_chunk_rows`, `streaming_chunk_groups`,
+`streaming_step_groups`, and `streaming_step_rows`.
+
+Capability preflight and the model-side guard require a `TransformersModel` path with an
+optimizer, a strategy that does not own the optimizer step, and
+`gradient_accumulation_steps=1` (the streaming transaction already accumulates chunks). The
+current loss support boundary is:
+
+- Supported: standard `GRPOLoss`, non-advanced or sequence-mean `PPOLoss`, `CISPOLoss` /
+  `DISLoss`, `OPSDLoss`, `DRGRPOLoss`, `BNPOLoss(token_mean_scope='global')`,
+  `REALLoss(beta=0)`, `GeoMeanLoss(beta=0)`, and compatible GRPO variants using the base
+  sequence-mean reduction;
+- Unsupported: batch-global `ClipCovLoss` / `KLCovLoss`, fused Liger loss,
+  `BNPOLoss(token_mean_scope='micro')`, `REALLoss(beta>0)` / `GeoMeanLoss(beta>0)`, GRPO with
+  SDAR distillation, FIPO, `top_entropy_quantile < 1`, and advanced PPO token-mean settings
+  whose effective token mask can change across chunks;
+- A streaming transaction is bound to one `loss_key` and one `loss_weight` and cannot be mixed
+  with a legacy deferred backward transaction.
+
+Additional boundaries:
+
+- Compute advantages locally per complete group. The default group-scaled `GRPOAdvantage` is
+  compatible; batch-level normalization across a chunked target is not.
+- Save checkpoints only after the optimizer step has succeeded and committed.
+  `StreamingDriver.state_dict()` rejects an uncommitted streaming transaction. Do not publish
+  weights mid-step; the driver detects a policy-version change during a streaming transaction.
+- `cluster_adapter` lends devices automatically while waiting for a chunk and reclaims them
+  before delivery.
+- With fp16, the transaction verifies that `GradScaler` did not change its scale between
+  chunks; bf16/fp32 need no such check.
+- If the stream ends before a target step completes, the driver raises and
+  `StreamingGRPOTrainer` cleans both the model gradients and the uncommitted driver chunks.
