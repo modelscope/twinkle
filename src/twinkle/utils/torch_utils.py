@@ -45,21 +45,27 @@ def set_expandable_segments(enable: bool) -> bool:
     return True
 
 
-def enable_expandable_segments_by_default() -> None:
-    """Default the training process to expandable segments; a user-set PYTORCH_CUDA_ALLOC_CONF wins.
+def enable_expandable_segments_if_requested() -> None:
+    """Enable expandable segments only when the process explicitly opts in.
 
     Packing / padding-free runs allocate a differently shaped activation set per micro-batch; the
     default allocator caches one block per shape and only releases them at ``empty_cache``, so the
     peaks of a whole GA window stack up. Expandable segments remap pages inside one virtual range
     and reuse them across shapes. Numerics are untouched.
+
+    This is process-wide and CUDA IPC handles from expandable segments require ``pidfd_getfd``,
+    which restricted containers deny. Keep it off by default so colocated weight sync keeps working;
+    set ``TWINKLE_ENABLE_EXPANDABLE_SEGMENTS=1`` only when that tradeoff is acceptable. A user-set
+    ``PYTORCH_CUDA_ALLOC_CONF`` always wins.
     """
-    if os.environ.get('PYTORCH_CUDA_ALLOC_CONF'):
+    requested = os.environ.get('TWINKLE_ENABLE_EXPANDABLE_SEGMENTS', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    if not requested or os.environ.get('PYTORCH_CUDA_ALLOC_CONF'):
         return
     from twinkle import get_logger
 
     if set_expandable_segments(True):
-        get_logger().info('CUDA caching allocator: expandable_segments enabled '
-                          '(set PYTORCH_CUDA_ALLOC_CONF to override).')
+        get_logger().info('CUDA caching allocator: expandable_segments enabled by '
+                          'TWINKLE_ENABLE_EXPANDABLE_SEGMENTS (set PYTORCH_CUDA_ALLOC_CONF to override).')
 
 
 def clone_state_dict_to_cpu(state_dict: Mapping[str, Any]) -> dict:

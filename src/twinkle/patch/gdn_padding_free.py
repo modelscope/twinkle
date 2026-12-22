@@ -3,21 +3,11 @@
 import torch
 from functools import wraps
 from inspect import unwrap
-
-try:
-    from transformers.utils.import_utils import is_flash_linear_attention_available
-except ImportError:
-    # transformers 4.x has no is_flash_linear_attention_available; flash-linear-attention is absent
-    # there, so the gate at the call site correctly takes the unavailable branch.
-    def is_flash_linear_attention_available():
-        return False
-
-
 from typing import Optional
 
 from twinkle import Platform
 from twinkle.patch import Patch
-from twinkle.utils.transformers_utils import is_gated_delta_net
+from twinkle.utils.transformers_utils import is_flash_linear_attention_available, is_gated_delta_net
 from twinkle.utils.utils import call_with_supported_kwargs
 
 

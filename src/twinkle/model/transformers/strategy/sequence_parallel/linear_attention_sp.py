@@ -7,14 +7,14 @@ import warnings
 from functools import wraps
 from importlib import import_module
 from inspect import signature, unwrap
-from transformers.utils.import_utils import is_causal_conv1d_available, is_flash_linear_attention_available
+from transformers.utils.import_utils import is_causal_conv1d_available
 from typing import Any, Optional, Tuple
 
 from twinkle.kernel.ops.fla import npu
 from twinkle.model.transformers.strategy.sequence_parallel.utils import (
     get_packed_cu_seqlens_from_sequence_parallel_context, head_to_seq_shard, seq_to_head_shard)
 from twinkle.patch import Patch
-from twinkle.utils.transformers_utils import iter_gated_delta_net_classes
+from twinkle.utils.transformers_utils import is_flash_linear_attention_available, iter_gated_delta_net_classes
 
 if is_flash_linear_attention_available():
     from fla.modules.convolution import causal_conv1d as _FLA_CAUSAL_CONV1D_FN

@@ -389,10 +389,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             **kwargs):
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
         # Before the first CUDA allocation: shape-varying packed batches fragment the default
-        # allocator (see enable_expandable_segments_by_default).
-        from twinkle.utils.torch_utils import enable_expandable_segments_by_default
+        # allocator (see enable_expandable_segments_if_requested).
+        from twinkle.utils.torch_utils import enable_expandable_segments_if_requested
 
-        enable_expandable_segments_by_default()
+        enable_expandable_segments_if_requested()
         # Opt-out of the cuDNN SDPA backend (numerically equivalent fallback): sporadic
         # `mha_graph.execute` RuntimeError on Blackwell + CUDA 13. Env-gated to keep default behavior.
         if os.environ.get('TWINKLE_DISABLE_CUDNN_SDP', '0') == '1':
@@ -3379,6 +3379,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             unwrapped_model.task_heads = {adapter_name: head}
         else:
             heads[adapter_name] = spec.align_head(unwrapped_model, head)
+        # The head is attached before the lazy device wrap, when the backbone may still be on CPU;
+        # align_head follows the (CPU) reference weight, and a strategy wrap that places only the
+        # sharded/dispatched backbone leaves this attached head on CPU -> forward device mismatch.
+        # Place it on the training device explicitly (mirrors place_megatron_head).
+        from twinkle import Platform
+        local_device = torch.device(Platform.get_local_device())
+        placed_head = unwrapped_model.task_heads[adapter_name].to(local_device)
+        unwrapped_model.task_heads[adapter_name] = placed_head
+        for name in HEAD_MODULE_NAMES:
+            if getattr(unwrapped_model, name, None) is not None:
+                setattr(unwrapped_model, name, placed_head)
 
     def _tower_prefixes(self):
         """Tower roles in HF parameter-name space: the threaded ``model_arch`` plus the generator.

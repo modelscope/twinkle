@@ -65,17 +65,30 @@ def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[s
     Callers strip the wrapper prefix afterwards with ``normalize_param_name``.
     """
     from peft import PeftModel
-    from transformers.core_model_loading import revert_weight_conversion
+    try:
+        from transformers.core_model_loading import revert_weight_conversion
+    except ImportError:
+        # transformers 4.x keeps runtime names equal to the checkpoint's: nothing to revert.
+        revert_weight_conversion = None
 
     # A model without modules (a test double, a plain tensor bag) has no conversion rules to revert.
     if not hasattr(model, 'named_modules'):
         return state_dict
     if isinstance(model, PeftModel):
         state_dict = {name.replace('.base_layer.', '.'): tensor for name, tensor in state_dict.items()}
-    converted = revert_weight_conversion(model, state_dict)
+    converted = state_dict if revert_weight_conversion is None else revert_weight_conversion(model, state_dict)
     # Publication walks these keys one collective at a time; transformers' reversion does not
     # promise a rank-invariant order, so fix it here for every sender.
     return dict(sorted(converted.items()))
+
+
+def is_flash_linear_attention_available() -> bool:
+    """transformers' flash-linear-attention gate; False on transformers 4.x, which predates it."""
+    try:
+        from transformers.utils.import_utils import is_flash_linear_attention_available as available
+    except ImportError:
+        return False
+    return available()
 
 
 def is_flash_attention_implementation(attn_implementation: Any) -> bool:

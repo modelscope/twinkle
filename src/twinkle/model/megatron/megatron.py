@@ -255,10 +255,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         else:
             os.environ.setdefault('CUDA_DEVICE_MAX_CONNECTIONS', '1')
         # Before the first CUDA allocation: shape-varying packed batches fragment the default
-        # allocator (see enable_expandable_segments_by_default).
-        from twinkle.utils.torch_utils import enable_expandable_segments_by_default
+        # allocator (see enable_expandable_segments_if_requested).
+        from twinkle.utils.torch_utils import enable_expandable_segments_if_requested
 
-        enable_expandable_segments_by_default()
+        enable_expandable_segments_if_requested()
         requires('megatron_core')
         nn.Module.__init__(self)
         from twinkle.patch.megatron_peft import MegatronPeft
