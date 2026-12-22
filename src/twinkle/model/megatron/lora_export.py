@@ -74,6 +74,9 @@ def hf_export_kwargs(bridge_export: Any,
                                 'include_module_names filter; exporting the full model.')
         else:
             targets = merged_lora_target_modules(optimizer_group, default_group)
+            if not targets:
+                logger.warning_once('only_adapted_modules requested but target_modules could not be resolved to '
+                                    'plain leaf module names; exporting the full model.')
             if targets:
                 if model is not None:
                     models = model if isinstance(model, (list, tuple)) else [model]

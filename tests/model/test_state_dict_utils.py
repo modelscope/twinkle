@@ -356,3 +356,17 @@ def test_merged_lora_adapters_unmerges_on_error(monkeypatch):
             assert calls == ['merge']
             raise RuntimeError('boom')
     assert calls == ['merge', 'unmerge']
+
+
+def test_lora_state_key_matches_dora_magnitude_scope():
+    from twinkle.checkpoint_engine.weight_keys import is_lora_key
+    from twinkle.model.state_dict_utils import is_lora_state_key
+
+    for name in (
+            'layer.lora_A.weight',
+            'layer.lora_B.weight',
+            'layer.lora_embedding.weight',
+            'layer.lora_magnitude_vector',
+            'layer.base_layer.weight',
+    ):
+        assert is_lora_state_key(name) == is_lora_key(name)

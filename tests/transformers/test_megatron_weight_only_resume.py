@@ -297,3 +297,21 @@ def test_mcore_persisted_classifier_config(monkeypatch):
         MCoreBridgeBackend().build_model_config(hf_config, {}, strategy, task_type='causal_lm')
     with pytest.raises(ValueError, match='num_labels'):
         MCoreBridgeBackend().build_model_config(hf_config, {}, strategy, num_labels=2)
+
+
+def test_merged_weight_generator_does_not_reference_missing_export_kwargs(monkeypatch):
+    """The merged generator runs outside get_hf_state_dict and must not touch its locals."""
+    from contextlib import nullcontext
+
+    import twinkle.model.megatron.megatron as megatron_mod
+
+    model = object.__new__(MegatronModel)
+    model.strategy = SimpleNamespace(unwrap_model=lambda models: models)
+    model.model = []
+    model._get_default_group = lambda: 'default'
+    tensor = torch.ones(1)
+    model.get_hf_state_dict = lambda **kwargs: iter([('layer.weight', tensor)])
+    monkeypatch.setattr(megatron_mod, 'merged_lora_adapters', lambda models: nullcontext())
+    assert list(
+        model._get_weight_generator(adapter_name='default', base_sync_done=True, merge_and_sync=True)
+    ) == [('layer.weight', tensor)]

@@ -10,7 +10,7 @@ from peft import PeftModel
 from safetensors import safe_open
 from typing import Any, Callable, Dict, Iterable, List, Mapping
 
-LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
+LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding', 'lora_magnitude_vector')
 #: PEFT wraps a fully-trained module copy as ``<parent>.modules_to_save.<adapter>.<module>``.
 MODULES_TO_SAVE_SEGMENT = '.modules_to_save.'
 #: trainable_tokens keeps its delta in a ParameterDict, so the adapter segment is the LAST
@@ -102,7 +102,12 @@ def _remap_names(values, name_mapping: Mapping[str, str]):
 
 @contextmanager
 def merged_lora_adapters(models: Iterable):
-    """Merge every PEFT adapter in ``models`` for the duration of the block, then unmerge."""
+    """Merge every PEFT adapter in ``models`` for the duration of the block, then unmerge.
+
+    Merge/unmerge runs in the base weight's dtype (typically bf16), so the restored base weights
+    can differ by a few ulps from their pre-merge values; callers needing a bit-exact base must
+    snapshot it explicitly.
+    """
     peft_models: list[PeftModel] = [model for model in models if isinstance(model, PeftModel)]
     try:
         for model in peft_models:
