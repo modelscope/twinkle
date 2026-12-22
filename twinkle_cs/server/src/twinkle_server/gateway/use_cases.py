@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from twinkle_server.checkpoint import TrainingRunManager, create_checkpoint_manager
 from twinkle_server.exceptions import RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.poll_config import long_poll_window, retrieve_poll_interval
+from twinkle_server.state import ServerState
 from typing import Any
 
 # Deliberately local: this layer works on canonical records and must not import the
@@ -20,28 +21,36 @@ class FuturePollResult:
 
 
 async def poll_future(
-    state: Any,
+    state: ServerState,
     request_id: str,
     *,
     after_progress: int | None = None,
     owner_token: str | None = None,
 ) -> FuturePollResult:
     """Long-poll one canonical future record without constructing wire responses."""
-    deadline = asyncio.get_running_loop().time() + long_poll_window()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + long_poll_window()
     interval = retrieve_poll_interval()
-    record = None
-    while True:
-        record = await state.get_future(request_id)
-        if record is not None:
-            if owner_token is not None and record.get('owner_token') not in (None, owner_token):
-                raise ResourceNotFoundError('Unknown future')
-            if record.get('status') in _TERMINAL_STATUSES:
-                return FuturePollResult(record=record, timed_out=False)
-            if after_progress is not None and (record.get('progress') or {}).get('sequence', 0) > after_progress:
-                return FuturePollResult(record=record, timed_out=False)
-        if asyncio.get_running_loop().time() >= deadline:
-            return FuturePollResult(record=record, timed_out=True)
-        await asyncio.sleep(interval)
+    with state.watch_future(request_id) as changed:
+        while True:
+            # Clear before GET so a completion during the read still wakes us.
+            changed.clear()
+            record = await state.get_future(request_id)
+            if record is not None:
+                if owner_token is not None and record.get('owner_token') not in (None, owner_token):
+                    raise ResourceNotFoundError('Unknown future')
+                if record.get('status') in _TERMINAL_STATUSES:
+                    return FuturePollResult(record=record, timed_out=False)
+                if after_progress is not None and (record.get('progress') or {}).get('sequence', 0) > after_progress:
+                    return FuturePollResult(record=record, timed_out=False)
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return FuturePollResult(record=record, timed_out=True)
+            try:
+                async with asyncio.timeout(min(interval, remaining)):
+                    await changed.wait()
+            except TimeoutError:
+                continue  # Poll even if the notification was lost.
 
 
 def delete_checkpoint(token: str, run_id: str, checkpoint_id: str, *, missing_ok: bool = False) -> bool:

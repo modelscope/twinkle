@@ -231,6 +231,9 @@ class FutureManager(BaseManager[FutureRecord]):
 
     # ----- Future-specific operations -----
 
+    def watch_changes(self, request_id: str):
+        return self._backend.watch_changes(self._make_key(request_id))
+
     async def create_pending(self, request_id: str, *, submission_fingerprint: str, **fields: Any) -> bool:
         """Register a deterministically named future without overwriting another submitter's record."""
         record = FutureRecord(status='pending', submission_fingerprint=submission_fingerprint, **fields)
@@ -314,13 +317,16 @@ class FutureManager(BaseManager[FutureRecord]):
             now=_now_iso(),
         )
         try:
-            return await self._backend.update_atomic(key, update, return_changed=True)
+            changed = await self._backend.update_atomic(key, update, return_changed=True)
         except AtomicUpdateUnconfirmedError:
             if status != 'pending':
                 raise
             # Admission has not enqueued the operation. Reasserting the same
             # receipt is a no-op if EXEC committed; it cannot acquire execution.
             return await self._backend.update_atomic(key, update, return_changed=True)
+        if changed and status in TERMINAL_STATUSES:
+            await self._backend.notify_change(key)
+        return changed
 
     async def try_start(self, request_id: str) -> bool:
         """True only when this attempt atomically acquired execution rights."""
