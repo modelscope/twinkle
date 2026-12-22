@@ -2060,8 +2060,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             try:
                 from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue
             except ImportError:
-                from megatron.core.dist_checkpointing.strategies.nvrx import (
-                    NVRX_MIN_VERSION, is_nvrx_min_version)
+                from megatron.core.dist_checkpointing.strategies.nvrx import NVRX_MIN_VERSION, is_nvrx_min_version
                 if not is_nvrx_min_version():
                     raise ImportError(
                         f'megatron-core async checkpointing requires nvidia-resiliency-ext>={NVRX_MIN_VERSION}; '
