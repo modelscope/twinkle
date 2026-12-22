@@ -212,6 +212,15 @@ def test_sample_mean_scales_use_plan_index_space_for_packed_groups():
     assert scales == [pytest.approx(0.5), pytest.approx(0.5)]
 
 
+def test_sample_mean_scales_do_not_pass_batch_size_to_other_losses():
+    from twinkle.loss.cross_entropy import CrossEntropyLoss
+    from twinkle.model.micro_batch import sample_mean_micro_batch_scales
+
+    inputs = [{'labels': [1]}, {'labels': [2]}]
+    scales = sample_mean_micro_batch_scales(inputs, CrossEntropyLoss(), [[0], [1]], batch_size=4)
+    assert scales == [pytest.approx(0.5), pytest.approx(0.5)]
+
+
 def test_sample_mean_scales_reject_zero_count_before_division():
     from twinkle.model.micro_batch import sample_mean_micro_batch_scales
 

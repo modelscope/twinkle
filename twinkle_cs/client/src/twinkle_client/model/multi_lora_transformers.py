@@ -409,7 +409,7 @@ class MultiLoraTransformersModel:
                            norm_type: int = 2,
                            *,
                            return_metrics: bool = False,
-                           **kwargs) -> model_types.ClipGradAndStepResponse | None:
+                           **kwargs) -> model_types.CalculateMetricResponse | None:
         """Clip gradients and step, optionally consuming training metrics in the same call.
 
         A metric failure can occur after the optimizer ran. Do not resubmit the step to retry metrics.
@@ -417,7 +417,7 @@ class MultiLoraTransformersModel:
         return self._submit(
             'clip_grad_and_step',
             model_types.ClipGradAndStepRequest,
-            model_types.ClipGradAndStepResponse if return_metrics is True else None,
+            model_types.CalculateMetricResponse if return_metrics is True else None,
             return_metrics=None if return_metrics is False else return_metrics,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,

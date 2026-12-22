@@ -629,7 +629,6 @@ def _install_handle_pickle(cls) -> None:
         state.pop('_pending_lock', None)
         state.pop('_pending_refs', None)
         state.pop('_pending_deferred', None)
-        state.pop('_pending_dependencies', None)
         return state
 
     def __setstate__(self, state):
@@ -669,95 +668,6 @@ def _track_unread(handle, refs, lazy, *, deferred: bool = False) -> None:
     lazy._on_read = _read
 
 
-def _track_deferred_dependency(handle, refs, lazy) -> None:
-    """Remember deferred-call refs as dependencies for the next call on this handle.
-
-    The next call passes these refs (without waiting in the driver) as a hidden argument;
-    Ray resolves them before running any worker body, so a failed predecessor fails every
-    rank's next call without executing optimizer or collective work.
-    """
-    import ray
-
-    refs = [ref for ref in refs if isinstance(ref, ray.ObjectRef)]
-    if not refs:
-        return
-    if getattr(handle, '_pending_lock', None) is None:
-        handle._pending_lock = threading.Lock()
-        handle._pending_refs = []
-        handle._pending_deferred = []
-        handle._pending_dependencies = []
-    lock, watched = handle._pending_lock, frozenset(refs)
-    with lock:
-        deps = getattr(handle, '_pending_dependencies', None)
-        if deps is None:
-            deps = handle._pending_dependencies = []
-        deps.extend(refs)
-
-    def _read() -> None:
-        with lock:
-            tracked = getattr(handle, '_pending_dependencies', None)
-            if tracked is not None:
-                tracked[:] = [ref for ref in tracked if ref not in watched]
-        if previous is not None:
-            previous()
-
-    previous = getattr(lazy, '_on_read', None)
-    lazy._on_read = _read
-
-
-def _peek_pending_dependencies(handle):
-    if getattr(handle, '_pending_lock', None) is None:
-        return None
-    with handle._pending_lock:
-        deps = getattr(handle, '_pending_dependencies', None)
-        return list(deps) if deps else None
-
-
-def _await_dependencies(dependencies) -> None:
-    """Wait for deferred predecessors one at a time so a failure beats a stranded peer."""
-    import ray
-
-    pending = list(dependencies)
-    while pending:
-        ready, pending = ray.wait(pending, num_returns=1, fetch_local=False)
-        ray.get(ready)
-
-
-def _clear_pending_dependencies(handle, refs) -> None:
-    if getattr(handle, '_pending_lock', None) is None:
-        return
-    watched = frozenset(refs)
-    with handle._pending_lock:
-        deps = getattr(handle, '_pending_dependencies', None)
-        if deps is not None:
-            deps[:] = [ref for ref in deps if ref not in watched]
-
-
-def _settle_ready_dependencies(handle) -> None:
-    """Drop already-finished deferred dependencies; surface failures at the next call."""
-    import ray
-
-    lock = getattr(handle, '_pending_lock', None)
-    if lock is None:
-        return
-    with lock:
-        deps = getattr(handle, '_pending_dependencies', None)
-        snapshot = list(deps) if deps else []
-    if not snapshot:
-        return
-    ready, _ = ray.wait(snapshot, num_returns=len(snapshot), timeout=0, fetch_local=False)
-    if not ready:
-        return
-    try:
-        ray.get(ready)
-    except BaseException:
-        # A failed rank can strand its collective peers forever; dropping only the ready refs
-        # would hand those stranded refs to the next call's worker wait and poison the handle.
-        _clear_pending_dependencies(handle, snapshot)
-        raise
-    _clear_pending_dependencies(handle, ready)
-
-
 def _raise_pending_failures(handle) -> None:
     """Raise the failure of an earlier non-sync call whose result nobody read.
 
@@ -770,7 +680,6 @@ def _raise_pending_failures(handle) -> None:
     """
     import ray
 
-    _settle_ready_dependencies(handle)
     if not getattr(handle, '_pending_refs', None) and not getattr(handle, '_pending_deferred', None):
         return
     # Take the list under the lock and wait outside it: the wait is unbounded and other readers
@@ -894,8 +803,7 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                     enable_continous_work: bool = False,
                     sticky_key: Optional[Union[str, Callable]] = None,
                     stash: Optional[Union[bool, Sequence[Union[int, str]]]] = None,
-                    offload_blocking: bool = False,
-                    defer_unread: Union[bool, Callable[..., bool]] = False):
+                    offload_blocking: bool = False):
     """Patch each method called from remote(which class should be decorated with `remote_class`) with this decorator.
 
     Args:
@@ -956,11 +864,6 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             companion (``_WORKER_ASYNC_PREFIX``), which offloads the body to ``_worker_executor``
             and awaits it. Only the ray remote path is rerouted: local mode calls the plain sync
             method unchanged.
-        defer_unread: Return without waiting for this call's result and do not poll it before the
-            next call. Instead the next call carries these refs as hidden dependencies resolved by
-            Ray before any worker body runs, so a failed predecessor still blocks every rank's next
-            step without a driver-side round trip. A callable takes ``(args, kwargs)`` and selects
-            the behavior per call.
     """ # noqa
     if sticky_key is not None and not enable_continous_work:
         raise ValueError('remote_function(sticky_key=...) requires enable_continous_work=True.')
@@ -1042,13 +945,10 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             _dispatch = 'slice' if pool and dispatch == 'slice_dp' else dispatch
             _mesh = None if pool else getattr(self, 'device_mesh', None)
             call_id = uuid.uuid4().hex
-            pending_dependencies = _peek_pending_dependencies(self)
-            _workers_and_args = []
-            for worker, shard_args, shard_kwargs in _dispatch_args(workers, _dispatch, execute, _mesh, args, kwargs):
-                call_kwargs = dict(shard_kwargs, _dispatch_context=call_id)
-                if pending_dependencies:
-                    call_kwargs['_twinkle_dependency'] = list(pending_dependencies)
-                _workers_and_args.append((worker, shard_args, call_kwargs))
+            _workers_and_args = [
+                (worker, shard_args, dict(shard_kwargs, _dispatch_context=call_id))
+                for worker, shard_args, shard_kwargs in _dispatch_args(workers, _dispatch, execute, _mesh, args, kwargs)
+            ]
             # offload_blocking: call the awaitable companion so the blocking body runs in a
             # worker thread instead of monopolizing the actor's default event loop.
             _method_name = (_WORKER_ASYNC_PREFIX + func.__name__) if offload_blocking else func.__name__
@@ -1080,28 +980,9 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
             _local_lazy_collect = infra._lazy_collect if lazy_collect is None else lazy_collect
             if _local_lazy_collect:
                 if not sync:
-                    defer_this = defer_unread(*args, **kwargs) if callable(defer_unread) else defer_unread
-                    if defer_this:
-                        _track_deferred_dependency(self, result, result_func)
-                    else:
-                        _track_unread(self, result, result_func, deferred=offload_blocking)
-                    if pending_dependencies:
-                        previous = getattr(result_func, '_on_read', None)
-
-                        def _clear_read(previous=previous, deps=pending_dependencies):
-                            _clear_pending_dependencies(self, deps)
-                            if previous is not None:
-                                previous()
-
-                        result_func._on_read = _clear_read
-                elif pending_dependencies:
-                    _clear_pending_dependencies(self, pending_dependencies)
+                    _track_unread(self, result, result_func, deferred=offload_blocking)
                 return result_func
-            try:
-                return result_func()
-            finally:
-                if pending_dependencies:
-                    _clear_pending_dependencies(self, pending_dependencies)
+            return result_func()
 
         @functools.wraps(func)
         def _call_impl(self, *args, **kwargs) -> T1:
@@ -1113,10 +994,6 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
                 _ctx = f'{_ctx} <- {_caller}'
             try:
                 dispatch_context = kwargs.pop('_dispatch_context', None)
-                # Resolved before the worker body runs; popping avoids leaking it to the method.
-                dependencies = kwargs.pop('_twinkle_dependency', None)
-                if dependencies:
-                    _await_dependencies(dependencies)
                 if infra._mode == 'local':
                     # The same entry the ray path runs: Future resolution, the drain check and
                     # stash apply here too (stash is a no-op outside a worker).
@@ -1152,13 +1029,11 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
         # pinned copy of the body declaring _dispatch_context (metadata only; popped before the body).
         _body = inspect.unwrap(func)
         _params = list(inspect.signature(_body).parameters.values())
-        _hidden = [
-            name for name in ('_dispatch_context', '_twinkle_dependency') if not any(_p.name == name for _p in _params)
-        ]
-        if _hidden:
+        if not any(_p.name == '_dispatch_context' for _p in _params):
+            _context = inspect.Parameter('_dispatch_context', inspect.Parameter.KEYWORD_ONLY, default=None)
+            # A keyword-only parameter may not follow ``**kwargs``, so it goes just before one.
             _at = next((_i for _i, _p in enumerate(_params) if _p.kind is inspect.Parameter.VAR_KEYWORD), len(_params))
-            for offset, name in enumerate(_hidden):
-                _params.insert(_at + offset, inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=None))
+            _params.insert(_at, _context)
             _link = wrapper
             while getattr(_link, '__wrapped__', None) is not _body:
                 _link = _link.__wrapped__
@@ -1175,9 +1050,6 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
         def _worker_entry(self, *args, **kwargs):
             # What the awaitable companion runs on the replica: always the body, never a Future.
             dispatch_context = kwargs.pop('_dispatch_context', None)
-            dependencies = kwargs.pop('_twinkle_dependency', None)
-            if dependencies:
-                _await_dependencies(dependencies)
             try:
                 return _run_here(self, args, kwargs, dispatch_context)
             except WorkerDraining:
@@ -1195,7 +1067,6 @@ def remote_function(dispatch: Union[Literal['slice', 'all', 'slice_dp'], Callabl
         wrapper._enable_continous_work = enable_continous_work
         wrapper._sticky_key = sticky_key
         wrapper._stash = stash
-        wrapper._defer_unread = defer_unread
         if enable_continous_work or offload_blocking:
             # Attached to the class by remote_class under _WORKER_ASYNC_PREFIX; continuous_work
             # and offload_blocking route calls to it so the body runs off the actor's event loop.

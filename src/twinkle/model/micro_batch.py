@@ -461,7 +461,7 @@ def sample_mean_micro_batch_scales(inputs, loss_instance, plan, dp_group=None, *
         local_total = len(inputs) if batch_size is None else batch_size
     if weighted and local_total <= 0:
         raise ValueError('sample-mean micro-batches must contain at least one sample')
-    if batch_size is not None and batch_size != len(inputs):
+    if weighted and batch_size is not None and batch_size != len(inputs):
         scales = [loss_instance.micro_batch_scale(inputs, indices, batch_size=batch_size) for indices in plan]
     else:
         scales = [loss_instance.micro_batch_scale(inputs, indices) for indices in plan]

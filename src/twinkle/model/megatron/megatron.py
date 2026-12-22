@@ -716,10 +716,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         """Let runtimes observe failures in an operation that can affect other ranks."""
         return contextlib.nullcontext()
 
-    @remote_function(
-        dispatch='slice_dp',
-        collect='tensor_dict',
-        defer_unread=lambda *args, **kwargs: kwargs.get('return_outputs') is False)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     @timed
     def forward_backward(self,
                          *,

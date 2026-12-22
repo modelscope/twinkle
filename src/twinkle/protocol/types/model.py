@@ -401,7 +401,7 @@ SetLrSchedulerResponse = OkResponse
 LoadResponse = OkResponse
 SetTemplateResponse = OkResponse
 SetProcessorResponse = OkResponse
-ClipGradAndStepResponse = ModelResult
+ClipGradAndStepResponse = OkResponse  # With return_metrics=True, the task returns CalculateMetricResponse.
 ApplyPatchResponse = OkResponse
 AddMetricResponse = OkResponse
 

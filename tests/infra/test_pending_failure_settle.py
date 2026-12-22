@@ -94,34 +94,6 @@ def test_empty_pending_list_is_a_noop():
     assert handle._pending_refs == []
 
 
-def test_failed_deferred_dependency_drops_stranded_peers():
-    from twinkle.infra.dispatch import _settle_ready_dependencies
-
-    stranded, failed = _Peer.remote(), _Peer.remote()
-    stuck_ref = stranded.stranded.remote(120.0)
-    failed_ref = failed.boom.remote()
-    _wait_until_ready(failed_ref)
-    handle = _handle()
-    handle._pending_dependencies = [stuck_ref, failed_ref]
-    with pytest.raises(Exception, match='rank failed inside the collective'):
-        _settle_ready_dependencies(handle)
-    assert handle._pending_dependencies == []
-    _raise_pending_failures(handle)
-
-
-def test_await_dependencies_raises_failure_while_peer_is_stranded():
-    from twinkle.infra.dispatch import _await_dependencies
-
-    stranded, failed = _Peer.remote(), _Peer.remote()
-    stuck_ref = stranded.stranded.remote(120.0)
-    failed_ref = failed.boom.remote()
-    _wait_until_ready(failed_ref)
-    started = time.monotonic()
-    with pytest.raises(Exception, match='rank failed inside the collective'):
-        _await_dependencies([stuck_ref, failed_ref])
-    assert time.monotonic() - started < 30
-
-
 def test_running_offload_reference_is_kept_and_a_failed_one_raises():
     # The two states an unread offload_blocking call can be in at the next call: still blocked on
     # its sender (kept, never waited for), or already failed (raised here).

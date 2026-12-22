@@ -34,15 +34,20 @@ class LossMetric(Metric):
         self.channel_loss = {}
 
     @staticmethod
-    def _deferred_tensor(value):
+    def _deferred_tensor(value, *, integral=False):
         device = getattr(value, 'device', None)
         if hasattr(value, 'detach') and device is not None and getattr(device, 'type', None) != 'cpu':
-            return value.detach().float()
+            tensor = value.detach()
+            if integral:
+                if tensor.dtype.is_floating_point:
+                    tensor = tensor.round()
+                return tensor.long()
+            return tensor.float()
         return None
 
     @classmethod
     def _sum_value(cls, current, value, *, integral=False):
-        tensor = cls._deferred_tensor(value)
+        tensor = cls._deferred_tensor(value, integral=integral)
         if tensor is not None:
             return current + tensor
         number = value.item() if hasattr(value, 'item') else value
@@ -83,7 +88,7 @@ class LossMetric(Metric):
         for channel, stats in outputs.get('channel_loss', {}).items():
             current = self.channel_loss.setdefault(channel, [0.0, 0.0])
             current[0] = self._sum_value(current[0], stats[0])
-            current[1] = self._sum_value(current[1], stats[1])
+            current[1] = self._sum_value(current[1], stats[1], integral=True)
 
     def reset(self):
         self.total_loss = 0

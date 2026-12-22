@@ -71,7 +71,7 @@ def test_signature_pin_sits_behind_an_intermediate_decorator():
 
 
 def test_body_declaring_the_context_keeps_its_own_chain():
-    def body(self, x, _dispatch_context=None, _twinkle_dependency=None):
+    def body(self, x, _dispatch_context=None):
         return x
 
     wrapper = remote_function()(body)
