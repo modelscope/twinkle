@@ -23,6 +23,7 @@ def _wrapper(model):
         model=model,
         strategy=strategy,
         hf_config=SimpleNamespace(tie_word_embeddings=False),
+        _rollout_weight_converter=None,
         _get_default_group=lambda: "default",
         _lazy_wrap_model=lambda: None,
         _prepare_model_for_training=lambda: None,

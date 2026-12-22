@@ -15,6 +15,38 @@ from twinkle.utils.zmq_utils import configure_zmq_socket, get_timeout_s_from_env
 logger = get_logger()
 
 
+async def weight_worker_rpc(engine, method, **kwargs):
+    """Collect every internal DP engine's result, including on internally load-balanced AsyncLLM."""
+    parallel = getattr(getattr(engine, 'vllm_config', None), 'parallel_config', None)
+    dp_size = getattr(parallel, 'data_parallel_size', 1)
+    if dp_size == 1:
+        return await engine.collective_rpc(method, kwargs=kwargs) if kwargs else await engine.collective_rpc(method)
+    core = engine.engine_core
+    args = ('collective_rpc', method, None, (), kwargs)
+    if hasattr(core, 'call_utility_all_async'):
+        result = await core.call_utility_all_async(*args)
+    else:
+        # vLLM 0.28 exposes only the per-core utility call.
+        result = await asyncio.gather(*(core._call_utility_async(*args, engine=identity)
+                                        for identity in core.core_engines))
+    workers_per_core = parallel.tensor_parallel_size * parallel.pipeline_parallel_size
+    if len(result) != dp_size or any(len(workers) != workers_per_core for workers in result):
+        raise RuntimeError(f'Incomplete worker replies to {method} for {dp_size} DP engines.')
+    return [reply for workers in result for reply in workers]
+
+
+def validate_weight_receipts(replies, parallel, expected_count=None):
+    expected = {(dp, rank)
+                for dp in range(parallel.data_parallel_size)
+                for rank in range(parallel.tensor_parallel_size * parallel.pipeline_parallel_size)}
+    received = {(r['dp'], r['rank']) for r in replies}
+    counts = {r['count'] for r in replies}
+    if (len(replies) != len(expected) or received != expected or len(counts) != 1
+            or any(type(count) is not int or count <= 0 for count in counts)
+            or (expected_count is not None and counts != {expected_count})):
+        raise RuntimeError(f'Incomplete weight publication: expected workers {expected}, received {replies}')
+
+
 class VLLMWeightSender:
     """Keep a reusable device bucket in the process that owns the source weights; with ``engine`` set,
     launch the receiver through the local AsyncLLM, otherwise the manager starts remote receivers."""
@@ -118,6 +150,8 @@ class VLLMWeightSender:
             logger.warning('update_weights called with empty weights')
             if self.engine is None and zmq_handle is not None:
                 await self._send_empty(zmq_handle, auth_key)
+            if self.engine is not None or (base_sync_done and peft_config):
+                raise RuntimeError('Cannot publish an empty weight stream to vLLM.')
             return
 
         # A direct receiver always maps a device bucket: stage host tensors into it rather than
@@ -126,6 +160,10 @@ class VLLMWeightSender:
         # Device IPC only on this platform's own accelerator, and only when the platform supports it.
         use_device_ipc = (
             transfer_device.type == Platform.device_prefix() and Platform.get_platform().supports_device_ipc())
+        if self.engine is not None and transfer_device.type == 'npu':
+            # A sampler's bucket feeds workers on different NPUs. Ascend device IPC
+            # is only used by a trainer paired with its same-device worker.
+            use_device_ipc = False
         use_shm = not use_device_ipc
 
         # Use a per-sync unique IPC endpoint to avoid cross-actor collisions
@@ -177,39 +215,46 @@ class VLLMWeightSender:
 
         # Setup ZMQ socket FIRST (bind before worker connects)
         zmq_ctx = zmq.Context()
-        socket = zmq_ctx.socket(zmq.REQ)
+        parallel = getattr(getattr(self.engine, 'vllm_config', None), 'parallel_config', None)
+        dp_size = getattr(parallel, 'data_parallel_size', 1)
+        pp_size = getattr(parallel, 'pipeline_parallel_size', 1)
+        endpoints = [zmq_handle
+                     ] if dp_size * pp_size == 1 else [f'{zmq_handle}.{group}' for group in range(dp_size * pp_size)]
         zmq_timeout_s = get_timeout_s_from_env('TWINKLE_VLLM_IPC_TIMEOUT_S', 300)
-        configure_zmq_socket(socket, timeout_ms=zmq_timeout_s * 1000, linger=0)
-        socket.bind(zmq_handle)
-
+        sockets = []
         loop = asyncio.get_running_loop()
 
         # Run blocking socket ops in the default executor: with TP > 1, collective_rpc is an async
         # task on the same loop and a blocking recv() would deadlock it.
         def _zmq_send_recv(payload, where: str):
             try:
-                send_auth_pyobj(socket, payload, auth_key)
-                return socket.recv()
+                for peer in sockets:
+                    send_auth_pyobj(peer, payload, auth_key)
+                for peer in sockets:
+                    peer.recv()
             except zmq.error.Again as e:
                 raise RuntimeError(f'IPC timeout ({zmq_timeout_s}s) during {where} on {zmq_handle}') from e
 
         n_weights = 0
         worker_task: asyncio.Future | None = None
         try:
+            for endpoint in endpoints:
+                peer = zmq_ctx.socket(zmq.REQ)
+                sockets.append(peer)
+                configure_zmq_socket(peer, timeout_ms=zmq_timeout_s * 1000, linger=0)
+                peer.bind(endpoint)
             # A direct trainer sender has no AsyncLLM in this process: its
             # manager has already submitted the remote receiver RPC.
             if self.engine is not None:
-                worker_task = asyncio.ensure_future(
-                    self.engine.collective_rpc(
+                worker_task = asyncio.create_task(
+                    weight_worker_rpc(
+                        self.engine,
                         'update_weights_from_ipc',
-                        kwargs={
-                            'peft_config': peft_config,
-                            'base_sync_done': base_sync_done,
-                            'use_shm': use_shm,
-                            'zmq_handle': zmq_handle,
-                            'auth_key': auth_key,
-                        },
-                    ))
+                        peft_config=peft_config,
+                        base_sync_done=base_sync_done,
+                        use_shm=use_shm,
+                        zmq_handle=endpoints if len(endpoints) > 1 else zmq_handle,
+                        auth_key=auth_key))
 
             # Send IPC/SHM handle, wait for worker ready (non-blocking)
             handle_payload = ipc_handle if use_device_ipc else {'name': shm_name, 'size': bucket_size}
@@ -283,6 +328,9 @@ class VLLMWeightSender:
                 if lora_mode:
                     current_expert_layer = expert_layer_prefix
 
+                # The receiver reinterprets byte slices with view(dtype). Align the
+                # next weight even when an FP32 scalar precedes an int64 router table.
+                offset += (-offset) % weight.element_size()
                 chunk_offset = 0
                 while chunk_offset < total_nbytes:
                     if offset >= bucket_size:
@@ -311,23 +359,28 @@ class VLLMWeightSender:
 
             # Wait for worker to finish loading
             if worker_task is not None:
-                await worker_task
+                replies = await worker_task
+                if parallel is not None:
+                    validate_weight_receipts(replies, parallel, n_weights)
         finally:
             # Clean up — always release resources regardless of exceptions
             if worker_task is not None and not worker_task.done():
                 worker_task.cancel()
                 with contextlib.suppress(BaseException):
                     await worker_task
-            socket.close()
+            for peer in sockets:
+                peer.close()
             zmq_ctx.term()
-            if zmq_handle.startswith('ipc://'):
-                ipc_path = zmq_handle[len('ipc://'):]
+            for endpoint in endpoints:
+                if not endpoint.startswith('ipc://'):
+                    continue
+                ipc_path = endpoint[len('ipc://'):]
                 try:
                     if os.path.exists(ipc_path):
                         os.remove(ipc_path)
                 except OSError:
                     pass
-            del buffer
+            buffer = None
             if shm is not None:
                 shm.close()
                 shm.unlink()

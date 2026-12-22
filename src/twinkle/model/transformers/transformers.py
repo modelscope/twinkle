@@ -11,6 +11,7 @@ import torch.distributed as dist
 import transformers
 from copy import copy, deepcopy
 from dataclasses import dataclass, field
+from functools import cached_property
 from peft import PeftConfig, PeftModel, get_peft_model
 from peft.utils import load_peft_weights
 from safetensors.torch import save_file
@@ -915,11 +916,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._ensure_optimizer_dp_groups()
         model = self.strategy.unwrap_model(self.model)
         ep_fsdp_mesh = getattr(self.strategy, 'ep_fsdp_device_mesh', None)
+        reuse_source_storage = (
+            isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.can_reuse_pre_ep_tensor_storage())
         apply_expert_parallel(
             model,
             self.device_mesh,
             config=self._expert_parallel_config,
             ep_fsdp_device_mesh=ep_fsdp_mesh,
+            clone_tensor_expert_weights=not reuse_source_storage,
         )
         self._expert_parallel_applied = True
 
@@ -3150,6 +3154,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.get('adapter_name', '')
 
+        if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
+            self._lazy_wrap_model()
         self.load(checkpoint_dir, adapter_name=adapter_name)
 
         if resume_only_model:
@@ -3201,7 +3207,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # or a single LoraConfig.  Normalize to a single config.
         if isinstance(config, dict):
             config = config.get(adapter_name, next(iter(config.values())))
-        return config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        converter = self._rollout_weight_converter
+        return converter.convert_adapter_config(config) if converter else config
+
+    @cached_property
+    def _rollout_weight_converter(self):
+        from .weight_converters import create_weight_converter
+
+        return create_weight_converter(self.hf_config, self.model_id)
 
     @remote_function(collect='first', lazy_collect=False)
     @timed
@@ -3550,6 +3564,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     # prepare_checkpoint_engine / init_checkpoint_process_group / finalize_checkpoint_engine are
     # inherited from CheckpointEngineMixin; the weight generator is shared by both sync paths.
 
+    def _offload_model_to_cpu(self, *, offload_optimizer: bool) -> None:
+        if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
+            self._lazy_wrap_model()
+        super()._offload_model_to_cpu(offload_optimizer=offload_optimizer)
+
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def prepare_for_lending(self) -> None:
         """Merge FSDP adapters before their shards leave the accelerator for device lending."""
@@ -3592,6 +3611,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Get state dict from unwrapped model. Key shaping (PEFT segment stripping,
         # vLLM base_layer renaming) lives in twinkle.checkpoint_engine.weight_keys.
         model = self.strategy.unwrap_model(self.model)
+
+        converter = self._rollout_weight_converter
+        if converter and base_sync_done and not merge_and_sync:
+            state = self._get_adapter_state_dict_for_save(adapter_name)
+            return converter.convert_adapter(
+                state.items(), receiver_keys=model_keys, expert_adapters=converter.adapter_layouts(model))
 
         def _checkpoint_tensor(tensor):
             # Stage a (possibly CPU-offloaded) DTensor onto the device before the full_tensor all-gather.
@@ -3660,8 +3685,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     # to the .base_layer. form for modules vLLM has LoRA-wrapped; else canonical names.
                     from twinkle.checkpoint_engine.delta.trainer.backends.fsdp import convert_weight_keys
 
-                    add_base_layer = not merge_and_sync
-                    state_dict = convert_weight_keys(model.state_dict(), model)
+                    add_base_layer = not merge_and_sync and converter is None
+                    state_dict = model.state_dict() if converter else convert_weight_keys(model.state_dict(), model)
 
                     def buckets():
                         names = []
@@ -3678,7 +3703,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
                     yield from buckets()
 
-        return weight_generator()
+        weights = weight_generator()
+        if converter:
+            return converter.convert_base(
+                weights, receiver_keys=model_keys, expert_shards=getattr(self.strategy, 'iter_ep_expert_shards', None))
+        return weights
 
     # ── Paired EMA support (policy→reference via checkpoint-engine) ─────────
     # send_weights / prepare_ema_sender / receive_weights_ema are inherited; the hooks below feed them.

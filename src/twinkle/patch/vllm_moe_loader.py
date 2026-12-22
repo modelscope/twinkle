@@ -2,6 +2,8 @@
 # reference from https://github.com/volcengine/verl/blob/main/verl/utils/vllm/patch.py
 
 # Register each MoE model separately so an unsupported vLLM version only skips that model.
+import re
+
 from .base import Patch
 
 SUPPORTED_MOE_MODELS = []
@@ -65,6 +67,17 @@ def patch_qwen35_moe_is_3d_moe_weight_false() -> None:
         Qwen3_5MoeForConditionalGeneration.is_3d_moe_weight = False
     except ImportError:
         pass
+
+
+def wrapped_expert_weight_name(model, name: str) -> str:
+    """Use the expert runner's module names when bypassing the V4 top-level checkpoint loader."""
+    if getattr(getattr(model, 'config', None), 'model_type', None) == 'deepseek_v4':
+        match = re.fullmatch(r'(?:model\.)?(layers\.\d+)\.(?:ffn|mlp)\.experts\.(\d+)\.(\w+)\.weight', name)
+        if match:
+            layer, expert, projection = match.groups()
+            projection = {'w1': 'gate_proj', 'w2': 'down_proj', 'w3': 'up_proj'}.get(projection, projection)
+            return f'model.{layer}.mlp.experts.{expert}.{projection}.weight'
+    return name
 
 
 class VLLMMoEWeights(Patch):
