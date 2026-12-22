@@ -703,11 +703,11 @@ def _raise_pending_failures(handle) -> None:
         return
     ready, running = ray.wait(deferred, num_returns=len(deferred), timeout=0, fetch_local=False)
     try:
-        if ready:
-            ray.get(ready)
+        for ref in ready:
+            ray.get(ref)
     finally:
-        # Every ready reference leaves the ledger, whether it was collected or one raised:
-        # a failed one has been reported and must not raise again at every later call.
+        # Every ready reference leaves the ledger, whether it was collected or the one before it
+        # raised: a failed one has been reported and must not raise again at every later call.
         if ready:
             with handle._pending_lock:
                 handle._pending_deferred[:] = [ref for ref in handle._pending_deferred if ref in running]

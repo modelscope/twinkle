@@ -228,8 +228,7 @@ class _LazyView(LazyCollect):
         return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
 
     def split(self, parts):
-        self._notify_read()
-        return [_LazyView(self, part=part) for part in parts]
+        return _split_view_handles(self, parts)
 
 
 class _LazySplitView(LazyCollect):
@@ -267,8 +266,29 @@ class _LazySplitView(LazyCollect):
         return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
 
     def split(self, parts):
-        self._notify_read()
-        return [_LazyView(self, part=part) for part in parts]
+        return _split_view_handles(self, parts)
+
+
+def _split_view_handles(view, parts):
+    view._notify_read()
+    parts = list(parts)
+    if not parts:
+        return []
+    remote = RayHelper._get_remote_component(_split_lazy_value)
+    split_ref = remote.options(num_cpus=0).remote(view, parts, view._timeout)
+    return [
+        _LazySplitView(view, split_ref, index, view._collect_func, view.device_mesh, view._timeout)
+        for index in range(len(parts))
+    ]
+
+
+def _split_lazy_value(view, parts, timeout):
+    import ray
+
+    value = view._get_result()
+    while RayHelper._is_handle(value):
+        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    return [ray.put(value[part]) for part in parts]
 
 
 def _split_collected(futures, method, collect_func, device_mesh, parts, timeout):
