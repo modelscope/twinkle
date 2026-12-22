@@ -2668,7 +2668,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         @contextmanager
         def merge_lora():
-            with merge_and_restore_base(self.strategy.unwrap_model(self.model)):
+            with merge_and_restore_base(self.strategy.unwrap_model(self.model), restore=True):
                 yield
 
         # A merged publication carries the policy and must fold the adapter in on EVERY call;
@@ -2747,7 +2747,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         backend's paired EMA).
         """
         models = self.strategy.unwrap_model(self.model)
-        with merge_and_restore_base(models):
+        with merge_and_restore_base(models, restore=True):
             yield models
 
     def _get_local_weight_generator(self):
