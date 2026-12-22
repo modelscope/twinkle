@@ -33,11 +33,11 @@ from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args
-from twinkle.model.lora_merge import merged_lora_adapters
 from twinkle.model.megatron.lora_export import hf_export_kwargs, prune_frozen_sharded_entries
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
                                        plan_micro_batches_contiguous, sequence_length)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
+from twinkle.model.state_dict_utils import merged_lora_adapters
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
