@@ -24,6 +24,31 @@ PEFT_BASE_PREFIX = 'base_model.model.'
 PEFT_BASE_LAYER_SEGMENT = 'base_layer'
 
 
+def _register_empty_experts_grad_hook(experts_mod: nn.Module) -> None:
+    """Ensure zero-token ranks still contribute zero grads to the EP-FSDP reduce-scatter.
+
+    A rank whose local experts receive no routed tokens has an empty experts input and
+    produces no gradients for its expert parameters. FSDP2 then skips the experts
+    reduce-scatter on that rank while its EP-FSDP peers issue it, deadlocking the
+    collective. This pre-forward hook runs after FSDP2's unshard hook and links the
+    trainable (unsharded) expert parameters into the autograd graph so their full-shape
+    zero gradients are emitted.
+    """
+    if getattr(experts_mod, '_twinkle_empty_experts_grad_hook', False):
+        return
+
+    def _pre_forward_hook(module, args, kwargs):
+        if args and isinstance(args[0], torch.Tensor) and args[0].numel() == 0:
+            from twinkle.kernel.ops import preserve_empty_experts_grad
+            wrapped = preserve_empty_experts_grad(args[0], module)
+            if wrapped is not args[0]:
+                args = (wrapped, ) + args[1:]
+        return args, kwargs
+
+    experts_mod.register_forward_pre_hook(_pre_forward_hook, with_kwargs=True)
+    experts_mod._twinkle_empty_experts_grad_hook = True
+
+
 def _shard_fp32_modules(model, *, mesh, reshard_after_forward):
     # FSDP parameter groups require one storage dtype; keep FP32 modules separate from the BF16 group.
     for module in model.modules():
@@ -202,6 +227,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     )
                     if hasattr(experts_mod, 'set_gradient_divide_factor'):
                         experts_mod.set_gradient_divide_factor(world_size)
+                    _register_empty_experts_grad_hook(experts_mod)
                     layer_mod._fsdp_modules.append(experts_mod)
 
                 fully_shard(
