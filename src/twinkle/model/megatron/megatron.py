@@ -967,10 +967,15 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 if not forward_only:
                     losses = losses * (num_microbatches * scale)
             reporting_num_tokens = counts
-            if compute_loss and not counts:
-                # Later gathered: SUM loss -> global_num_tokens; PER-TOKEN-MEAN loss ->
-                # gradient_accumulation_steps * world_size; grad is divided by the gathered value.
-                counts = torch.tensor(1, device=losses.device)
+            if compute_loss:
+                # A tensor count must not be read on the host here: bool(cuda_tensor) would sync
+                # before the backward schedule. clamp keeps the >=1 denominator contract in device.
+                if torch.is_tensor(counts):
+                    counts = counts.clamp(min=1)
+                elif not counts:
+                    # Later gathered: SUM loss -> global_num_tokens; PER-TOKEN-MEAN loss ->
+                    # gradient_accumulation_steps * world_size; grad is divided by the gathered value.
+                    counts = torch.tensor(1, device=losses.device)
             reduced = self.strategy.reduce_loss(losses, counts, reported_logits, logps)
             if reported_loss is not None:
                 reduced[2]['loss'] = reported_loss.detach().clone()

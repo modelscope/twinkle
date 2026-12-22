@@ -1799,7 +1799,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             counts = None
         else:
             objective_scale = float(loss_weight)
-            if not counts:
+            if torch.is_tensor(counts):
+                counts = counts.clamp(min=1)
+            elif not counts:
                 counts = torch.tensor(1, device=main_loss.device)
 
         raw_dp_fsdp_world_size = self.device_mesh._get_dp_fsdp_world_size() if self.device_mesh is not None else 1
