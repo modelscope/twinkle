@@ -42,7 +42,7 @@ from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
                                             normalize_adapter_keys, verify_saved_checkpoint_keys)
-from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj
+from twinkle.model.tasks import HEAD_MODULE_NAMES, get_task_spec_obj, has_native_classification_head
 from twinkle.model.transformers.moe import apply_expert_parallel
 from twinkle.model.transformers.strategy import AccelerateStrategy, DeepSpeedStrategy, NativeFSDPStrategy
 from twinkle.model.transformers.strategy.base import lora_merge_placements
@@ -3268,6 +3268,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._maybe_apply_expert_parallel()
             unwrapped_model = self.strategy.unwrap_model(self.model)
 
+        task_head_loader = kwargs.pop('task_head_loader', None)
+        task = kwargs.pop('task', None)
+        num_labels = kwargs.pop('num_labels', None)
+        # A seq_cls / reranker model that builds its own classification head keeps it in
+        # modules_to_save; only a headless one gets an attached readout head in its place.
+        headless = task in ('seq_cls', 'reranker') and not has_native_classification_head(unwrapped_model)
+        attach_head = (task_head_loader is not None or task is not None) and (headless
+                                                                              or task not in ('seq_cls', 'reranker'))
+
         if isinstance(config_or_dir, str):
             config_or_dir = HubOperation.download_model(config_or_dir)
             _adapted_model = PeftModel.from_pretrained(
@@ -3292,6 +3301,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 from twinkle.model.transformers.target_modules import expand_dense_all_linear
                 expand_dense_all_linear(unwrapped_model, config, self.model_arch)
             self._expand_modules_to_save(config, unwrapped_model)
+            if headless:
+                # An attached head is not a native module: peft's suffix match would wrap it under
+                # ``task_head.classifier`` and then call a ``from_pretrained`` it does not have.
+                from twinkle.model.tasks import NATIVE_HEAD_MODULE_NAMES
+
+                kept = [name for name in (config.modules_to_save or []) if name not in NATIVE_HEAD_MODULE_NAMES]
+                config.modules_to_save = kept or None
             if not isinstance(unwrapped_model, PeftModel):
                 assert unwrapped_model is self.model, 'Cannot wrap model with peft after DDP/FSDP!'
                 self.model = get_peft_model(unwrapped_model, config, adapter_name=adapter_name)
@@ -3307,10 +3323,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._patch_frozen_towers(self.model)
         # Per-adapter readout head: decision families ship the loader's (module, class) NAME (a built
         # module cannot cross Ray); the FIRST head also lands on the single task_head/scoring_head names.
-        task_head_loader = kwargs.pop('task_head_loader', None)
-        task = kwargs.pop('task', None)
-        num_labels = kwargs.pop('num_labels', None)
-        if task_head_loader is not None or task is not None:
+        if attach_head:
             self._add_task_head(adapter_name, task or 'decision', task_head_loader, num_labels)
             if isinstance(config_or_dir, str):
                 # A checkpoint directory may carry the trained head beside its LoRA weights: restore
@@ -3363,7 +3376,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
         The dictionary lives on the UNWRAPPED model (the object ``head_for`` reads at forward time).
         The FIRST head also lands on the single task_head / scoring_head names; later adapters only
-        enter the dictionary."""
+        enter the dictionary. A head a loader already attached (the decision families, named by
+        ``task_head_loader``) IS the first adapter's head: it is registered, not rebuilt over -- a
+        rebuild would drop the trained weights that loader overlaid.
+        """
         if self._model_wrapped:
             # Reducers discover parameters once at wrap time; a head attached afterwards sits outside
             # DDP/FSDP gradient sync (multi-LoRA hosts pre-allocate slots before the wrap).
@@ -3372,13 +3388,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                'set_optimizer.')
         unwrapped_model = self.strategy.unwrap_model(self.model)
         spec = get_task_spec_obj(task)
-        head = self._build_task_head(task, task_head_loader, num_labels)
         heads = getattr(unwrapped_model, 'task_heads', None)
-        if heads is None:
-            spec.attach_transformers(unwrapped_model, head)  # aligns internally + dual names
-            unwrapped_model.task_heads = {adapter_name: head}
+        if heads is not None:
+            heads[adapter_name] = spec.align_head(unwrapped_model,
+                                                  self._build_task_head(task, task_head_loader, num_labels))
         else:
-            heads[adapter_name] = spec.align_head(unwrapped_model, head)
+            # Only a loader-attached head is this task's; a head from another task must not be adopted.
+            head = getattr(unwrapped_model, HEAD_MODULE_NAMES[0], None) if task_head_loader is not None else None
+            if head is None:
+                head = self._build_task_head(task, task_head_loader, num_labels)
+                spec.attach_transformers(unwrapped_model, head)  # aligns internally + dual names
+            unwrapped_model.task_heads = {adapter_name: spec.align_head(unwrapped_model, head)}
         # The head is attached before the lazy device wrap, when the backbone may still be on CPU;
         # align_head follows the (CPU) reference weight, and a strategy wrap that places only the
         # sharded/dispatched backbone leaves this attached head on CPU -> forward device mismatch.

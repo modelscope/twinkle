@@ -12,11 +12,26 @@ def test_residual_heads_and_gradients():
     main = torch.tensor(1.2, requires_grad=True)
     terms = dict(sub_talker_logits=logits, sub_talker_labels=labels, talker_loss=main)
     expected = torch.stack([F.cross_entropy(logits[:, i], labels[:, i]) for i in range(15)])
-    total = Qwen3TTSLoss()([], terms)['loss']
+    # A single utterance needs no row mask: averaging its frames is its per-utterance mean.
+    inputs = dict(codec_mask=torch.ones(1, 3, dtype=torch.bool))
+    total = Qwen3TTSLoss()(inputs, terms)['loss']
     torch.testing.assert_close(total, main + 0.3 * expected.mean())
     total.backward()
     assert main.grad == 1
     assert logits.grad.abs().sum((0, 2)).gt(0).all()
+
+
+def test_codec_mask_is_required():
+    terms = dict(
+        sub_talker_logits=torch.randn(4, 15, 7),
+        sub_talker_labels=torch.zeros(4, 15, dtype=torch.long),
+        talker_loss=torch.tensor(1.0),
+        logits=torch.randn(2, 3, 7))
+    # Without the row mask the residual term is averaged over all frames at once, which weights the
+    # utterances by length instead of equally; the loss must refuse rather than compute it.
+    for inputs in ({}, []):
+        with pytest.raises(ValueError, match='codec_mask is required'):
+            Qwen3TTSLoss()(inputs, terms)
 
 
 def test_codebook_count_and_shape_guard():
