@@ -44,6 +44,7 @@ def _unwrap_single(method, result, device_mesh=None):
     """Base reducer for one projected value: do not re-apply a view's collect closure."""
     return result[0] if isinstance(result, list) and len(result) == 1 else result
 
+
 #: Registry key holding every device group's placements, published by the process that ran
 #: ``initialize`` so that any other process (a driver actor growing a sampler pool) can place workers.
 _GROUPS_KEY = '__twinkle_groups__'
