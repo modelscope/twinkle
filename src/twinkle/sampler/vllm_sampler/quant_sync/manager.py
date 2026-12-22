@@ -503,7 +503,7 @@ def _quant_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]],
     experts_are_mxfp4 = has_mxfp4_experts(model)
     is_v41 = is_deepseek_v41_model(model)
     # DeepSeek-V4.1 exports already use the official quantized layout, so the stream passes
-    # through without re-quantization or the ~20 GiB checkpoint scale table.
+    # through without re-quantization or building the full checkpoint scale table.
     checkpoint_scales = load_checkpoint_scales(model_dir) if (model_dir and not is_v41) else {}
     if not is_v41 and not checkpoint_scales:
         logger.warning_once(
