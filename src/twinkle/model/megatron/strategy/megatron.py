@@ -209,21 +209,22 @@ class MegatronStrategy:
         def size(value):
             return value or 1
 
-        current = {
-            'tensor_model_parallel_size': size(mpu.get_tensor_model_parallel_world_size()),
-            'pipeline_model_parallel_size': size(mpu.get_pipeline_model_parallel_world_size()),
-            'context_parallel_size': size(mpu.get_context_parallel_world_size()),
-            'expert_model_parallel_size': size(mpu.get_expert_model_parallel_world_size()),
-            'expert_tensor_parallel_size': size(mpu.get_expert_tensor_parallel_world_size()),
-            'virtual_pipeline_model_parallel_size': size(mpu.get_virtual_pipeline_model_parallel_world_size()),
-        }
-        requested = {key: size(value) for key, value in parallel_kwargs.items()}
+        current = tuple(
+            size(getter()) for getter in (
+                mpu.get_tensor_model_parallel_world_size,
+                mpu.get_pipeline_model_parallel_world_size,
+                mpu.get_context_parallel_world_size,
+                mpu.get_expert_model_parallel_world_size,
+                mpu.get_expert_tensor_parallel_world_size,
+                mpu.get_virtual_pipeline_model_parallel_world_size,
+            ))
+        requested = tuple(size(value) for value in parallel_kwargs.values())
         if current != requested:
             raise ValueError('Cannot reuse initialized Megatron model-parallel groups with a different layout: '
                              f'requested={requested}; active={current}.')
-        if _INITIALIZED_PARALLEL_ORDER is not None and order.lower() != _INITIALIZED_PARALLEL_ORDER:
+        if order is None or order.lower() != _INITIALIZED_PARALLEL_ORDER:
             raise ValueError('Cannot reuse initialized Megatron model-parallel groups with a different order: '
-                             f'requested={order.lower()}; active={_INITIALIZED_PARALLEL_ORDER}.')
+                             f'requested={order}; active={_INITIALIZED_PARALLEL_ORDER}.')
 
     def _check_fsdp(self):
         """Reject Megatron-FSDP combinations that cannot work, rather than silently rewriting

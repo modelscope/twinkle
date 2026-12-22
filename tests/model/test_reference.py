@@ -2,7 +2,7 @@
 import pytest
 import torch
 
-from twinkle.processor import InputProcessor, PrecollatedBatch
+from twinkle.processor import InputProcessor, make_precollated_batch
 from twinkle.processor.precollate import _move_packed_seq_params
 from twinkle.utils import selective_log_softmax, token_logps_from_logits
 
@@ -24,20 +24,18 @@ def test_precollate_records_sample_count():
     from twinkle.processor import is_precollated_batch, precollated_sample_counts
 
     processor = InputProcessor()
-    batches = processor.precollate_rows([{'input_ids': [1]}, {'input_ids': [2]}])
-    assert is_precollated_batch(batches[0])
-    assert precollated_sample_counts(batches) == [2]
+    batch = processor([{'input_ids': [1]}, {'input_ids': [2]}], stop_after='collate_fn')
+    assert is_precollated_batch(batch)
+    assert precollated_sample_counts([batch]) == [2]
     with pytest.raises(ValueError, match='sample_count'):
-        precollated_sample_counts([PrecollatedBatch(__precollated__=True)])
+        precollated_sample_counts([{'__precollated__': True}])
 
 
 def test_input_processor_processes_multiple_precollated_batches(monkeypatch):
     processor = InputProcessor.__new__(InputProcessor)
     processor.framework = 'megatron'
     monkeypatch.setattr(processor, '_finish_precollated', lambda inputs, **kwargs: inputs)
-    batches = [
-        PrecollatedBatch({'input_ids': [index]}, __precollated__=True, __sample_count__=1) for index in range(2)
-    ]
+    batches = [make_precollated_batch({'input_ids': [index]}, 1) for index in range(2)]
 
     outputs = processor(batches)
 

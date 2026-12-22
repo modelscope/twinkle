@@ -14,12 +14,7 @@ class LossMetric(Metric):
     """
 
     _scalar_gather = True
-    _scalar_gather_schema = (
-        ('loss', 'float'),
-        ('count', 'int'),
-        ('grad_norm', 'float'),
-        ('num_tokens', 'int'),
-    )
+    _scalar_gather_kinds = {'count': 'int', 'num_tokens': 'int'}
     _scalar_gather_optional_keys = ('channel_loss', )
 
     def __init__(self, device_mesh, process_group, is_training=True, **kwargs):

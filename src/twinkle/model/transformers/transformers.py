@@ -50,7 +50,7 @@ from twinkle.module.optimizer import (GaLoreConfig, MuonConfig, apply_param_grou
                                       create_muon_param_groups, resolve_tower_prefixes)
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
-from twinkle.processor import InputProcessor, is_precollated_batch, precollated_sample_counts
+from twinkle.processor import InputProcessor, is_precollated, precollated_sample_counts
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
@@ -1414,7 +1414,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # CALL's adapter, not the default group.
         optimizer_config = self.optimizer_group[kwargs.get('adapter_name', self._get_default_group())]
         inputs = self._prepare_forward_only_inputs(inputs, optimizer_config)
-        if config is None and inputs and all(is_precollated_batch(item) for item in inputs):
+        if config is None and is_precollated(inputs):
             config = MicroBatchConfig(micro_batch_size=1)
         if config is None:
             return self._forward_only_single(inputs=inputs, optimizer_config=optimizer_config, **kwargs)
@@ -1873,7 +1873,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         processor = optimizer_config.processor
         assert isinstance(processor, InputProcessor), 'Set a correct `InputProcessor` before forwarding'
-        if inputs and all(is_precollated_batch(item) for item in inputs):
+        if is_precollated(inputs):
             return [[index] for index in range(len(inputs))]
         optimizer_config._ensure_dp_group()
         dp_group = optimizer_config._dp_group
@@ -2016,7 +2016,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         global_normalizer = (
             self._global_loss_normalizer(inputs, loss_instance, optimizer_config) if normalize_globally else None)
         micro_batch_config = MicroBatchConfig.from_kwargs(kwargs)
-        if micro_batch_config is None and inputs and all(is_precollated_batch(item) for item in inputs):
+        if micro_batch_config is None and is_precollated(inputs):
             micro_batch_config = MicroBatchConfig(micro_batch_size=1)
         if micro_batch_config is not None:
             return self._forward_backward_micro_batches(

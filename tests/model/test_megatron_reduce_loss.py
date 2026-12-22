@@ -88,3 +88,8 @@ def test_reused_model_parallel_accepts_equivalent_layout(monkeypatch):
         strategy._check_reused_model_parallel(_parallel_mpu(), bad, 'tp-cp-ep-dp-pp')
     with pytest.raises(ValueError, match='different order'):
         strategy._check_reused_model_parallel(_parallel_mpu(), kwargs, 'dp-tp-cp-ep-pp')
+    with pytest.raises(ValueError, match='different order'):
+        strategy._check_reused_model_parallel(_parallel_mpu(), kwargs, None)
+    monkeypatch.setattr(strategy_mod, '_INITIALIZED_PARALLEL_ORDER', None)
+    with pytest.raises(ValueError, match='different order'):
+        strategy._check_reused_model_parallel(_parallel_mpu(), kwargs, 'tp-cp-ep-dp-pp')

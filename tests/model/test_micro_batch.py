@@ -131,11 +131,11 @@ def test_sample_mean_and_token_sum_micro_batch_scales():
 
 
 def test_precollated_sample_mean_losses_weight_by_package_samples():
-    from twinkle.processor import PrecollatedBatch
+    from twinkle.processor import make_precollated_batch
 
     inputs = [
-        PrecollatedBatch(__precollated__=True, __sample_count__=4),
-        PrecollatedBatch(__precollated__=True, __sample_count__=2),
+        make_precollated_batch({}, 4),
+        make_precollated_batch({}, 2),
     ]
     losses = [
         RewardLoss(),

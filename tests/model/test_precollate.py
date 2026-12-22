@@ -8,7 +8,7 @@ from twinkle.loss.dpo import DPOLoss
 from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.optimizer_group import BaseOptimizerGroup
 from twinkle.model.transformers.transformers import OptimizerGroup, TransformersModel
-from twinkle.processor import InputProcessor, PrecollatedBatch, precollated_sample_counts
+from twinkle.processor import InputProcessor, make_precollated_batch, precollated_sample_counts
 
 
 def _dp_sample_scale_worker(rank, init_file, output_dir):
@@ -21,7 +21,7 @@ def _dp_sample_scale_worker(rank, init_file, output_dir):
     dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2)
     try:
         count = 4 if rank == 0 else 2
-        inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=count)]
+        inputs = [make_precollated_batch({}, count)]
         scales = sample_mean_micro_batch_scales(inputs, DPOLoss(reference_free=True), [[0]], dist.group.WORLD)
         with open(f'{output_dir}/rank{rank}.json', 'w') as handle:
             json.dump([float(scale) for scale in scales], handle)
@@ -31,12 +31,15 @@ def _dp_sample_scale_worker(rank, init_file, output_dir):
 
 def test_precollated_batches_remain_indivisible_micro_batches():
     inputs = [
-        PrecollatedBatch(input_ids=[1, 2], labels=[-100, 2], __sample_count__=2),
+        make_precollated_batch({
+            'input_ids': [1, 2],
+            'labels': [-100, 2]
+        }, 2),
         {
             'input_ids': [3],
             'labels': [3],
-            PrecollatedBatch.marker: True,
-            PrecollatedBatch.sample_count_key: 1,
+            '__precollated__': True,
+            '__sample_count__': 1,
         },
     ]
     optimizer_config = OptimizerGroup(loss_instance=DPOLoss(reference_free=True), processor=InputProcessor())
@@ -99,7 +102,7 @@ def test_single_precollated_batch_uses_dp_sample_mean_scale(monkeypatch):
             seen.append(inputs)
             return {'loss': kwargs['loss_scale']}
 
-    inputs = [PrecollatedBatch(input_ids=[1], labels=[1], __sample_count__=4)]
+    inputs = [make_precollated_batch({'input_ids': [1], 'labels': [1]}, 4)]
 
     outputs = Harness()._forward_backward_single(
         inputs=inputs,
@@ -118,8 +121,8 @@ def test_single_precollated_batch_uses_dp_sample_mean_scale(monkeypatch):
 def test_precollate_rows_rejects_worker_micro_batching():
     processor = InputProcessor()
 
-    with pytest.raises(ValueError, match='one batch per call'):
-        processor.precollate_rows([{'input_ids': [1]}, {'input_ids': [2]}], micro_batch_size=1)
+    with pytest.raises(ValueError, match='worker collation'):
+        processor([{'input_ids': [1]}, {'input_ids': [2]}], stop_after='collate_fn', micro_batch_size=1)
 
 
 def test_precollate_rows_counts_rows_after_worker_expansion():
@@ -134,10 +137,10 @@ def test_precollate_rows_counts_rows_after_worker_expansion():
         def collate_fn(self, rows, **kwargs):
             return {'rows': len(rows)}
 
-    batches = ExpandingProcessor().precollate_rows([[{'id': 1}, {'id': 2}], [{'id': 3}, {'id': 4}]])
+    batch = ExpandingProcessor()([[{'id': 1}, {'id': 2}], [{'id': 3}, {'id': 4}]], stop_after='collate_fn')
 
-    assert precollated_sample_counts(batches) == [4]
-    assert batches[0]['rows'] == 4
+    assert precollated_sample_counts([batch]) == [4]
+    assert batch['rows'] == 4
 
 
 @pytest.mark.parametrize('model_cls', [TransformersModel, MegatronModel])
@@ -154,7 +157,7 @@ def test_precollated_preference_rejection_preserves_transaction_state(model_cls,
         _not_encoded=lambda inputs: False,
         strategy=SimpleNamespace(ddp_config={}, uses_fsdp=lambda config: False),
     )
-    inputs = [PrecollatedBatch(input_ids=[1], labels=[1], __sample_count__=1)]
+    inputs = [make_precollated_batch({'input_ids': [1], 'labels': [1]}, 1)]
 
     kwargs = {'forward_only': False} if model_cls is MegatronModel else {}
     with pytest.raises(NotImplementedError, match='single-RPC'):
@@ -172,7 +175,7 @@ def test_precollated_preference_scales_use_global_dp_samples(monkeypatch):
     monkeypatch.setattr(micro_batch.dist, 'get_backend', lambda group: 'gloo')
     monkeypatch.setattr(micro_batch.dist, 'all_reduce', lambda tensor, op, group: tensor.fill_(6))
     loss = DPOLoss(reference_free=True)
-    inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=4)]
+    inputs = [make_precollated_batch({}, 4)]
 
     scales = sample_mean_micro_batch_scales(inputs, loss, [[0]], object())
 
@@ -195,7 +198,7 @@ def test_sample_mean_scales_match_global_samples_over_real_dp(tmp_path):
 def test_slice_loss_kwargs_unwraps_only_reference_logps():
     from twinkle.model.micro_batch import slice_loss_kwargs
 
-    inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=2)]
+    inputs = [make_precollated_batch({}, 2)]
     ref = torch.ones(2, 1)
     sliced = slice_loss_kwargs(DPOLoss(reference_free=True), inputs, {'ref_logps': [ref], 'label': [True]}, [[0]])
 
@@ -227,7 +230,7 @@ def test_sample_mean_scales_reject_zero_count_before_division():
     from twinkle.model.micro_batch import sample_mean_micro_batch_scales
 
     loss = DPOLoss(reference_free=True)
-    inputs = [PrecollatedBatch(__precollated__=True, __sample_count__=0)]
+    inputs = [{'__precollated__': True, '__sample_count__': 0}]
     with pytest.raises(ValueError, match='sample_count'):
         sample_mean_micro_batch_scales(inputs, loss, [[0]])
 
@@ -241,11 +244,10 @@ def test_precollated_transformers_defers_gdn_fields_to_actor():
         'enable_sp': False,
     }
     expected = processor([row], **kwargs)
-    worker_batch = processor.precollate_rows([row])[0]
+    worker_batch = processor([row], stop_after='collate_fn')
     assert 'cu_seq_lens_q' not in worker_batch
 
-    batch = PrecollatedBatch(worker_batch, __precollated__=True)
-    actual = processor([batch], **kwargs)
+    actual = processor([worker_batch], **kwargs)
 
     for key in ('cu_seq_lens_q', 'cu_seq_lens_k', 'max_length_q', 'max_length_k'):
         assert key in actual
@@ -269,12 +271,12 @@ def test_precollated_megatron_nonpacked_padding_matches_normal():
         'routed_experts': torch.ones(5, 2, 1),
     }]
     expected = processor(rows)[0]
-    worker_batch = processor.precollate_rows(rows)[0]
+    worker_batch = processor(rows, stop_after='collate_fn')
     padding_batch = dict(worker_batch)
 
     processor.pad_cp_batch([padding_batch])
     assert padding_batch['attention_mask'].shape == (2, 1, 8, 8)
-    actual = processor([PrecollatedBatch(worker_batch, __precollated__=True)])[0]
+    actual = processor([worker_batch])[0]
 
     assert actual.get('packed_seq_params') is None
     for key in ('input_ids', 'position_ids', 'routed_experts'):
@@ -290,13 +292,12 @@ def test_precollated_megatron_defers_cp_padding_to_actor():
         'input_ids': [4, 5, 6, 7, 8],
         'labels': [4, 5, 6, 7, 8],
     }]
-    batch = worker.precollate_rows(rows)[0]
+    batch = worker(rows, stop_after='collate_fn')
     assert batch['input_ids'].shape[-1] == 8
 
     mesh = SimpleNamespace(cp_world_size=2, cp_rank=0, tp_world_size=1, sequence_parallel=False)
     actor = InputProcessor(framework='megatron', padding_free=True, device_mesh=mesh)
     actor.device_mesh = mesh
-    batch = PrecollatedBatch(batch, __precollated__=True)
     actual = actor([batch])[0]
 
     assert actual['packed_seq_params'].cu_seqlens_q.tolist() == [0, 4, 12]

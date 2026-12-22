@@ -40,7 +40,7 @@ from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
-from twinkle.processor import InputProcessor, is_precollated_batch
+from twinkle.processor import InputProcessor, is_precollated
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
@@ -793,7 +793,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             inputs = optimizer_config.template.batch_encode(inputs)  # noqa
         if isinstance(inputs, dict):
             inputs = [inputs]
-        precollated = all(is_precollated_batch(item) for item in inputs)
+        precollated = is_precollated(inputs)
         completing_pending = not forward_only and optimizer_config.pending_backward
         transactional = not forward_only and (not finalize_gradients or completing_pending)
         if transactional and precollated and loss_instance.sample_mean_micro_batches:

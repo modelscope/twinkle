@@ -27,18 +27,7 @@ class DPOMetric(Metric):
     """
 
     _scalar_gather = True
-    _scalar_gather_schema = (
-        ('chosen_logps', 'float'),
-        ('rejected_logps', 'float'),
-        ('ref_chosen_logps', 'float'),
-        ('ref_rejected_logps', 'float'),
-        ('chosen_rewards', 'float'),
-        ('rejected_rewards', 'float'),
-        ('reward_margin', 'float'),
-        ('reward_correct', 'int'),
-        ('count', 'int'),
-        ('has_rewards', 'bool'),
-    )
+    _scalar_gather_kinds = {'reward_correct': 'int', 'count': 'int', 'has_rewards': 'bool'}
 
     def __init__(self, device_mesh, process_group, ignore_index: int = -100, beta: float = 0.1, **kwargs):
         super().__init__(device_mesh, process_group, **kwargs)

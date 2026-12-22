@@ -17,7 +17,8 @@ def format_grad_norm(grad_norm: float) -> str:
 class Metric:
 
     _scalar_gather = False
-    _scalar_gather_schema: Tuple[Tuple[str, str], ...] = ()
+    #: Kinds of non-float scalar fields; every other field of the ``calculate()`` row is a float.
+    _scalar_gather_kinds: Dict[str, str] = {}
     _scalar_gather_optional_keys: Tuple[str, ...] = ()
 
     def __init__(self, device_mesh, process_group, **kwargs):
@@ -64,36 +65,26 @@ class Metric:
 
         if not (dist.is_available() and dist.is_initialized()):
             return local_results
-        schema = self._scalar_gather_schema
-        if not schema:
+        row = local_results[0] if len(local_results) == 1 and isinstance(local_results[0], dict) else None
+        if row is None:
             return None
         optional_keys = self._scalar_gather_optional_keys
-        row = local_results[0] if len(local_results) == 1 and isinstance(local_results[0], dict) else None
-        valid = row is not None
+        schema = tuple((key, self._scalar_gather_kinds.get(key, 'float')) for key in sorted(row)
+                       if key not in optional_keys)
+        valid = True
         values = []
-        if row is not None:
-            known = {key for key, _ in schema} | set(optional_keys)
-            if set(row) - known:
-                valid = False
         for key, kind in schema:
-            if row is None or key not in row:
-                value, present, ok = 0.0, 0, True
-                if row is not None:
-                    valid = False
-            else:
-                value, present, ok = self._encode_scalar_field(row[key], kind)
-            if not ok:
-                valid = False
+            value, present, ok = self._encode_scalar_field(row[key], kind)
+            valid = valid and ok
             values.extend((value, float(present)))
         optional_flags = []
         for key in optional_keys:
-            optional_value = None if row is None else row.get(key)
-            if optional_value not in (None, {}, [], ()):
+            optional_value = row.get(key)
+            if isinstance(optional_value, dict) and optional_value:
                 optional_flags.append(1.0)
             else:
-                if optional_value is not None and not isinstance(optional_value, dict):
-                    valid = False
                 optional_flags.append(0.0)
+            valid = valid and optional_value in (None, {})
         values.extend(optional_flags)
         values.append(1.0 if valid else 0.0)
         world_size = dist.get_world_size(group=self.process_group)

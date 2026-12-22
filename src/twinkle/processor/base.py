@@ -14,7 +14,9 @@ from twinkle.data_format import InputFeature, Trajectory
 from twinkle.perf import timed
 from twinkle.protocol.routed_experts import decode_routed_experts
 from twinkle.utils.transformers_utils import is_flash_attention_implementation
-from .precollate import PrecollateMixin, is_precollated_batch
+from twinkle.utils.torch_utils import to_device
+from .precollate import (_move_packed_seq_params, _strip_precollated_metadata, is_precollated,
+                         make_precollated_batch)
 from .tasks import get_task_spec
 
 
@@ -91,7 +93,7 @@ def _record_collated(inputs, padding_side: str) -> None:
 
 
 @remote_class()
-class InputProcessor(PrecollateMixin):
+class InputProcessor:
     padding_map = {
         'input_ids': 0,
         'mm_token_type_ids': 0,
@@ -176,12 +178,11 @@ class InputProcessor(PrecollateMixin):
         self.padding_side = kwargs.get('padding_side', 'right')
         self.padding_free = padding_free
         self.framework = framework
-        self.worker_pipeline = [
+        self.process_pipeline = [
             self.prepare_inputs,
+            self.pad_cp,
             self.align_routed_experts,
             self.collate_fn,
-        ]
-        self.actor_pipeline = [
             self.pad_cp_batch,
             self.to_transformers_dict,
             self.add_extra_padding_free_args,
@@ -190,23 +191,62 @@ class InputProcessor(PrecollateMixin):
             self.split_cp,
             self.prepare_outputs,
         ]
-        self.process_pipeline = [
-            self.prepare_inputs,
-            self.pad_cp,
-            self.align_routed_experts,
-            self.collate_fn,
-            *self.actor_pipeline,
-        ]
 
     @remote_function()
     @timed
-    def __call__(self, inputs: InputFeature | list[InputFeature], **kwargs) -> InputFeature | list[InputFeature]:
-        if isinstance(inputs, list) and inputs and all(is_precollated_batch(item) for item in inputs):
-            return self._process_precollated_list(inputs, **kwargs)
+    def __call__(self,
+                 inputs: InputFeature | list[InputFeature],
+                 *,
+                 stop_after: str | None = None,
+                 **kwargs) -> InputFeature | list[InputFeature]:
+        if stop_after is not None:
+            if stop_after != 'collate_fn':
+                raise ValueError(f'unsupported stop_after={stop_after!r}')
+            if kwargs.get('micro_batch_size') is not None or kwargs.get('micro_batch_plan') is not None:
+                raise ValueError('worker collation does not support micro_batch_size or micro_batch_plan')
+            rows = list(inputs)
+            sample_count = len(rows)
+            kwargs = {**kwargs, 'to_device': False}
+            for pipe in self.process_pipeline:
+                if pipe == self.pad_cp:
+                    continue
+                rows = pipe(rows, **kwargs)
+                if pipe == self.prepare_inputs and isinstance(rows, list):
+                    sample_count = len(rows)
+                if pipe == self.collate_fn:
+                    break
+            outputs = [rows] if isinstance(rows, dict) else list(rows)
+            if len(outputs) != 1:
+                raise ValueError(f'worker collation expects one collated batch, got {len(outputs)}')
+            return make_precollated_batch(outputs[0], sample_count)
+        if is_precollated(inputs):
+            if len(inputs) == 1:
+                return self._finish_precollated([_strip_precollated_metadata(inputs[0])], **kwargs)
+            outputs = []
+            for item in inputs:
+                output = self._finish_precollated([_strip_precollated_metadata(item)], **kwargs)
+                outputs.extend(output if isinstance(output, list) else [output])
+            return outputs
         for pipe in self.process_pipeline:
             inputs = pipe(inputs, **kwargs)
         _record_collated(inputs, self.padding_side)
         return inputs
+
+    def _finish_precollated(self, inputs: list[dict], **kwargs):
+        """Run the actor-side pipeline tail and move the batch to the actor's device."""
+        kwargs = {**kwargs, 'precollated': True}
+        items = inputs
+        tail_start = next(i for i, pipe in enumerate(self.process_pipeline) if pipe == self.pad_cp_batch)
+        for pipe in self.process_pipeline[tail_start:]:
+            items = pipe(items, **kwargs)
+        was_mapping = isinstance(items, dict)
+        items = [items] if was_mapping else items
+        device = Platform.get_local_device()
+        for item in items:
+            if item.get('packed_seq_params') is not None:
+                item['packed_seq_params'] = _move_packed_seq_params(item['packed_seq_params'], device)
+        items = [to_device(item, device) for item in items]
+        return items[0] if was_mapping else items
 
     def prepare_outputs(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature] | InputFeature:
         if self.framework == 'transformers':

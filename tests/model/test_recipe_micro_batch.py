@@ -18,7 +18,7 @@ from twinkle.loss.reward import RewardLoss
 from twinkle.loss.seq_cls import SeqClsLoss
 from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.transformers.transformers import TransformersModel
-from twinkle.processor import PrecollatedBatch, is_precollated_batch
+from twinkle.processor import is_precollated_batch, make_precollated_batch
 
 from .test_grpo_micro_batch import TrainingHarness, data
 
@@ -192,12 +192,10 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
     precollated = micro_batch_size == 'precollated'
     micro_groups = [rows[:4], rows[4:]] if precollated else None
     model_inputs = [
-        PrecollatedBatch(
-            input_ids=[row['input_ids'] for row in group],
-            labels=[row['labels'] for row in group],
-            __precollated__=True,
-            __sample_count__=len(group),
-        ) for group in micro_groups
+        make_precollated_batch({
+            'input_ids': [row['input_ids'] for row in group],
+            'labels': [row['labels'] for row in group],
+        }, len(group)) for group in micro_groups
     ] if precollated else rows
     effective_micro_batch_size = 1 if precollated else (micro_batch_size or 2)
     losses = []
