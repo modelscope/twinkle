@@ -89,6 +89,27 @@ def client_for(session):
     return TwinkleClient(transport=transport)
 
 
+def test_clip_grad_and_step_return_metrics_round_trip():
+    class MetricsSession(Session):
+
+        def __init__(self):
+            super().__init__()
+            self.clip_body = None
+
+        def post(self, url, **kwargs):
+            if url.endswith('/clip_grad_and_step'):
+                self.clip_body = json.loads(kwargs['data'])
+                return Response({'request_id': 'step', 'status': 'completed', 'result': {'result': {'loss': '0.1'}}})
+            return super().post(url, **kwargs)
+
+    session = MetricsSession()
+    model = client_for(session).model('model')
+    model.add_adapter_to_model('slot')
+    response = model.clip_grad_and_step(max_grad_norm=1.0, return_metrics=True)
+    assert session.clip_body['return_metrics'] is True
+    assert response.result == {'loss': '0.1'}
+
+
 @pytest.mark.parametrize('value', ['false', '0', '', 0, 1])
 def test_invalid_return_metrics_is_rejected_before_step(value):
     session = Session()

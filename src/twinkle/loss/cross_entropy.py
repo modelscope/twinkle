@@ -7,6 +7,9 @@ from .utils import count_loss_tokens
 class CrossEntropyLoss(Loss):
     """Calculate CE from logps, with optional DFT (arxiv 2508.05629) entropy weighting."""
 
+    # Per-token reduction does not depend on sequence boundaries.
+    accepts_packed_sequences = True
+
     def __init__(self,
                  ignore_index: int = -100,
                  reduction='mean',
