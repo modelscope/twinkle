@@ -322,6 +322,24 @@ def selective_log_softmax(logits, index, return_entropy: bool = False, vocab_par
     return per_token_logps
 
 
+def token_logps_from_logits(logits: 'torch.Tensor',
+                            labels: 'torch.Tensor',
+                            temperature: float = 1.0,
+                            *,
+                            return_entropy: bool = False):
+    """Masked per-token logps from vocabulary logits with shared temperature/entropy semantics."""
+    if logits.shape[:-1] != labels.shape:
+        raise ValueError('logits and labels must agree on the batch/sequence shape; got '
+                         f'logits={tuple(logits.shape)} labels={tuple(labels.shape)}')
+    masked_labels = labels.clone()
+    masked_labels[labels == -100] = 0
+    if temperature != 1.0:
+        logits = logits / temperature
+    if return_entropy:
+        return selective_log_softmax(logits, masked_labels, return_entropy=True)
+    return selective_log_softmax(logits, masked_labels), None
+
+
 @dataclass(frozen=True)
 class ReplayedLogSoftmaxMetadata:
     """Validated, flattened CSR metadata used by sampling replay."""

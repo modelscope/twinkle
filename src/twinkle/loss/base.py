@@ -13,6 +13,11 @@ class Loss:
     #: True when the loss consumes last hidden states + the lm_head module instead of materialised
     #: logits; it MUST fall back to materialised logits when ``outputs`` carries no ``lm_head``.
     fused_lm_head = False
+    #: Mean-reduced sample losses weight micro-batches with ``micro_batch_scale``.
+    sample_mean_micro_batches = False
+    #: True when the loss is elementwise over token positions and accepts a packed
+    #: ``[1, total_tokens]`` batch without unpacking sequences first.
+    accepts_packed_sequences = False
 
     def __call__(self, inputs: InputFeature, outputs: ModelOutput, **kwargs) -> LossOutput:
         ...
@@ -30,6 +35,19 @@ class Loss:
             return 1.0
         raise NotImplementedError(
             f'{self.__class__.__name__} does not support micro-batching, including dynamic batching')
+
+    def sample_mean_micro_batch_scale(self,
+                                      inputs: list[InputFeature],
+                                      indices: list[int],
+                                      *,
+                                      batch_size: int | None = None) -> float:
+        """Sample-weighted micro-batch fraction, using precollated package counts when present."""
+        from twinkle.processor.precollate import precollated_sample_counts
+        counts = precollated_sample_counts(inputs)
+        if counts is not None:
+            return sum(counts[index] for index in indices) / sum(counts)
+        total = len(inputs) if batch_size is None else batch_size
+        return len(indices) / total
 
     def micro_batch_kwargs(self, kwargs, indices, batch_size):
         """Keep sample-aligned loss inputs in the same order as the selected model inputs."""

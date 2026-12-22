@@ -9,7 +9,7 @@ import time
 import torch
 import torch.distributed as dist
 import transformers
-from copy import copy, deepcopy
+from copy import copy
 from dataclasses import dataclass, field
 from peft import PeftConfig, PeftModel, get_peft_model
 from peft.utils import load_peft_weights
@@ -37,8 +37,9 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, stage_checkpoint_args,
                                 write_task_head_checkpoint)
-from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, merge_micro_batch_outputs,
-                                       plan_micro_batches, select_batch)
+from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, global_loss_normalizer,
+                                       merge_micro_batch_outputs, plan_micro_batches, sample_mean_micro_batch_scales,
+                                       select_batch, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
 from twinkle.model.state_dict_utils import (convert_checkpoint_keys_to_runtime, is_trainable_tokens_key,
                                             normalize_adapter_keys, verify_saved_checkpoint_keys)
@@ -49,7 +50,7 @@ from twinkle.module.optimizer import (GaLoreConfig, MuonConfig, apply_param_grou
                                       create_muon_param_groups, resolve_tower_prefixes)
 from twinkle.patch import Patch, apply_context, apply_patch
 from twinkle.perf import timed
-from twinkle.processor import InputProcessor
+from twinkle.processor import InputProcessor, is_precollated, precollated_sample_counts
 from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
@@ -1045,6 +1046,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Raw encoder-tower features are token-axis intermediates, not per-sample channels: the
         # sample-order merger cannot carry them; reclaim unconditionally so output key sets agree.
         outputs['image_hidden_states'] = None
+        outputs['image_outputs'] = None
         outputs['audio_hidden_states'] = None
         if not (return_logits or loss_require_logits):
             outputs['logits'] = None
@@ -1412,6 +1414,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # CALL's adapter, not the default group.
         optimizer_config = self.optimizer_group[kwargs.get('adapter_name', self._get_default_group())]
         inputs = self._prepare_forward_only_inputs(inputs, optimizer_config)
+        if config is None and is_precollated(inputs):
+            config = MicroBatchConfig(micro_batch_size=1)
         if config is None:
             return self._forward_only_single(inputs=inputs, optimizer_config=optimizer_config, **kwargs)
         return self._forward_only_micro_batches(
@@ -1470,8 +1474,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if any(output.get('aux_loss') is not None for output in batches):
             loss_instance = optimizer_config.get_loss(kwargs.get('loss_key'))
             micro_batch_scales = [loss_instance.micro_batch_scale(inputs, indices) for indices in plan]
+        merge_plan = plan
+        counts = precollated_sample_counts(inputs)
+        if counts is not None:
+            merge_plan = []
+            offset = 0
+            for indices in plan:
+                sample_count = sum(counts[index] for index in indices)
+                merge_plan.append(list(range(offset, offset + sample_count)))
+                offset += sample_count
         return merge_micro_batch_outputs(
-            batches, plan, task=kwargs.get('task', 'causal_lm'), micro_batch_scales=micro_batch_scales)
+            batches, merge_plan, task=kwargs.get('task', 'causal_lm'), micro_batch_scales=micro_batch_scales)
 
     def _forward_only_single(self, *, inputs, optimizer_config, **kwargs):
         """Run one evaluation micro-batch (or, without micro-batching, the whole batch)."""
@@ -1490,7 +1503,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         kwargs.pop('compute_loss', None)
         self._fill_deepspeed_auto(kwargs)
         self._lazy_wrap_model()
-        self.model.eval()
+        if not getattr(self, '_eval_mode', False) and self.model.training:
+            self.model.eval()
         with torch.no_grad():
             processor: InputProcessor = optimizer_config.processor
             assert isinstance(processor, InputProcessor), 'Set InputProcessor correctly before forwarding'
@@ -1756,8 +1770,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                        loss_key: Optional[str] = None,
                        loss_weight: float = 1.0,
                        global_normalizer: Optional[torch.Tensor] = None,
+                       defer_scalar: bool = False,
                        **kwargs):
-        """Calculate one selected loss, optionally pre-normalized for a multi-RPC transaction."""
+        """Calculate one selected loss, optionally pre-normalized for a multi-RPC transaction.
+
+        ``defer_scalar`` returns the device loss tensor and keeps ``num_tokens`` as a tensor so a
+        training step that discards outputs can postpone host synchronization to metric collection.
+        """
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
         loss_instance: Loss = optimizer_config.get_loss(loss_key)
@@ -1780,13 +1799,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             counts = None
         else:
             objective_scale = float(loss_weight)
-            if not counts:
+            if torch.is_tensor(counts):
+                counts = counts.clamp(min=1)
+            elif not counts:
                 counts = torch.tensor(1, device=main_loss.device)
 
         raw_dp_fsdp_world_size = self.device_mesh._get_dp_fsdp_world_size() if self.device_mesh is not None else 1
         if counts is not None:
             counts = counts / raw_dp_fsdp_world_size
-            status.num_tokens += counts.item()
+            if defer_scalar:
+                status.num_tokens = status.num_tokens + (counts.detach() if hasattr(counts, 'detach') else counts)
+            else:
+                status.num_tokens += counts.item()
         # Scale the incoming loss BEFORE adding it to the running total, so a second calculate_loss
         # on the same status does not rescale the already-scaled accumulator.
         status.loss_value = status.loss_value + main_loss * objective_scale
@@ -1795,6 +1819,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         status.loss_reduction = 'mean' if global_normalizer is not None else getattr(loss_instance, 'reduction', 'mean')
         if result.get('channel_loss') is not None:
             outputs['channel_loss'] = result['channel_loss']
+        if defer_scalar:
+            return status.loss_value
         return status.loss_value.item()
 
     @remote_function()
@@ -1847,6 +1873,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         processor = optimizer_config.processor
         assert isinstance(processor, InputProcessor), 'Set a correct `InputProcessor` before forwarding'
+        if is_precollated(inputs):
+            return [[index] for index in range(len(inputs))]
         optimizer_config._ensure_dp_group()
         dp_group = optimizer_config._dp_group
         if dp_group is None:
@@ -1862,15 +1890,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         local_normalizer = loss_instance.batch_normalizer(inputs)
         if local_normalizer is None:
             local_normalizer = 1.0
-        global_normalizer = torch.as_tensor(
-            local_normalizer,
-            device=Platform.get_local_device(),
-            dtype=torch.float32,
-        )
         optimizer_config._ensure_dp_group()
-        if optimizer_config._dp_group is not None:
-            dist.all_reduce(global_normalizer, op=dist.ReduceOp.SUM, group=optimizer_config._dp_group)
-        return global_normalizer
+        return global_loss_normalizer(local_normalizer, optimizer_config._dp_group, Platform.get_local_device())
 
     def _forward_backward_micro_batch(
         self,
@@ -1883,6 +1904,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         loss_scale,
         sync_gradients,
         increment_step,
+        defer_scalar=False,
         **kwargs,
     ):
         # DDP must see no_sync during the forward as well as the backward.
@@ -1901,6 +1923,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 loss_key=loss_key,
                 loss_weight=loss_weight,
                 global_normalizer=global_normalizer,
+                defer_scalar=defer_scalar,
                 **kwargs,
             )
             normalizer_delta = optimizer_config.train_status.num_tokens - previous_normalizer
@@ -1925,21 +1948,24 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         global_normalizer,
         sync_gradients,
         increment_step,
+        defer_scalar=False,
         **kwargs,
     ):
-        local_batch_size = len(inputs)
         plan = self._build_micro_batch_plan(inputs, config, optimizer_config)
         loss_instance = optimizer_config.get_loss(loss_key)
-        total_loss = 0.0
+        optimizer_config._ensure_dp_group()
+        micro_batch_scales = sample_mean_micro_batch_scales(inputs, loss_instance, plan, optimizer_config._dp_group)
+        loss_kwargs_per_mb = slice_loss_kwargs(loss_instance, inputs, kwargs, plan)
+        total_loss = None if defer_scalar else 0.0
         outputs = {}
         for micro_batch_index, indices in enumerate(plan):
-            micro_kwargs = loss_instance.micro_batch_kwargs(kwargs, indices, local_batch_size)
+            micro_kwargs = loss_kwargs_per_mb[micro_batch_index]
             # Control scalars/tuples never slice with the samples: a field tuple whose length equals
             # the batch size would otherwise be cut by select_batch.
             for key in ('output_frame', 'output_fields'):
                 if key in kwargs:
                     micro_kwargs[key] = kwargs[key]
-            micro_loss_scale = loss_instance.micro_batch_scale(inputs, indices)
+            micro_loss_scale = micro_batch_scales[micro_batch_index]
             is_last_micro_batch = micro_batch_index == len(plan) - 1
             outputs = self._forward_backward_micro_batch(
                 inputs=[inputs[index] for index in indices],
@@ -1950,10 +1976,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 loss_scale=micro_loss_scale,
                 sync_gradients=sync_gradients if is_last_micro_batch else False,
                 increment_step=increment_step and is_last_micro_batch,
+                defer_scalar=defer_scalar,
                 **micro_kwargs,
             )
-            total_loss += float(outputs.get('loss', 0.0))
-        outputs['loss'] = total_loss
+            micro_loss = outputs.get('loss', 0.0)
+            if defer_scalar:
+                if hasattr(micro_loss, 'detach'):
+                    micro_loss = micro_loss.detach()
+                total_loss = micro_loss if total_loss is None else total_loss + micro_loss
+            else:
+                total_loss += float(micro_loss)
+        outputs['loss'] = 0.0 if total_loss is None else total_loss
         return outputs
 
     def _forward_backward_single(
@@ -1965,6 +1998,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         normalize_globally,
         sync_gradients,
         increment_step,
+        defer_scalar=False,
         **kwargs,
     ):
         adapter_name = kwargs.get('adapter_name', self._get_default_group())
@@ -1982,6 +2016,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         global_normalizer = (
             self._global_loss_normalizer(inputs, loss_instance, optimizer_config) if normalize_globally else None)
         micro_batch_config = MicroBatchConfig.from_kwargs(kwargs)
+        if micro_batch_config is None and is_precollated(inputs):
+            micro_batch_config = MicroBatchConfig(micro_batch_size=1)
         if micro_batch_config is not None:
             return self._forward_backward_micro_batches(
                 inputs=inputs,
@@ -1992,6 +2028,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 global_normalizer=global_normalizer,
                 sync_gradients=sync_gradients,
                 increment_step=increment_step,
+                defer_scalar=defer_scalar,
                 **kwargs,
             )
 
@@ -2006,6 +2043,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             loss_scale=1.0,
             sync_gradients=sync_gradients,
             increment_step=increment_step,
+            defer_scalar=defer_scalar,
             **kwargs,
         )
 
@@ -2021,6 +2059,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         **kwargs,
     ):
         """Run one homogeneous loss RPC and optionally finalize a two-RPC backward transaction."""
+        return_outputs = kwargs.pop('return_outputs', True)
         _, output_fields, _ = self.resolve_output_frame_request(kwargs)
         if output_fields is not None:
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
@@ -2028,8 +2067,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=True)
         adapter_name = kwargs.get('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
-        completing_pending = optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
+        completing_pending = optimizer_config.pending_backward
         transactional = not finalize_gradients or completing_pending
+        precollated_inputs = inputs if isinstance(inputs, list) else [inputs]
+        if transactional and optimizer_config.get_loss(loss_key).sample_mean_micro_batches \
+                and precollated_sample_counts(precollated_inputs) is not None:
+            raise NotImplementedError('precollated preference batches require single-RPC forward_backward')
+        optimizer_config.prepare_backward_transaction(finalize_gradients, loss_weight)
         requested_sync = kwargs.pop('sync_gradients', None)
         outputs = self._forward_backward_single(
             inputs=inputs,
@@ -2038,9 +2082,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             normalize_globally=transactional,
             sync_gradients=requested_sync if finalize_gradients else False,
             increment_step=finalize_gradients,
+            defer_scalar=not transactional and not return_outputs,
             **kwargs,
         )
         if not transactional:
+            if not return_outputs:
+                return ModelOutput()
             return self._detach_outputs(outputs)
 
         metric_step = optimizer_config.cur_step - 1 if finalize_gradients else optimizer_config.cur_step
@@ -2050,6 +2097,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         status.outputs = None
         total_loss = optimizer_config.record_transaction_loss(outputs.get('loss', 0.0), finalize_gradients)
         if not finalize_gradients:
+            if not return_outputs:
+                return ModelOutput()
             return self._detach_outputs(outputs)
 
         dp_world_size = self.device_mesh._get_dp_fsdp_world_size() if self.device_mesh is not None else 1
@@ -2099,6 +2148,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
             optimizer_config._ensure_dp_group()
             num_tokens = optimizer_config.train_status.num_tokens
+            if hasattr(num_tokens, 'detach'):
+                num_tokens = num_tokens.detach().item()
             num_tokens = torch_util.gather_object([num_tokens], self.device_mesh, optimizer_config._dp_group)
             num_tokens = sum(num_tokens)
             parameters = list(self._get_trainable_parameters(adapter_name).values())
@@ -2120,9 +2171,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     # No sync: an actor runs calls in submission order, so the next remote call observes the stepped
     # parameters; a failed step surfaces through the caller's unread-result check at its next call.
-    @remote_function(dispatch='all')
+    @remote_function(dispatch='all', collect='first')
     @timed
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs):
+    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, return_metrics: bool = False, **kwargs):
         probe = os.environ.get('TWINKLE_STEP_DELTA_PROBE')
         # stepped=True at both loop-level sites: engine_backward already ran engine.step for this
         # step, so the engine's counter reads the step being digested, not the one before it.
@@ -2143,6 +2194,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._write_step_probe(probe, pre, grad, master_pre=master_pre, **kwargs)
         self.zero_grad(**kwargs)
         self.lr_step(**kwargs)
+        if return_metrics:
+            return self.calculate_metric(True, **kwargs)
 
     @staticmethod
     def _shard(tensor):
@@ -3394,6 +3447,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 gradient_accumulation_steps: The number of gradient accumulation steps
         """
         self._patch_adapter(adapter_name, config_or_dir, **kwargs)
+        # New adapter modules may be created in training mode; invalidate the frozen-actor shortcut.
+        self._eval_mode = False
 
     @remote_function()
     @timed

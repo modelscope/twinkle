@@ -13,7 +13,9 @@ from twinkle import DeviceMesh, Platform, remote_class, remote_function, torch_u
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.perf import timed
 from twinkle.protocol.routed_experts import decode_routed_experts
+from twinkle.utils.torch_utils import to_device
 from twinkle.utils.transformers_utils import is_flash_attention_implementation
+from .precollate import _move_packed_seq_params, _strip_precollated_metadata, is_precollated, make_precollated_batch
 from .tasks import get_task_spec
 
 
@@ -191,24 +193,74 @@ class InputProcessor:
 
     @remote_function()
     @timed
-    def __call__(self, inputs: InputFeature | list[InputFeature], **kwargs) -> InputFeature | list[InputFeature]:
+    def __call__(self,
+                 inputs: InputFeature | list[InputFeature],
+                 *,
+                 stop_after: str | None = None,
+                 **kwargs) -> InputFeature | list[InputFeature]:
+        if stop_after is not None:
+            if stop_after != 'collate_fn':
+                raise ValueError(f'unsupported stop_after={stop_after!r}')
+            if kwargs.get('micro_batch_size') is not None or kwargs.get('micro_batch_plan') is not None:
+                raise ValueError('worker collation does not support micro_batch_size or micro_batch_plan')
+            rows = list(inputs)
+            sample_count = len(rows)
+            kwargs = {**kwargs, 'to_device': False}
+            for pipe in self.process_pipeline:
+                if pipe == self.pad_cp:
+                    continue
+                rows = pipe(rows, **kwargs)
+                if pipe == self.prepare_inputs and isinstance(rows, list):
+                    sample_count = len(rows)
+                if pipe == self.collate_fn:
+                    break
+            outputs = [rows] if isinstance(rows, dict) else list(rows)
+            if len(outputs) != 1:
+                raise ValueError(f'worker collation expects one collated batch, got {len(outputs)}')
+            return make_precollated_batch(outputs[0], sample_count)
+        if is_precollated(inputs):
+            if len(inputs) == 1:
+                return self._finish_precollated([_strip_precollated_metadata(inputs[0])], **kwargs)
+            outputs = []
+            for item in inputs:
+                output = self._finish_precollated([_strip_precollated_metadata(item)], **kwargs)
+                outputs.extend(output if isinstance(output, list) else [output])
+            return outputs
         for pipe in self.process_pipeline:
             inputs = pipe(inputs, **kwargs)
         _record_collated(inputs, self.padding_side)
         return inputs
+
+    def _finish_precollated(self, inputs: list[dict], **kwargs):
+        """Run the actor-side pipeline tail and move the batch to the actor's device."""
+        kwargs = {**kwargs, 'precollated': True}
+        items = inputs
+        tail_start = next(i for i, pipe in enumerate(self.process_pipeline) if pipe == self.pad_cp_batch)
+        for pipe in self.process_pipeline[tail_start:]:
+            items = pipe(items, **kwargs)
+        was_mapping = isinstance(items, dict)
+        items = [items] if was_mapping else items
+        device = Platform.get_local_device()
+        for item in items:
+            if item.get('packed_seq_params') is not None:
+                item['packed_seq_params'] = _move_packed_seq_params(item['packed_seq_params'], device)
+        items = [to_device(item, device) for item in items]
+        return items[0] if was_mapping else items
 
     def prepare_outputs(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature] | InputFeature:
         if self.framework == 'transformers':
             return inputs[0]
         else:
             for _input in inputs:
-                if 'position_ids' in _input and _input['position_ids'] is not None and _input['position_ids'].dim() > 2:
-                    # megatron needs 3, 1, N
-                    _input['position_ids'] = _input['position_ids'][1:]
+                position_ids = _input.get('position_ids')
+                # A 4-axis layout carries a leading text-axis row; mrope's native three axes stay intact.
+                if position_ids is not None and position_ids.dim() > 2 and position_ids.shape[0] > 3:
+                    _input['position_ids'] = position_ids[1:]
             return inputs
 
     def prepare_inputs(self, inputs: list[InputFeature] | InputFeature, **kwargs) -> list[InputFeature]:
         metadata_keys = Trajectory.__annotations__.keys() - InputFeature.__annotations__.keys()
+        move_to_device = kwargs.get('to_device', True)
 
         def to_tensor(_input):
             metadata = metadata_keys | set(_input.get('_trajectory_columns', ()))
@@ -251,7 +303,8 @@ class InputProcessor:
                         value = [torch.tensor(v) for v in value]
                         value = torch.cat(value, dim=0)
                 if isinstance(value, torch.Tensor):
-                    value = value.to(Platform.get_local_device())
+                    if move_to_device:
+                        value = value.to(Platform.get_local_device())
                     if value.dim() == 1:
                         value = value.unsqueeze(0)
                 _input[key] = value
@@ -452,7 +505,7 @@ class InputProcessor:
             return inputs
         return [self._pad_row_to_seq_align(row, divisor) for row in inputs]
 
-    def pad_cp_batch(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
+    def pad_cp_batch(self, inputs: list[InputFeature], precollated: bool = False, **kwargs) -> list[InputFeature]:
         """Pad the COLLATED token tensors to ``_seq_pad_divisor``.
 
         ``pad_cp`` runs pre-collate when RL rows (prompt+response ids) have no ``input_ids`` yet;
@@ -468,24 +521,25 @@ class InputProcessor:
             if not torch.is_tensor(ref) or ref.ndim < 1:
                 continue
             seq_len = ref.shape[-1]
-            pad = (-seq_len) % divisor
-            if not pad:
+            segments = self._seq_align_segments(batch, seq_len)
+            if all((end - start) % divisor == 0 for start, end in segments):
                 continue
             for key, value in list(batch.items()):
-                if not torch.is_tensor(value) or value.shape[-1] != seq_len:
+                if not torch.is_tensor(value):
                     continue
-                if key == 'labels':
-                    batch[key] = F.pad(value, (0, pad), value=-100)
-                elif key == 'position_ids':
-                    # v4's collate parity: continue the 2*cp position cycle for the pad tokens.
-                    tail = torch.arange(
-                        divisor, dtype=value.dtype, device=value.device).repeat(pad // divisor + 1)[:pad]
+                pad_value = self.padding_map.get(key, 0)
+                if key == 'routed_experts' and value.ndim >= 3 and value.shape[1] == seq_len:
+                    value = value.movedim(1, -1)
+                    batch[key] = self._pad_token_column(value, segments, divisor, pad_value).movedim(-1, 1)
+                elif key == 'position_ids' and len(segments) == 1 and not precollated:
+                    pad = (-seq_len) % divisor
+                    tail = torch.arange(divisor - pad, divisor, dtype=value.dtype, device=value.device)
                     tail = tail.view(*([1] * (value.ndim - 1)), -1).expand(*value.shape[:-1], pad)
                     batch[key] = torch.cat([value, tail], dim=-1)
-                elif key == 'attention_mask':
-                    batch[key] = F.pad(value, (0, pad), value=0)
-                else:
-                    batch[key] = F.pad(value, (0, pad), value=0)
+                elif key == 'attention_mask' and value.dim() == 4:
+                    batch[key] = self._pad_4d_mask_to_seq_align(value, segments, divisor, pad_value)
+                elif value.shape[-1] == seq_len:
+                    batch[key] = self._pad_token_column(value, segments, divisor, pad_value)
         return inputs
 
     def _seq_pad_divisor(self) -> int:
@@ -505,7 +559,7 @@ class InputProcessor:
         """(start, end) token segments of a row: the cu_seqlens segments under CP, else the whole row."""
         cp_size = self.device_mesh.cp_world_size if self.device_mesh is not None else 1
         position_ids = row.get('position_ids')
-        if cp_size <= 1 or position_ids is None:
+        if cp_size <= 1 or position_ids is None or not self._is_packed_position_ids(position_ids):
             return [(0, seq_len)]
         pos = position_ids[:1] if position_ids.dim() >= 2 and position_ids.shape[0] > 1 else position_ids
         pos_f = pos.flatten()
@@ -650,6 +704,7 @@ class InputProcessor:
             padding_free = bool(self.padding_free or self._any_packing([_inp]))
             if padding_free and self.framework == 'megatron':
                 _inp['packed_seq_params'] = self._get_packed_seq_params(_inp['position_ids'])
+                _inp.pop('attention_mask', None)
         return inputs
 
     def prepare_gdn_padding_free_args(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
@@ -752,12 +807,16 @@ class InputProcessor:
         if Platform.get_platform().packs_padded_cu_seqlens():
             packed.cu_seqlens_q_padded = cu_seqlens
             packed.cu_seqlens_kv_padded = cu_seqlens
+        if position_ids.device.type == 'cpu':
+            # Reuse the already-computed boundaries when unpacking later, avoiding a device->host
+            # readback from position_ids during the training step.
+            packed._twinkle_boundaries = cu_seqlens.tolist()
 
         return packed
 
     @staticmethod
     def _is_packed_position_ids(position_ids: 'torch.Tensor') -> bool:
-        """Detect packed sequences by multiple (0, 1, ...) resets in position_ids."""
+        """Detect packed sequences by multiple zero starts in position_ids."""
         if position_ids is None or not isinstance(position_ids, torch.Tensor):
             return False
         pos = position_ids
@@ -769,7 +828,7 @@ class InputProcessor:
             return False
         for i in range(pos.shape[0]):
             row = pos[i]
-            if int((row == 0).sum()) > 1 and int((row == 1).sum()) > 1:
+            if int((row == 0).sum()) > 1:
                 return True
         return False
 
@@ -785,6 +844,7 @@ class InputProcessor:
         position_ids: 'torch.Tensor',
         *tensors: 'torch.Tensor',
         padding_values: list | None = None,
+        boundaries: list[int] | None = None,
     ) -> 'list[torch.Tensor]':
         """Split packed tensors into ``[num_seqs, max_seq_len, ...]`` at ``position_ids`` resets to 0.
 
@@ -792,19 +852,23 @@ class InputProcessor:
             position_ids: ``[1, T]`` or ``[3, 1, T]`` (mrope) packed position ids.
             *tensors: Tensors to unpack; leading dims are squeezed to ``[T, ...]``.
             padding_values: Per-tensor fill value for right-padding (default 0).
+            boundaries: Optional precomputed host boundaries (first 0, last total length).
 
         Returns:
             List of unpacked tensors, each ``[num_seqs, max_seq_len, ...]``.
         """
-        pos = position_ids
-        if pos.dim() == 3:
-            pos = pos[0]  # mrope
-        pos_flat = pos.view(-1)
+        if boundaries is None or len(boundaries) < 2 or boundaries[0] != 0 \
+                or boundaries[-1] != position_ids.shape[-1]:
+            pos = position_ids
+            if pos.dim() == 3:
+                pos = pos[0]  # mrope
+            pos_flat = pos.view(-1)
 
-        boundaries = (pos_flat == 0).nonzero(as_tuple=True)[0]
-        total_len = pos_flat.shape[0]
-        boundaries = torch.cat([boundaries, pos_flat.new_tensor([total_len])])
-        n_seqs = boundaries.shape[0] - 1
+            boundaries = (pos_flat == 0).nonzero(as_tuple=True)[0]
+            total_len = pos_flat.shape[0]
+            # One host transfer: per-boundary tensor slicing below would sync the accelerator for every sequence.
+            boundaries = torch.cat([boundaries, pos_flat.new_tensor([total_len])]).tolist()
+        n_seqs = len(boundaries) - 1
 
         if padding_values is None:
             padding_values = [0] * len(tensors)
@@ -842,10 +906,19 @@ class InputProcessor:
 
         if labels is None or position_ids is None:
             return inputs, outputs
-        if not self._is_packed_position_ids(position_ids):
-            return inputs, outputs
-
-        from copy import copy
+        attention_mask = inputs.get('attention_mask')
+        # Explicit packed metadata already states the batch is packed; no need to read position_ids.
+        packed_meta = any(
+            inputs.get(key) is not None
+            for key in ('packed_seq_params', 'cu_seqlens_q', 'cu_seqlens_kv', 'cu_seq_lens_q', 'cu_seq_lens_k'))
+        if not packed_meta:
+            # A dense mask marks a padded batch; reading packed position_ids would sync the accelerator
+            # after the backward launch just to prove what the mask already states.
+            if (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim in (2, 4)
+                    and attention_mask.shape[-1] == position_ids.shape[-1]):
+                return inputs, outputs
+            if not self._is_packed_position_ids(position_ids):
+                return inputs, outputs
 
         # ``loss_scale``/``completion_mask`` share the labels' index space and must unpack with
         # them; ``channel`` stays sample-level metadata.
@@ -858,9 +931,14 @@ class InputProcessor:
                         if outputs and outputs.get(key) is not None]
 
         specs = input_specs + output_specs
+        packed = inputs.get('packed_seq_params')
+        boundaries = getattr(packed, '_twinkle_boundaries', None) if packed is not None else None
         unpacked = iter(
             self._unpack_by_position_ids(
-                position_ids, *[tensor for _, tensor, _ in specs], padding_values=[pad for _, _, pad in specs]))
+                position_ids,
+                *[tensor for _, tensor, _ in specs],
+                padding_values=[pad for _, _, pad in specs],
+                boundaries=boundaries))
 
         inputs = copy(inputs)
         for key, _, _ in input_specs:
