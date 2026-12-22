@@ -1806,8 +1806,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if counts is not None:
             counts = counts / raw_dp_fsdp_world_size
             if defer_scalar:
-                status.num_tokens = status.num_tokens + (
-                    counts.detach() if hasattr(counts, 'detach') else counts)
+                status.num_tokens = status.num_tokens + (counts.detach() if hasattr(counts, 'detach') else counts)
             else:
                 status.num_tokens += counts.item()
         # Scale the incoming loss BEFORE adding it to the running total, so a second calculate_loss
