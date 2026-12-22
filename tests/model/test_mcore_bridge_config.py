@@ -18,6 +18,15 @@ def _bridge_export(mg_models,
     yield from ()
 
 
+def _legacy_bridge_export(mg_models,
+                          target_device=None,
+                          peft_format=False,
+                          adapter_name=None,
+                          tqdm_desc='',
+                          skip_unsupported_export=False):
+    yield from ()
+
+
 def _optimizer_group(targets):
     return {'default': SimpleNamespace(adapter_config=SimpleNamespace(target_modules=targets))}, 'default'
 
@@ -32,6 +41,13 @@ def test_hf_export_kwargs_skips_unsupported_only_when_allowed():
     assert hf_export_kwargs(_bridge_export, optimizer_group, default_group, False) == {}
     kwargs = hf_export_kwargs(
         _bridge_export, optimizer_group, default_group, False, allow_skip_unsupported=True)
+    assert kwargs == {'skip_unsupported_export': True}
+
+
+def test_hf_export_kwargs_reports_unsupported_adapter_filter():
+    optimizer_group, default_group = _optimizer_group(['q_proj'])
+    kwargs = hf_export_kwargs(
+        _legacy_bridge_export, optimizer_group, default_group, True, allow_skip_unsupported=True)
     assert kwargs == {'skip_unsupported_export': True}
 
 
@@ -53,7 +69,7 @@ def test_hf_export_kwargs_filters_and_validates_target_leaf_names():
         hf_export_kwargs(_bridge_export, optimizer_group, default_group, True, model=model)
 
 
-def _build_model_config(monkeypatch, parsed, **kwargs):
+def _build_model_config(monkeypatch, parsed, mixed_precision='bf16', **kwargs):
     pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
     from twinkle import Platform
     from twinkle.model.megatron.bridge.mcore import MCoreBridgeBackend
@@ -73,7 +89,7 @@ def _build_model_config(monkeypatch, parsed, **kwargs):
         params_type=torch.bfloat16,
         sequence_parallel=False,
         variable_seq_lengths=False,
-        mixed_precision='bf16')
+        mixed_precision=mixed_precision)
     hf_config = SimpleNamespace(architectures=['DeepseekV41ForConditionalGeneration'])
     return MCoreBridgeBackend().build_model_config(hf_config, {}, strategy, **kwargs)
 
@@ -84,6 +100,24 @@ def test_fusion_default_survives_and_explicit_override_flows(monkeypatch):
     assert config['masked_softmax_fusion'] is False
     config = _build_model_config(monkeypatch, parsed, masked_softmax_fusion=True)
     assert config['masked_softmax_fusion'] is True
+
+
+def test_mixed_precision_flags_are_scoped_to_v41(monkeypatch):
+    config = _build_model_config(monkeypatch, {'hf_model_type': 'qwen2'})
+    assert 'bf16' not in config and 'fp16' not in config
+
+    config = _build_model_config(monkeypatch, {
+        'hf_model_type': 'deepseek_v41',
+        'dsv4_version': 'v4.1'
+    })
+    assert config['bf16'] is True and config['fp16'] is False
+
+    config = _build_model_config(monkeypatch, {
+        'hf_model_type': 'deepseek_v41',
+        'dsv4_version': 'v4.1'
+    },
+                                 mixed_precision='fp16')
+    assert config['bf16'] is False and config['fp16'] is True
 
 
 def test_cpu_initialization_disabled_only_for_fp4_param(monkeypatch):

@@ -2042,7 +2042,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             key = 'model' if len(model) == 1 else f'model{i}'
             model_sd = m.sharded_state_dict(**model_sd_kwargs)
             if trainable_only:
-                model_sd = prune_frozen_sharded_entries(model_sd) or {}
+                pruned = prune_frozen_sharded_entries(model_sd)
+                if not pruned:
+                    raise RuntimeError('trainable_only checkpoint pruning removed all model state entries; '
+                                       'refusing to write an empty model shard')
+                model_sd = pruned
             state_dict[key] = model_sd
 
         # Optimizer + scheduler
@@ -2692,7 +2696,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                             names.append(name)
                             yield name, tensor
                         print_weight_example(names)
-                        logger.info('Merged LoRA sync exported %d tensors (adapter target modules only).', len(names))
+                        if 'include_module_names' in export_kwargs:
+                            logger.info('Merged LoRA sync exported %d tensors (adapter target modules only).',
+                                        len(names))
+                        else:
+                            logger.info('Merged LoRA sync exported %d tensors (full model; bridge does not support '
+                                        'include_module_names).', len(names))
 
             else:
 

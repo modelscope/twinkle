@@ -54,7 +54,7 @@ def _expert_dtype(hf_config: Any) -> Optional[str]:
     return getattr(quant_config, 'expert_dtype', None)
 
 
-def targets_routed_experts(target_modules: Any) -> bool:
+def _targets_routed_experts(target_modules: Any) -> bool:
     """Whether the adapter's target set covers routed-expert linears; None adapts everything."""
     if target_modules is None:
         return True
@@ -92,7 +92,7 @@ def check_quantized_weight_sync(hf_config: Any, model_type: Optional[str], tuner
     # experts is fine there. Only a quantized engine is refused.
     if _quant_method(hf_config) not in ('fp8', 'mxfp4') and expert_dtype not in ('fp4', 'fp8'):
         return
-    if targets_routed_experts(getattr(tuner_config, 'target_modules', None)):
+    if _targets_routed_experts(getattr(tuner_config, 'target_modules', None)):
         raise NotImplementedError(
             'LoRA on DeepSeek-V4 routed experts cannot be synchronized into a quantized rollout engine: a '
             'merged delta is far below the MXFP4 grid step, so re-packing replaces the update with '

@@ -246,3 +246,30 @@ class TestNormalizeEngineHfConfig:
         )
         normalize_engine_hf_config(self._vllm_config(SimpleNamespace(model_type='deepseek_v41', text_config=text)))
         assert (text.candidate_source_layer_id, text.kv_source_layer_ids, text.index_source_layer_ids) == (3, [1], [2])
+
+
+def test_vllm_lora_weight_patches_are_idempotent(monkeypatch):
+    pytest.importorskip('vllm')
+    import sys
+    import types
+
+    import twinkle.patch.vllm_lora_weights as lora
+
+    monkeypatch.setattr('twinkle.patch.vllm_moe_loader.patch_qwen35_moe_is_3d_moe_weight_false', lambda: None)
+
+    class _TokenizerGroup:
+
+        def get_lora_tokenizer(self, lora_request):
+            return 'base'
+
+    module = types.ModuleType('vllm.transformers_utils.tokenizer_group')
+    module.TokenizerGroup = _TokenizerGroup
+    monkeypatch.setitem(sys.modules, 'vllm.transformers_utils.tokenizer_group', module)
+    original = _TokenizerGroup.get_lora_tokenizer
+    lora.VLLMLoraWeights()(None)
+    first = _TokenizerGroup.get_lora_tokenizer
+    assert _TokenizerGroup._old_get_lora_tokenizer is original
+    lora.VLLMLoraWeights()(None)
+    assert _TokenizerGroup.get_lora_tokenizer is first
+    assert _TokenizerGroup._old_get_lora_tokenizer is original
+    assert _TokenizerGroup().get_lora_tokenizer(None) == 'base'

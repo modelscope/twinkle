@@ -187,11 +187,10 @@ class VLLMLoraWeights(Patch):
                 return self._old_get_lora_tokenizer(lora_request)
             return _ensure_max_token_id(tokenizer)
 
-        if not hasattr(LRUCacheWorkerLoRAManager, '_old_load_adapter'):
-            if NativeTensorLoRARequest is None:
-                _old_load_adapter = LRUCacheWorkerLoRAManager._load_adapter
-                LRUCacheWorkerLoRAManager._load_adapter = patched_load_adapter
-                LRUCacheWorkerLoRAManager._old_load_adapter = _old_load_adapter
-            if TokenizerGroup is not None:
-                TokenizerGroup._old_get_lora_tokenizer = TokenizerGroup.get_lora_tokenizer
-                TokenizerGroup.get_lora_tokenizer = patched_get_lora_tokenizer
+        if NativeTensorLoRARequest is None and not hasattr(LRUCacheWorkerLoRAManager, '_old_load_adapter'):
+            _old_load_adapter = LRUCacheWorkerLoRAManager._load_adapter
+            LRUCacheWorkerLoRAManager._load_adapter = patched_load_adapter
+            LRUCacheWorkerLoRAManager._old_load_adapter = _old_load_adapter
+        if TokenizerGroup is not None and not hasattr(TokenizerGroup, '_old_get_lora_tokenizer'):
+            TokenizerGroup._old_get_lora_tokenizer = TokenizerGroup.get_lora_tokenizer
+            TokenizerGroup.get_lora_tokenizer = patched_get_lora_tokenizer

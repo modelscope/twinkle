@@ -661,7 +661,7 @@ class TwinkleWorkerExtension:
         """
         # The last point before these tensors become vLLM's own weights: every transport and call
         # site funnels through here. Recorded before the LoRA name conversion, tagged with the rank.
-        from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
+        from twinkle.checkpoint_engine.weight_keys import is_lora_key, record_weight_fingerprint
         for _seq, (_name, _tensor) in enumerate(weights):
             record_weight_fingerprint(
                 'vllm_worker', 'recv', _seq, _name, _tensor, tag=f'rank{getattr(self, "local_rank", 0)}')
@@ -690,8 +690,7 @@ class TwinkleWorkerExtension:
                 logger.info('vLLM loaded LoRA adapter (%d tensors)', len(converted))
         else:
             # Base model mode — weights arrive in canonical HF format
-            converted = [(n, t) for n, t in weights
-                         if 'lora_A' not in n and 'lora_B' not in n and 'lora_embedding' not in n]
+            converted = [(n, t) for n, t in weights if not is_lora_key(n)]
 
             if not converted:
                 return
@@ -705,7 +704,7 @@ class TwinkleWorkerExtension:
                 # A refit whose per-tensor layout disagrees with the engine fails inside a batch
                 # load, where the traceback names neither the tensor nor the shapes. Replay one
                 # tensor at a time so the console carries the exact key the loader rejected.
-                self._probe_weight_load(converted)
+                self._probe_weight_load(remaining)
                 raise
             self._load_drafter_weights(converted)
             self._repack_derived_weights(self.model_runner.model)

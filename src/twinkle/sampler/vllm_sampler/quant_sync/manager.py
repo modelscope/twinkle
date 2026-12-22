@@ -12,12 +12,11 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple
 
 from twinkle import get_logger
-from .checks import targets_routed_experts
 from .fp8_kernel import scaled_fp8_blockwise, scaled_fp8_per_tensor
 from .mxfp4_kernel import quantize_mxfp4_e2m1
 from .vllm_fp8 import build_fp8_method_patchers, process_fp8_weights_after_loading, stage_fp8_params_for_loading
-from .vllm_mxfp4 import (DEEPSEEK_V4_FAMILY_MODEL_TYPES, has_mxfp4_experts, is_deepseek_v4_model, is_deepseek_v41_model,
-                         model_family_type, process_mxfp4_moe_weights_after_loading, stage_mxfp4_moe_params_for_loading)
+from .vllm_mxfp4 import (has_mxfp4_experts, is_deepseek_v4_model, is_deepseek_v41_model, model_family_type,
+                         process_mxfp4_moe_weights_after_loading, stage_mxfp4_moe_params_for_loading)
 
 logger = get_logger()
 
@@ -57,9 +56,18 @@ def _online_fp8_weight_keys(quant_config):
                     yield getattr(spec, 'weight', None)
 
 
+def _declares_quantization(config) -> bool:
+    if config is None:
+        return False
+    if getattr(config, 'quantization_config', None) is not None:
+        return True
+    text_config = getattr(config, 'text_config', None)
+    return text_config is not None and getattr(text_config, 'quantization_config', None) is not None
+
+
 def is_quantized_sync_model(vllm_config) -> bool:
     """Whether weight sync into this engine has to go through quantization: a block-FP8 quant config,
-    an online FP8 config, or a DeepSeek-V4 model."""
+    an online FP8 config, a DeepSeek-V4 model, or a quantized DeepSeek-V4.1 checkpoint."""
     if vllm_config is None:
         return False
 
@@ -85,14 +93,16 @@ def is_quantized_sync_model(vllm_config) -> bool:
 
     model_config = getattr(vllm_config, 'model_config', None)
     hf_config = getattr(model_config, 'hf_config', None)
+    model_types = {model_family_type(model_config)}
     if hf_config is not None:
-        if getattr(hf_config, 'model_type', None) in DEEPSEEK_V4_FAMILY_MODEL_TYPES:
-            return True
+        model_types.add(getattr(hf_config, 'model_type', None))
         text_config = getattr(hf_config, 'text_config', None)
-        if getattr(text_config, 'model_type', None) in DEEPSEEK_V4_FAMILY_MODEL_TYPES:
-            return True
-    if model_family_type(model_config) in DEEPSEEK_V4_FAMILY_MODEL_TYPES:
+        if text_config is not None:
+            model_types.add(getattr(text_config, 'model_type', None))
+    if model_types & {'deepseek_v4', 'deepseek_v4_text'}:
         return True
+    if model_types & {'deepseek_v41', 'deepseek_v41_text'}:
+        return _declares_quantization(hf_config) or _declares_quantization(model_config)
 
     return False
 
@@ -630,26 +640,14 @@ def quant_weights(weights: Iterable[Tuple[str, torch.Tensor]],
         del weight, param_lp, param_scale
 
 
-def _adapter_stage_scope(model, peft_config: Optional[dict]) -> Tuple[bool, Optional[List[str]]]:
-    """Whether an adapter refit writes experts, and the engine leaf modules it writes."""
-    targets = (peft_config or {}).get('target_modules')
-    if not isinstance(targets, (list, tuple, set)) or not targets:
-        return True, None
-    names = sorted({str(name).rsplit('.', 1)[-1] for name in targets})
-    engine_leaves = {name.rsplit('.', 1)[-1] for name, _ in model.named_modules()}
-    return targets_routed_experts(names), names if engine_leaves.intersection(names) else None
-
-
-def prepare_quanted_weights_for_loading(model, peft_config: Optional[dict] = None) -> Dict[str, Any]:
+def prepare_quanted_weights_for_loading(model) -> Dict[str, Any]:
     """Restore quantized params to the layout their ``weight_loader`` expects.
 
     Must run once before the first bucket; pairs with ``process_quanted_weights_after_loading``.
-    Staging is limited to the modules the refit writes; an adapter sync skips untouched experts.
     """
-    stage_scope, module_names = _adapter_stage_scope(model, peft_config)
-    stage_experts = has_mxfp4_experts(model) and stage_scope
+    stage_experts = has_mxfp4_experts(model)
     return {
-        'fp8_layers': stage_fp8_params_for_loading(model, only_modules=module_names),
+        'fp8_layers': stage_fp8_params_for_loading(model),
         'mxfp4_moe_modules': stage_mxfp4_moe_params_for_loading(model) if stage_experts else [],
         'experts_staged': stage_experts,
     }
@@ -733,10 +731,11 @@ def _apply_unpinned_sleep_backup_patch() -> None:
         logger.info('Disabled pinned host memory for sleep-mode weight backups (exact-size copies).')
 
 
-def apply_vllm_quant_patches() -> None:
+def apply_vllm_quant_patches(vllm_config=None) -> None:
     """Install the vLLM patches the refit path depends on. Must run pre-engine, in the vLLM worker
     subprocess: the patched post-load hooks record each layer's checkpoint layout during initial load."""
-    _apply_unpinned_sleep_backup_patch()
+    if vllm_config is None or is_quantized_sync_model(vllm_config):
+        _apply_unpinned_sleep_backup_patch()
     if _quant_state.vllm_patches:
         logger.debug('vLLM quantization patches are already applied.')
         return

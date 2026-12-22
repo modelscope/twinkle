@@ -14,11 +14,6 @@ from .manager import (apply_vllm_quant_patches, is_quantized_sync_model, load_qu
 
 logger = get_logger()
 
-#: Attributes twinkle's ``_load_weights`` drops before loading a base sync: the
-#: adapter channel owns them, the base model has no slot for them.
-_LORA_NAME_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
-
-
 def _base_sync(peft_config: dict | None, base_sync_done: bool) -> bool:
     """Whether this call transfers base weights rather than an adapter (``peft_config`` plus
     ``base_sync_done`` means only the adapter moved)."""
@@ -27,7 +22,8 @@ def _base_sync(peft_config: dict | None, base_sync_done: bool) -> bool:
 
 def _strip_adapter_weights(weights: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
     """Drop adapter tensors, mirroring twinkle's base-model filter."""
-    return [(name, tensor) for name, tensor in weights if not any(marker in name for marker in _LORA_NAME_MARKERS)]
+    from twinkle.checkpoint_engine.weight_keys import is_lora_key
+    return [(name, tensor) for name, tensor in weights if not is_lora_key(name)]
 
 
 class QuantSyncWorkerExtension(TwinkleWorkerExtension):
@@ -45,7 +41,7 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
     def __new__(cls, *args, **kwargs):
         # The patched hooks run during the engine's initial weight load; this is the earliest
         # in-process point that reaches every worker subprocess.
-        apply_vllm_quant_patches()
+        apply_vllm_quant_patches(kwargs.get('vllm_config'))
         # Forward the construction kwargs: the base __new__ reads ``vllm_config`` off them to
         # register the delta transfer engines -- swallowing them here disabled that registration.
         return super().__new__(cls, *args, **kwargs)
@@ -70,7 +66,7 @@ class QuantSyncWorkerExtension(TwinkleWorkerExtension):
         if not self._quantized_base_sync(peft_config, base_sync_done):
             return False
         if self._quant_reload_state is None:
-            self._quant_reload_state = prepare_quanted_weights_for_loading(self.model_runner.model, peft_config)
+            self._quant_reload_state = prepare_quanted_weights_for_loading(self.model_runner.model)
         return True
 
     def _close_quant_reload(self) -> None:

@@ -186,6 +186,59 @@ def test_prune_frozen_sharded_entries_keeps_only_trainable_entries():
     assert 'empty_branch' not in pruned
 
 
+def test_prune_frozen_sharded_entries_handles_nested_factory_payload():
+    pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
+
+    from twinkle.model.megatron.lora_export import prune_frozen_sharded_entries
+
+    trainable = torch.nn.Parameter(torch.ones(2), requires_grad=True)
+    frozen = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+
+    def sharded(key, tensor):
+        return ShardedTensor(
+            key=key,
+            data=tensor,
+            dtype=tensor.dtype,
+            local_shape=tuple(tensor.shape),
+            global_shape=tuple(tensor.shape),
+            global_offset=(0, ),
+            axis_fragmentations=(1, ),
+        )
+
+    def factory(key, tensor):
+        return ShardedTensorFactory(key, tensor, lambda *args: {}, lambda *args: None)
+
+    state = {
+        'frozen_factory': factory('f', sharded('nested_frozen', frozen)),
+        'trainable_factory': factory('t', sharded('nested_trainable', trainable)),
+    }
+    pruned = prune_frozen_sharded_entries(state)
+    assert 'frozen_factory' not in pruned
+    assert 'trainable_factory' in pruned
+
+
+def test_generate_state_dict_rejects_all_pruned_trainable_only_state():
+    pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor
+
+    frozen = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+    sharded = ShardedTensor(
+        key='frozen',
+        data=frozen,
+        dtype=frozen.dtype,
+        local_shape=tuple(frozen.shape),
+        global_shape=tuple(frozen.shape),
+        global_offset=(0, ),
+        axis_fragmentations=(1, ),
+    )
+    model = SimpleNamespace(sharded_state_dict=lambda **kwargs: {'frozen': sharded})
+    wrapper = SimpleNamespace(strategy=SimpleNamespace(unwrap_model=lambda models: models))
+    with pytest.raises(RuntimeError, match='trainable_only'):
+        MegatronModel._generate_state_dict(
+            wrapper, [model], save_optim=False, save_rng=False, trainable_only=True)
+
+
 def test_mixed_precision_optimizer_checkpoint_uses_the_actual_main_param_order():
     pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
     from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer

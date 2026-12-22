@@ -174,30 +174,19 @@ def _fp8_staging_data(param: torch.nn.Parameter, shape, dtype) -> torch.Tensor:
     return staging
 
 
-def stage_fp8_params_for_loading(model, only_modules: Optional[List[str]] = None) -> List[torch.nn.Module]:
+def stage_fp8_params_for_loading(model) -> List[torch.nn.Module]:
     """Expose checkpoint-layout buffers so ``load_weights`` can write into them.
 
     Live parameters are set aside and reinstated by ``process_fp8_weights_after_loading``. No storage
     the CUDA graph captured is reallocated, and no forward pass may run between the two calls.
-
-    ``only_modules`` restricts staging to layers whose last name component is one of the listed
-    leaf modules (e.g. a LoRA delta sync that only rewrites the adapter's target projections).
-    Every other layer stays live, which is what a partial refit wants: it keeps a full second copy
-    of the checkpoint-layout weights off the device, and those layers are never written.
     """
     staged_layers = []
-    allow = {name for name in (only_modules or ()) if name}
-    names = {id(module): name for name, module in model.named_modules()} if allow else {}
     for layer in model.modules():
         pristine = getattr(layer, _FP8_PRISTINE_ATTR, None)
         # A layer left in checkpoint layout (its kernel did not repack, e.g. a
         # Triton or vLLM-CUTLASS MoE backend) already loads as-is.
         if not pristine or not _layer_needs_fp8_staging(layer, pristine):
             continue
-        if allow:
-            name = names.get(id(layer), '')
-            if name.rsplit('.', 1)[-1] not in allow:
-                continue
 
         live = {}
         for param_name, (shape, dtype) in pristine.items():
