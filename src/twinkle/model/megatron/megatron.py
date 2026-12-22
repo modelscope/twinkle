@@ -2700,8 +2700,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                             logger.info('Merged LoRA sync exported %d tensors (adapter target modules only).',
                                         len(names))
                         else:
-                            logger.info('Merged LoRA sync exported %d tensors (full model; bridge does not support '
-                                        'include_module_names).', len(names))
+                            logger.info(
+                                'Merged LoRA sync exported %d tensors (full model; bridge does not support '
+                                'include_module_names).', len(names))
 
             else:
 

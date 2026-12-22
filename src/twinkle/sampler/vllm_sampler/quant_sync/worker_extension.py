@@ -14,6 +14,7 @@ from .manager import (apply_vllm_quant_patches, is_quantized_sync_model, load_qu
 
 logger = get_logger()
 
+
 def _base_sync(peft_config: dict | None, base_sync_done: bool) -> bool:
     """Whether this call transfers base weights rather than an adapter (``peft_config`` plus
     ``base_sync_done`` means only the adapter moved)."""

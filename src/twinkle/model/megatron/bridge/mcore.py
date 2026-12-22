@@ -46,9 +46,10 @@ class MCoreBridgeBackend:
         config_kwargs.update(kwargs)
         # DeepSeek-V4.1 Engram requires config.bf16; keep the historic high-precision path for
         # other models instead of wrapping every bf16 run in Float16Module.
-        is_v41 = (config_kwargs.get('dsv4_version') == 'v4.1'
-                  or config_kwargs.get('hf_model_type') in ('deepseek_v41', 'deepseek_v41_text')
-                  or config_kwargs.get('llm_model_type') in ('deepseek_v41', 'deepseek_v41_text'))
+        is_v41 = (
+            config_kwargs.get('dsv4_version') == 'v4.1'
+            or config_kwargs.get('hf_model_type') in ('deepseek_v41', 'deepseek_v41_text')
+            or config_kwargs.get('llm_model_type') in ('deepseek_v41', 'deepseek_v41_text'))
         if is_v41:
             config_kwargs.setdefault('bf16', strategy.mixed_precision == 'bf16')
             config_kwargs.setdefault('fp16', strategy.mixed_precision == 'fp16')

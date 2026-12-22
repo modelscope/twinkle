@@ -77,10 +77,7 @@ def hf_export_kwargs(bridge_export: Any,
             if targets:
                 if model is not None:
                     models = model if isinstance(model, (list, tuple)) else [model]
-                    available = {
-                        name.rsplit('.', 1)[-1]
-                        for item in models for name, _ in item.named_modules() if name
-                    }
+                    available = {name.rsplit('.', 1)[-1] for item in models for name, _ in item.named_modules() if name}
                     missing = sorted(set(targets) - available)
                     if missing:
                         raise ValueError(f'LoRA target modules {missing} do not match any model leaf module; '
