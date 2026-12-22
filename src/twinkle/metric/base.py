@@ -69,8 +69,8 @@ class Metric:
         if row is None:
             return None
         optional_keys = self._scalar_gather_optional_keys
-        schema = tuple((key, self._scalar_gather_kinds.get(key, 'float')) for key in sorted(row)
-                       if key not in optional_keys)
+        schema = tuple(
+            (key, self._scalar_gather_kinds.get(key, 'float')) for key in sorted(row) if key not in optional_keys)
         valid = True
         values = []
         for key, kind in schema:

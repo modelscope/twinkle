@@ -13,10 +13,9 @@ from twinkle import DeviceMesh, Platform, remote_class, remote_function, torch_u
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.perf import timed
 from twinkle.protocol.routed_experts import decode_routed_experts
-from twinkle.utils.transformers_utils import is_flash_attention_implementation
 from twinkle.utils.torch_utils import to_device
-from .precollate import (_move_packed_seq_params, _strip_precollated_metadata, is_precollated,
-                         make_precollated_batch)
+from twinkle.utils.transformers_utils import is_flash_attention_implementation
+from .precollate import _move_packed_seq_params, _strip_precollated_metadata, is_precollated, make_precollated_batch
 from .tasks import get_task_spec
 
 
