@@ -953,3 +953,41 @@ def test_calculate_loss_reads_the_status_of_the_adapters_own_last_forward():
     calculate_loss = inspect.unwrap(TransformersModel.calculate_loss)
     calculate_loss(harness, adapter_name='a')
     assert harness.optimizer_group['a'].eval_status.num_tokens > 0
+
+
+def test_calculate_loss_defer_scalar_keeps_tensors_without_mutating_previous_normalizer():
+    import inspect
+    import torch
+
+    group = BaseOptimizerGroup(
+        loss_instance=CrossEntropyLoss(reduction='sum'),
+        train_status=SimpleNamespace(
+            loss_value=0,
+            num_tokens=0,
+            inputs={'labels': torch.tensor([[1, 2, -100]])},
+            outputs={'logps': torch.tensor([[-0.1, -0.2, -0.3]])},
+            forward_kwargs={},
+            loss_reduction='sum',
+        ),
+        eval_status=SimpleNamespace(loss_value=0, num_tokens=0),
+    )
+    group.last_forward_training = True
+    harness = SimpleNamespace(
+        optimizer_group={'a': group},
+        device_mesh=None,
+        sp_strategy=None,
+        model=SimpleNamespace(training=True),
+        _get_default_group=lambda: 'a',
+    )
+    calculate_loss = inspect.unwrap(TransformersModel.calculate_loss)
+
+    first = calculate_loss(harness, adapter_name='a', defer_scalar=True)
+    assert torch.is_tensor(first)
+    status = group.train_status
+    assert torch.is_tensor(status.num_tokens)
+    first_tokens = status.num_tokens
+
+    second = calculate_loss(harness, adapter_name='a', defer_scalar=True)
+    assert torch.is_tensor(second)
+    assert float(status.num_tokens) == 4.0
+    assert float(first_tokens) == 2.0

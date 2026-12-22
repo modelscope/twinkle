@@ -769,6 +769,10 @@ class InputProcessor(PrecollateMixin):
         if Platform.get_platform().packs_padded_cu_seqlens():
             packed.cu_seqlens_q_padded = cu_seqlens
             packed.cu_seqlens_kv_padded = cu_seqlens
+        if position_ids.device.type == 'cpu':
+            # Reuse the already-computed boundaries when unpacking later, avoiding a device->host
+            # readback from position_ids during the training step.
+            packed._twinkle_boundaries = cu_seqlens.tolist()
 
         return packed
 
@@ -802,6 +806,7 @@ class InputProcessor(PrecollateMixin):
         position_ids: 'torch.Tensor',
         *tensors: 'torch.Tensor',
         padding_values: list | None = None,
+        boundaries: list[int] | None = None,
     ) -> 'list[torch.Tensor]':
         """Split packed tensors into ``[num_seqs, max_seq_len, ...]`` at ``position_ids`` resets to 0.
 
@@ -809,19 +814,22 @@ class InputProcessor(PrecollateMixin):
             position_ids: ``[1, T]`` or ``[3, 1, T]`` (mrope) packed position ids.
             *tensors: Tensors to unpack; leading dims are squeezed to ``[T, ...]``.
             padding_values: Per-tensor fill value for right-padding (default 0).
+            boundaries: Optional precomputed host boundaries (first 0, last total length).
 
         Returns:
             List of unpacked tensors, each ``[num_seqs, max_seq_len, ...]``.
         """
-        pos = position_ids
-        if pos.dim() == 3:
-            pos = pos[0]  # mrope
-        pos_flat = pos.view(-1)
+        if boundaries is None or len(boundaries) < 2 or boundaries[0] != 0 \
+                or boundaries[-1] != position_ids.shape[-1]:
+            pos = position_ids
+            if pos.dim() == 3:
+                pos = pos[0]  # mrope
+            pos_flat = pos.view(-1)
 
-        boundaries = (pos_flat == 0).nonzero(as_tuple=True)[0]
-        total_len = pos_flat.shape[0]
-        # One host transfer: per-boundary tensor slicing below would sync the accelerator for every sequence.
-        boundaries = torch.cat([boundaries, pos_flat.new_tensor([total_len])]).tolist()
+            boundaries = (pos_flat == 0).nonzero(as_tuple=True)[0]
+            total_len = pos_flat.shape[0]
+            # One host transfer: per-boundary tensor slicing below would sync the accelerator for every sequence.
+            boundaries = torch.cat([boundaries, pos_flat.new_tensor([total_len])]).tolist()
         n_seqs = len(boundaries) - 1
 
         if padding_values is None:
@@ -885,9 +893,14 @@ class InputProcessor(PrecollateMixin):
                         if outputs and outputs.get(key) is not None]
 
         specs = input_specs + output_specs
+        packed = inputs.get('packed_seq_params')
+        boundaries = getattr(packed, '_twinkle_boundaries', None) if packed is not None else None
         unpacked = iter(
             self._unpack_by_position_ids(
-                position_ids, *[tensor for _, tensor, _ in specs], padding_values=[pad for _, _, pad in specs]))
+                position_ids,
+                *[tensor for _, tensor, _ in specs],
+                padding_values=[pad for _, _, pad in specs],
+                boundaries=boundaries))
 
         inputs = copy(inputs)
         for key, _, _ in input_specs:

@@ -1770,8 +1770,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                        loss_key: Optional[str] = None,
                        loss_weight: float = 1.0,
                        global_normalizer: Optional[torch.Tensor] = None,
+                       defer_scalar: bool = False,
                        **kwargs):
-        """Calculate one selected loss, optionally pre-normalized for a multi-RPC transaction."""
+        """Calculate one selected loss, optionally pre-normalized for a multi-RPC transaction.
+
+        ``defer_scalar`` returns the device loss tensor and keeps ``num_tokens`` as a tensor so a
+        training step that discards outputs can postpone host synchronization to metric collection.
+        """
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
         optimizer_config = self.optimizer_group[adapter_name]
         loss_instance: Loss = optimizer_config.get_loss(loss_key)
@@ -1800,7 +1805,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         raw_dp_fsdp_world_size = self.device_mesh._get_dp_fsdp_world_size() if self.device_mesh is not None else 1
         if counts is not None:
             counts = counts / raw_dp_fsdp_world_size
-            status.num_tokens += counts.item()
+            if defer_scalar:
+                status.num_tokens = status.num_tokens + (
+                    counts.detach() if hasattr(counts, 'detach') else counts)
+            else:
+                status.num_tokens += counts.item()
         # Scale the incoming loss BEFORE adding it to the running total, so a second calculate_loss
         # on the same status does not rescale the already-scaled accumulator.
         status.loss_value = status.loss_value + main_loss * objective_scale
@@ -1809,6 +1818,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         status.loss_reduction = 'mean' if global_normalizer is not None else getattr(loss_instance, 'reduction', 'mean')
         if result.get('channel_loss') is not None:
             outputs['channel_loss'] = result['channel_loss']
+        if defer_scalar:
+            return status.loss_value
         return status.loss_value.item()
 
     @remote_function()
@@ -1892,6 +1903,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         loss_scale,
         sync_gradients,
         increment_step,
+        defer_scalar=False,
         **kwargs,
     ):
         # DDP must see no_sync during the forward as well as the backward.
@@ -1910,6 +1922,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 loss_key=loss_key,
                 loss_weight=loss_weight,
                 global_normalizer=global_normalizer,
+                defer_scalar=defer_scalar,
                 **kwargs,
             )
             normalizer_delta = optimizer_config.train_status.num_tokens - previous_normalizer
@@ -1934,6 +1947,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         global_normalizer,
         sync_gradients,
         increment_step,
+        defer_scalar=False,
         **kwargs,
     ):
         plan = self._build_micro_batch_plan(inputs, config, optimizer_config)
@@ -1941,7 +1955,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         optimizer_config._ensure_dp_group()
         micro_batch_scales = sample_mean_micro_batch_scales(inputs, loss_instance, plan, optimizer_config._dp_group)
         loss_kwargs_per_mb = slice_loss_kwargs(loss_instance, inputs, kwargs, plan)
-        total_loss = 0.0
+        total_loss = None if defer_scalar else 0.0
         outputs = {}
         for micro_batch_index, indices in enumerate(plan):
             micro_kwargs = loss_kwargs_per_mb[micro_batch_index]
@@ -1961,10 +1975,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 loss_scale=micro_loss_scale,
                 sync_gradients=sync_gradients if is_last_micro_batch else False,
                 increment_step=increment_step and is_last_micro_batch,
+                defer_scalar=defer_scalar,
                 **micro_kwargs,
             )
-            total_loss += float(outputs.get('loss', 0.0))
-        outputs['loss'] = total_loss
+            micro_loss = outputs.get('loss', 0.0)
+            if defer_scalar:
+                if hasattr(micro_loss, 'detach'):
+                    micro_loss = micro_loss.detach()
+                total_loss = micro_loss if total_loss is None else total_loss + micro_loss
+            else:
+                total_loss += float(micro_loss)
+        outputs['loss'] = 0.0 if total_loss is None else total_loss
         return outputs
 
     def _forward_backward_single(
@@ -1976,6 +1997,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         normalize_globally,
         sync_gradients,
         increment_step,
+        defer_scalar=False,
         **kwargs,
     ):
         adapter_name = kwargs.get('adapter_name', self._get_default_group())
@@ -2005,6 +2027,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 global_normalizer=global_normalizer,
                 sync_gradients=sync_gradients,
                 increment_step=increment_step,
+                defer_scalar=defer_scalar,
                 **kwargs,
             )
 
@@ -2019,6 +2042,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             loss_scale=1.0,
             sync_gradients=sync_gradients,
             increment_step=increment_step,
+            defer_scalar=defer_scalar,
             **kwargs,
         )
 
@@ -2057,6 +2081,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             normalize_globally=transactional,
             sync_gradients=requested_sync if finalize_gradients else False,
             increment_step=finalize_gradients,
+            defer_scalar=not transactional and not return_outputs,
             **kwargs,
         )
         if not transactional:
@@ -2122,6 +2147,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
             optimizer_config._ensure_dp_group()
             num_tokens = optimizer_config.train_status.num_tokens
+            if hasattr(num_tokens, 'detach'):
+                num_tokens = num_tokens.detach().item()
             num_tokens = torch_util.gather_object([num_tokens], self.device_mesh, optimizer_config._dp_group)
             num_tokens = sum(num_tokens)
             parameters = list(self._get_trainable_parameters(adapter_name).values())
