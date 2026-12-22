@@ -42,15 +42,25 @@ def test_split_supports_int_indices():
     assert parts[1].result() == 7
 
 
+@ray.remote
+def _read_view(view):
+    return view.result()
+
+
 def test_field_view_and_chained_split():
     handle = LazyCollect([ray.put({'logps': [1, 2, 3, 4]})], 'first', _collect_func, None)
     logps = handle.field('logps')
     assert logps.result() == [1, 2, 3, 4]
+    assert len(logps) == 4
+    assert logps[1].result() == 2
 
     parts = handle.field('logps').split([slice(0, 2), slice(2, 4)])
     nested = parts[0].split([0, 1])
     assert [part.result() for part in nested] == [1, 2]
     assert parts[1].result() == [3, 4]
+    assert parts[1][0].result() == 3
+    assert ray.get(_read_view.remote(handle.field('logps'))) == [1, 2, 3, 4]
+    assert ray.get(_read_view.remote(parts[0])) == [1, 2]
 
 
 @ray.remote

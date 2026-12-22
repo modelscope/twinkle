@@ -31,6 +31,19 @@ def worker_setup_hook() -> None:
 
 T = TypeVar('T')
 
+
+def _resolve_handles(value, timeout=None):
+    import ray
+
+    while RayHelper._is_handle(value):
+        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    return value
+
+
+def _unwrap_single(method, result, device_mesh=None):
+    """Base reducer for one projected value: do not re-apply a view's collect closure."""
+    return result[0] if isinstance(result, list) and len(result) == 1 else result
+
 #: Registry key holding every device group's placements, published by the process that ran
 #: ``initialize`` so that any other process (a driver actor growing a sampler pool) can place workers.
 _GROUPS_KEY = '__twinkle_groups__'
@@ -145,7 +158,7 @@ class LazyCollect:
         remote = RayHelper._get_remote_component(_project_collected)
         ref = remote.options(num_cpus=0).remote(self._futures, self._method, self._collect_func, self.device_mesh,
                                                 operation, arguments, self._timeout)
-        return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
+        return LazyCollect([ref], 'none', _unwrap_single, self.device_mesh, timeout=self._timeout)
 
     def __iter__(self):
         kind, structure = self._project('structure').result()
@@ -173,15 +186,28 @@ class LazyCollect:
         remote = RayHelper._get_remote_component(_split_collected)
         split_ref = remote.options(num_cpus=0).remote(self._futures, self._method, self._collect_func, self.device_mesh,
                                                       parts, self._timeout)
-        return [
-            _LazySplitView(self, split_ref, index, self._collect_func, self.device_mesh, self._timeout)
-            for index in range(len(parts))
-        ]
+        return [self._slice_view(split_ref, index) for index in range(len(parts))]
+
+    def _slice_view(self, split_ref, index):
+        source, timeout = self, self._timeout
+
+        def collect_slice(method, values, device_mesh=None):
+            source._notify_read()
+            return _resolve_handles(values[0][index], timeout)
+
+        return LazyCollect([split_ref], 'none', collect_slice, self.device_mesh, timeout=timeout)
 
     def field(self, key, default=None):
         """A lazy view of one mapping field, resolved where the value is consumed."""
         self._notify_read()
-        return _LazyView(self, key=key, default=default)
+        source, timeout = self, self._timeout
+
+        def collect_field(method, values, device_mesh=None):
+            source._notify_read()
+            value = source._collect_func(method, values, device_mesh=device_mesh)
+            return _resolve_handles(value, timeout).get(key, default)
+
+        return LazyCollect(source._futures, source._method, collect_field, source.device_mesh, timeout=timeout)
 
     def get(self, key, default=None):
         return self._project('get', key, default)
@@ -190,114 +216,12 @@ class LazyCollect:
         return self._project('contains', key).result()
 
 
-class _LazyView(LazyCollect):
-    """A lazy field/slice view over another handle's collected value.
-
-    Resolving the view collects the source in the consuming process, so passing it to a worker
-    avoids driver-side collection and intermediate projection tasks.
-    """
-
-    def __init__(self, source: LazyCollect, *, part: Any = None, key: Any = None, default: Any = None):
-        super().__init__(
-            source._futures, source._method, source._collect_func, source.device_mesh, timeout=source._timeout)
-        self._source = source
-        self._part = part
-        self._key = key
-        self._default = default
-
-    def _notify_read(self) -> None:
-        super()._notify_read()
-        self._source._notify_read()
-
-    def _get_result(self, fetched: Optional[Dict[Any, Any]] = None):
-        import ray
-        self._notify_read()
-        if not self._has_result:
-            value = self._source._get_result(fetched=fetched)
-            while RayHelper._is_handle(value):
-                value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=self._timeout)
-            value = value.get(self._key, self._default) if self._key is not None else value[self._part]
-            self._result = value
-            self._has_result = True
-        return self._result
-
-    def _project(self, operation, *arguments):
-        self._notify_read()
-        remote = RayHelper._get_remote_component(_project_lazy_value)
-        ref = remote.options(num_cpus=0).remote(self, operation, arguments, self._timeout)
-        return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
-
-    def split(self, parts):
-        return _split_view_handles(self, parts)
-
-
-class _LazySplitView(LazyCollect):
-    """One slice of an asynchronous split projection; fetching it does not re-collect the source."""
-
-    def __init__(self, source: LazyCollect, split_ref, index: int, collect_func, device_mesh, timeout=None):
-        super().__init__([split_ref], 'none', collect_func, device_mesh, timeout=timeout)
-        self._source = source
-        self._split_ref = split_ref
-        self._index = index
-
-    def _notify_read(self) -> None:
-        super()._notify_read()
-        self._source._notify_read()
-
-    def _get_result(self, fetched: Optional[Dict[Any, Any]] = None):
-        import ray
-        self._notify_read()
-        if not self._has_result:
-            values = dict(fetched or {})
-            refs = values.get(self._split_ref)
-            if refs is None:
-                refs = ray.get(self._split_ref, timeout=self._timeout)
-            slice_ref = refs[self._index]
-            self._result = values.get(slice_ref, None)
-            if slice_ref not in values:
-                self._result = ray.get(slice_ref, timeout=self._timeout)
-            self._has_result = True
-        return self._result
-
-    def _project(self, operation, *arguments):
-        self._notify_read()
-        remote = RayHelper._get_remote_component(_project_lazy_value)
-        ref = remote.options(num_cpus=0).remote(self, operation, arguments, self._timeout)
-        return LazyCollect([ref], 'none', self._collect_func, self.device_mesh, timeout=self._timeout)
-
-    def split(self, parts):
-        return _split_view_handles(self, parts)
-
-
-def _split_view_handles(view, parts):
-    view._notify_read()
-    parts = list(parts)
-    if not parts:
-        return []
-    remote = RayHelper._get_remote_component(_split_lazy_value)
-    split_ref = remote.options(num_cpus=0).remote(view, parts, view._timeout)
-    return [
-        _LazySplitView(view, split_ref, index, view._collect_func, view.device_mesh, view._timeout)
-        for index in range(len(parts))
-    ]
-
-
-def _split_lazy_value(view, parts, timeout):
-    import ray
-
-    value = view._get_result()
-    while RayHelper._is_handle(value):
-        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
-    return [ray.put(value[part]) for part in parts]
-
-
 def _split_collected(futures, method, collect_func, device_mesh, parts, timeout):
     """Collect once and put each first-axis slice as its own object; returns the refs in ``parts`` order."""
     import ray
 
     value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
-    while RayHelper._is_handle(value):
-        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    value = _resolve_handles(value, timeout)
     return [ray.put(value[part]) for part in parts]
 
 
@@ -332,22 +256,10 @@ def _apply_projection(value, operation, arguments):
     return operations[operation](value, *arguments)
 
 
-def _project_lazy_value(view, operation, arguments, timeout):
-    import ray
-
-    value = view._get_result()
-    while RayHelper._is_handle(value):
-        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
-    return _apply_projection(value, operation, arguments)
-
-
 def _project_collected(futures, method, collect_func, device_mesh, operation, arguments, timeout):
-    import ray
-
     value = LazyCollect(futures, method, collect_func, device_mesh, timeout=timeout).result()
     # Open only the container; unselected stashed channels must remain references.
-    while RayHelper._is_handle(value):
-        value = value.result() if isinstance(value, LazyCollect) else ray.get(value, timeout=timeout)
+    value = _resolve_handles(value, timeout)
     return _apply_projection(value, operation, arguments)
 
 
