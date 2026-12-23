@@ -30,6 +30,16 @@ def _map_finish_reason(reason: str | None) -> StopReason:
     return _FINISH_REASON_MAP.get(str(reason), 'length')
 
 
+def vllm_engine_arg_names() -> Optional[set]:
+    """Names of the engine arguments the installed vllm accepts, or ``None`` when vllm is not
+    importable; a probe erroring for any other reason must raise, not disable downstream checks."""
+    try:
+        from vllm.engine.arg_utils import AsyncEngineArgs
+    except ImportError:
+        return None
+    return set(inspect.signature(AsyncEngineArgs).parameters) or None
+
+
 def _logprob_text(item: Any, token_id: int) -> str:
     """The decoded piece of one vLLM ``Logprob``, or the id string when the build omits it."""
     text = getattr(item, 'decoded_token', None)
