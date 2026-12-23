@@ -13,6 +13,7 @@ from twinkle.data_format.sampling import (PoolingParams, PoolingResponse, Sample
 from twinkle.sampler.base_engine import BaseSamplerEngine
 from twinkle.utils import Platform
 from twinkle.utils.framework import Torch
+from .vllm_engine_compat import normalize_engine_hf_config
 
 logger = get_logger()
 
@@ -27,6 +28,16 @@ def _map_finish_reason(reason: str | None) -> StopReason:
     if reason is None:
         return 'length'
     return _FINISH_REASON_MAP.get(str(reason), 'length')
+
+
+def vllm_engine_arg_names() -> Optional[set]:
+    """Names of the engine arguments the installed vllm accepts, or ``None`` when vllm is not
+    importable; a probe erroring for any other reason must raise, not disable downstream checks."""
+    try:
+        from vllm.engine.arg_utils import AsyncEngineArgs
+    except ImportError:
+        return None
+    return set(inspect.signature(AsyncEngineArgs).parameters) or None
 
 
 def _logprob_text(item: Any, token_id: int) -> str:
@@ -390,6 +401,7 @@ class VLLMEngine(BaseSamplerEngine):
         # Create engine using vLLM v1 API
         engine_args = AsyncEngineArgs(**filtered_engine_config)
         vllm_config = engine_args.create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+        normalize_engine_hf_config(vllm_config)
 
         engine = AsyncLLM.from_vllm_config(
             vllm_config=vllm_config,

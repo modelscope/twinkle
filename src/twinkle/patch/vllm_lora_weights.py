@@ -4,13 +4,17 @@ import torch
 from dataclasses import field
 from typing import Dict, Optional
 
-from twinkle import requires
 from .base import Patch
 
 try:
     from vllm.lora.request import LoRARequest
+    try:
+        from vllm.lora.request import _TensorLoRARequest as NativeTensorLoRARequest
+    except ImportError:
+        NativeTensorLoRARequest = None
 except (ModuleNotFoundError, ImportError):
     LoRARequest = object
+    NativeTensorLoRARequest = None
 
 
 class TensorLoRARequest(LoRARequest):
@@ -25,6 +29,28 @@ class TensorLoRARequest(LoRARequest):
     @property
     def embeddings(self):
         return self.lora_embeddings
+
+
+def make_tensor_lora_request(*, lora_name: str, lora_int_id: int, lora_path: str, peft_config: dict, lora_tensors: dict,
+                             **kwargs):
+    """Build an in-memory adapter request, using vLLM's native private class when available."""
+    if NativeTensorLoRARequest is not None:
+        return NativeTensorLoRARequest(
+            lora_name=lora_name,
+            lora_int_id=lora_int_id,
+            lora_path=lora_path,
+            _peft_config=peft_config,
+            _lora_tensors=lora_tensors,
+            **kwargs,
+        )
+    return TensorLoRARequest(
+        lora_name=lora_name,
+        lora_int_id=lora_int_id,
+        lora_path=lora_path,
+        peft_config=peft_config,
+        lora_tensors=lora_tensors,
+        **kwargs,
+    )
 
 
 class VLLMLoraWeights(Patch):
@@ -161,10 +187,10 @@ class VLLMLoraWeights(Patch):
                 return self._old_get_lora_tokenizer(lora_request)
             return _ensure_max_token_id(tokenizer)
 
-        if not hasattr(LRUCacheWorkerLoRAManager, '_old_load_adapter'):
+        if NativeTensorLoRARequest is None and not hasattr(LRUCacheWorkerLoRAManager, '_old_load_adapter'):
             _old_load_adapter = LRUCacheWorkerLoRAManager._load_adapter
             LRUCacheWorkerLoRAManager._load_adapter = patched_load_adapter
             LRUCacheWorkerLoRAManager._old_load_adapter = _old_load_adapter
-            if TokenizerGroup is not None:
-                TokenizerGroup._old_get_lora_tokenizer = TokenizerGroup.get_lora_tokenizer
-                TokenizerGroup.get_lora_tokenizer = patched_get_lora_tokenizer
+        if TokenizerGroup is not None and not hasattr(TokenizerGroup, '_old_get_lora_tokenizer'):
+            TokenizerGroup._old_get_lora_tokenizer = TokenizerGroup.get_lora_tokenizer
+            TokenizerGroup.get_lora_tokenizer = patched_get_lora_tokenizer

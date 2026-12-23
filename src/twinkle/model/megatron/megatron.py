@@ -34,10 +34,12 @@ from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, set_vision_tower_checkpointing,
                                 stage_checkpoint_args)
+from twinkle.model.megatron.lora_export import hf_export_kwargs, prune_frozen_sharded_entries
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
                                        global_loss_normalizer, plan_micro_batches_contiguous,
                                        sample_mean_micro_batch_scales, sequence_length, slice_loss_kwargs)
 from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
+from twinkle.model.state_dict_utils import merged_lora_adapters
 from twinkle.model.tasks import _generative_reranker_score, get_task_spec_obj
 from twinkle.patch import apply_patch
 from twinkle.patch.megatron_peft import peft_config_snapshot
@@ -2039,6 +2041,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         optim_sd_kwargs: Optional[dict] = None,
         save_optim: bool = True,
         save_rng: bool = True,
+        trainable_only: bool = False,
     ) -> dict:
         model_sd_kwargs = model_sd_kwargs or {}
         optim_sd_kwargs = optim_sd_kwargs or {}
@@ -2056,7 +2059,14 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # Model sharded state dict
         for i, m in enumerate(model):
             key = 'model' if len(model) == 1 else f'model{i}'
-            state_dict[key] = m.sharded_state_dict(**model_sd_kwargs)
+            model_sd = m.sharded_state_dict(**model_sd_kwargs)
+            if trainable_only:
+                pruned = prune_frozen_sharded_entries(model_sd)
+                if not pruned:
+                    raise RuntimeError('trainable_only checkpoint pruning removed all model state entries; '
+                                       'refusing to write an empty model shard')
+                model_sd = pruned
+            state_dict[key] = model_sd
 
         # Optimizer + scheduler
         if save_optim and optimizer is not None:
@@ -2129,6 +2139,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         rng_state = None if no_save_rng else self._get_rng_state()
         model = self.model
 
+        is_lora = getattr(optimizer_config, 'adapter_name', _default_adapter_name) != _default_adapter_name
         state_dict = self._generate_state_dict(
             model=model,
             optimizer=optimizer_config.optimizer,
@@ -2137,6 +2148,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             iteration=iteration,
             model_sd_kwargs={'metadata': sharded_sd_metadata},
             optim_sd_kwargs={'metadata': sharded_sd_metadata},
+            trainable_only=is_lora,
         )
 
         # thread_count is read at save time, so setting it post-construction is safe;
@@ -2234,6 +2246,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         optim_sd_kwargs = dict(metadata=sharded_sd_metadata, is_loading=True)
         model_sd_kwargs = dict(metadata=sharded_sd_metadata)
 
+        is_lora = adapter_name != _default_adapter_name
         sharded_state_dict = self._generate_state_dict(
             model=self.model,
             optimizer=optimizer,
@@ -2242,6 +2255,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             iteration=iteration,
             model_sd_kwargs=model_sd_kwargs,
             optim_sd_kwargs=optim_sd_kwargs,
+            trainable_only=is_lora,
         )
 
         # Load using fully-parallel strategy for speed.
@@ -2479,20 +2493,32 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
         return self._get_trainable_parameters(adapter_name)
 
-    def get_hf_state_dict(self, adapter_name: str = '') -> Generator[Tuple[str, torch.Tensor], None, None]:
+    def get_hf_state_dict(self,
+                          adapter_name: str = '',
+                          only_adapted_modules: bool = False) -> Generator[Tuple[str, torch.Tensor], None, None]:
         """Yield model weights in HuggingFace format, one by one (generator to avoid OOM).
 
         Preferred for weight synchronization to vLLM: converts Megatron->HF on the fly, avoids
         loading all weights into memory, and works with IPCWeightLoader's bucket transfer.
         """
         model = self.strategy.unwrap_model(self.model)
-        yield from self.strategy.bridge.export_weights(
+        bridge_export = self.strategy.bridge.export_weights
+        is_peft = any(isinstance(item, PeftModel) for item in model)
+        export_kwargs = hf_export_kwargs(
+            bridge_export,
+            self.optimizer_group,
+            self._get_default_group(),
+            only_adapted_modules,
+            model=model,
+            allow_skip_unsupported=only_adapted_modules or is_peft)
+        yield from bridge_export(
             model,
             target_device=None,  # Keep on current device for IPC transfer
             only_master_rank=False,  # All ranks participate in weight sync
             peft_format=bool(adapter_name),
             adapter_name=adapter_name if adapter_name else None,
             tqdm_desc='Weight sync: ',
+            **export_kwargs,
         )
 
     def _patch_adapter(self, adapter_name: str, config_or_dir: Union[PeftConfig, str, Dict[str, Any]], **kwargs):
@@ -2552,6 +2578,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         decision_spec = get_task_spec_obj('decision')
         for chunk in self.model:
             decision_spec.reactivate(chunk)
+        from mcore_bridge.utils import clear_frozen_quant_init_stash  # lazy: MindSpeed patch ordering
+        clear_frozen_quant_init_stash(self.model, logger=logger)
 
         # Create optimizer group for adapter
         self.optimizer_group[adapter_name] = self._construct_default_optimizer_group()
@@ -2664,13 +2692,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         @contextmanager
         def merge_lora():
-            for _model in self.strategy.unwrap_model(self.model):
-                if isinstance(_model, PeftModel):
-                    _model.merge_adapter()
-            yield
-            for _model in self.strategy.unwrap_model(self.model):
-                if isinstance(_model, PeftModel):
-                    _model.unmerge_adapter()
+            with merged_lora_adapters(self.strategy.unwrap_model(self.model)):
+                yield
 
         # A merged publication carries the policy and must fold the adapter in on EVERY call;
         # base_sync_done only separates base from adapter in the LoRA-only protocol.
@@ -2683,7 +2706,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 def weight_generator():
                     with merge_lora():
                         names = []
-                        for name, tensor in self.get_hf_state_dict(adapter_name=''):
+                        for name, tensor in self.get_hf_state_dict(adapter_name='', only_adapted_modules=True):
                             if name is None or tensor is None:
                                 continue
                             # Skip LoRA-specific weights for base model sync
@@ -2693,6 +2716,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                             names.append(name)
                             yield name, tensor
                         print_weight_example(names)
+                        logger.info('Merged LoRA sync exported %d tensors.', len(names))
 
             else:
 
@@ -2747,15 +2771,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         backend's paired EMA).
         """
         models = self.strategy.unwrap_model(self.model)
-        for _model in models:
-            if isinstance(_model, PeftModel):
-                _model.merge_adapter()
-        try:
+        with merged_lora_adapters(models):
             yield models
-        finally:
-            for _model in models:
-                if isinstance(_model, PeftModel):
-                    _model.unmerge_adapter()
 
     def _get_local_weight_generator(self):
         """Yield (name, local_param_data) for this rank's Megatron shard.

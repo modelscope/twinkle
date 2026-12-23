@@ -321,7 +321,7 @@ class CheckpointEngineManager(DeltaSessionMixin):
     # ── Sync ─────────────────────────────────────────────────────────────────
 
     @remote_function(collect='first', lazy_collect=False)
-    def sync_weights(self, merge_and_sync=True):
+    def sync_weights(self, merge_and_sync=True, skip_base_sync=False):
         """Push the model's current weights to every sampler replica, then advance the version.
 
         Args:
@@ -332,9 +332,13 @@ class CheckpointEngineManager(DeltaSessionMixin):
                 sampler. On subsequent calls, only the LoRA adapter weights are
                 synced incrementally.
                 Defaults to True.
+            skip_base_sync (bool, optional): Mark the base weights as already
+                present on the sampler, so the next ``merge_and_sync=False`` call
+                sends only the LoRA adapter.
         """
         with self._sync_lock, self._rpc_timeouts():
             self._merge_and_sync = merge_and_sync
+            self.base_sync_done = self.base_sync_done or skip_base_sync
             if self.sync_backend == 'delta_sharded':
                 # The delta session holds and releases generation itself (begin/publish).
                 self._sync_delta_weights(merge_and_sync)
