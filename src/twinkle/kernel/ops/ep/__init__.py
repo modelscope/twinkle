@@ -20,6 +20,37 @@ from twinkle import get_logger
 logger = get_logger()
 
 
+class _EmptyExpertsGradient(torch.autograd.Function):
+    """Return an empty experts output while producing zero grads for every trainable expert parameter.
+
+    When a rank's local experts receive no routed tokens, simply returning the empty input
+    leaves every expert parameter with ``grad is None``. FSDP2 then skips the expert
+    reduce-scatter on that rank while its EP-FSDP peers still issue it, deadlocking the
+    collective. Emitting full-shape zero grads keeps every member of the EP-FSDP group in
+    the collective and is mathematically the correct gradient for zero tokens.
+    """
+
+    @staticmethod
+    def forward(ctx, output, *params):
+        ctx.param_specs = [(tuple(p.shape), p.dtype, p.device) for p in params]
+        return output
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        param_grads = tuple(torch.zeros(shape, dtype=dtype, device=device) for shape, dtype, device in ctx.param_specs)
+        return (grad_output, ) + param_grads
+
+
+def preserve_empty_experts_grad(output: torch.Tensor, module: nn.Module) -> torch.Tensor:
+    """Keep trainable parameters on the autograd graph when ``output`` is empty."""
+    if not torch.is_grad_enabled():
+        return output
+    params = [p for p in module.parameters() if p.requires_grad]
+    if not params:
+        return output
+    return _EmptyExpertsGradient.apply(output, *params)
+
+
 class EpExpertsGmm(ABC):
     """Backend interface for batched EP experts compute via grouped matmul.
 
