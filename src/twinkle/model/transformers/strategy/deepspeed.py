@@ -16,6 +16,9 @@ from .base import TransformerStrategyBase
 
 _OFFLOAD_BUFFER = '_offload_buffer'
 
+#: Byte budget of one ZeRO-3 read scope during a weight publication.
+_READ_CHUNK_BYTES = 1 << 30
+
 
 def _is_zero_optimizer(obj) -> bool:
     """A ZeRO optimizer owns ``offload_states`` / ``reload_states``. A torch Adam does not."""
@@ -1021,6 +1024,11 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             yield
         finally:
             self._release_after_read(model, zero_params)
+
+    def read_chunk_bytes(self) -> Optional[int]:
+        # A read scope allocates the gathered form of every parameter it is handed before the first
+        # collective, so one scope over the whole model peaks at a full model copy.
+        return _READ_CHUNK_BYTES if self.is_zero_stage(3) else None
 
     def _gather_for_read(self, model, zero_params) -> None:
         """Drain in-flight gathers, then bring ``zero_params`` to the full gathered state.

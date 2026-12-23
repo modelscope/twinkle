@@ -50,6 +50,14 @@ def routed_expert_count(config) -> Optional[int]:
     return walk(config)
 
 
+def _revert_input(model, state_dict: 'Dict[str, torch.Tensor]') -> 'Dict[str, torch.Tensor]':
+    """The dict transformers' revert matches on: a PEFT wrapper's ``.base_layer.`` segment is dropped."""
+    from peft import PeftModel
+    if isinstance(model, PeftModel):
+        return {name.replace('.base_layer.', '.'): tensor for name, tensor in state_dict.items()}
+    return state_dict
+
+
 def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[str, torch.Tensor]':
     """Map transformers 5 runtime parameter names back to checkpoint keys.
 
@@ -64,7 +72,6 @@ def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[s
     into every LoRA-wrapped module; that segment is dropped so key-anchored rules still match.
     Callers strip the wrapper prefix afterwards with ``normalize_param_name``.
     """
-    from peft import PeftModel
     try:
         from transformers.core_model_loading import revert_weight_conversion
     except ImportError:
@@ -74,12 +81,75 @@ def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[s
     # A model without modules (a test double, a plain tensor bag) has no conversion rules to revert.
     if not hasattr(model, 'named_modules'):
         return state_dict
-    if isinstance(model, PeftModel):
-        state_dict = {name.replace('.base_layer.', '.'): tensor for name, tensor in state_dict.items()}
+    state_dict = _revert_input(model, state_dict)
     converted = state_dict if revert_weight_conversion is None else revert_weight_conversion(model, state_dict)
     # Publication walks these keys one collective at a time; transformers' reversion does not
     # promise a rank-invariant order, so fix it here for every sender.
     return dict(sorted(converted.items()))
+
+
+def revert_weight_chunks(model, state_dict: 'Dict[str, torch.Tensor]', max_bytes: int) -> 'List[Dict[str, Any]]':
+    """Split ``state_dict`` into chunks ``convert_weight_keys`` can revert one at a time.
+
+    transformers reverts a whole dict in one call, so reverting a publication in one go holds every
+    converted tensor until the stream ends -- and the fused-expert re-split copies its input, so that
+    is a model-sized buffer. Keys one reverse converter consumes together must stay in one chunk, so
+    the grouping comes from the model's own reverse conversions; when they cannot be read the dict
+    comes back as a single chunk, which is what an unchunked publication does today.
+    """
+    source = _revert_input(model, state_dict)
+    group_of = _revert_group_ids(model, list(source))
+    if group_of is None:
+        return [source]
+    groups: Dict[str, List[str]] = {}
+    for name in sorted(source):
+        groups.setdefault(group_of[name], []).append(name)
+    chunks, chunk, size = [], {}, 0
+    for names in groups.values():
+        group_bytes = sum(_tensor_bytes(source[name]) for name in names)
+        if chunk and size + group_bytes > max_bytes:
+            chunks.append(chunk)
+            chunk, size = {}, 0
+        chunk.update({name: source[name] for name in names})
+        size += group_bytes
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def _revert_group_ids(model, keys: List[str]) -> Optional[Dict[str, str]]:
+    """``key`` -> the group ``revert_weight_conversion`` converts it with; None when it cannot be derived.
+
+    Mirrors how that function builds its reverse conversions, so keys one converter consumes together
+    (a fused tensor re-assembled from several runtime ones) land in one group.
+    """
+    try:
+        from transformers.core_model_loading import WeightConverter, WeightRenaming, apply_converters, apply_renamings
+    except ImportError:
+        return None
+    conversions = getattr(model, '_weight_conversions', None)
+    if not conversions:
+        return None
+    try:
+        reversed_conversions = [conversion.reverse_transform() for conversion in conversions[::-1]]
+    except Exception:
+        # revert_weight_conversion builds the same list and fails there too; keep its failure.
+        return None
+    converters = [c for c in reversed_conversions if isinstance(c, WeightConverter)]
+    renamings = [c for c in reversed_conversions if isinstance(c, WeightRenaming)]
+    group_of = {}
+    for key in keys:
+        renamed, pattern = apply_converters(key, converters) if converters else (key, None)
+        group_of[key] = renamed if pattern is not None else apply_renamings(key, renamings)
+    return group_of
+
+
+def _tensor_bytes(tensor) -> int:
+    """Bytes a tensor occupies once gathered: ZeRO-3 keeps the real shape in ``ds_shape``."""
+    size = tensor.element_size()
+    for dim in _full_param_shape(tensor):
+        size *= dim
+    return size
 
 
 def is_flash_linear_attention_available() -> bool:
@@ -371,6 +441,23 @@ def get_llm_model(model, *, model_meta=None, inner_backbone: bool = True):
     return llm_model
 
 
+def _full_param_shape(param) -> tuple:
+    """The unpartitioned shape of a parameter.
+
+    DeepSpeed ZeRO-3 leaves an empty 1-D placeholder in a partitioned parameter and keeps the real
+    shape in ``ds_shape``, so ``param.shape`` there reports the placeholder, not the tensor.
+    """
+    ds_shape = getattr(param, 'ds_shape', None)
+    if ds_shape is not None:
+        return tuple(ds_shape)
+    return tuple(param.shape)
+
+
+def _is_zero3_partitioned(param) -> bool:
+    """True for a parameter ``deepspeed.zero.Init`` partitioned at load time (ZeRO-3 / ZeRO-3 offload)."""
+    return hasattr(param, 'ds_id') and hasattr(param, 'ds_shape')
+
+
 def ensure_input_embedding_vocab(model, tokenizer) -> None:
     """Widen a checkpoint's embedding to the tokenizer vocab, input plus vocab head.
 
@@ -386,10 +473,23 @@ def ensure_input_embedding_vocab(model, tokenizer) -> None:
         logger.warning(f'{type(emb).__name__} exposes no .weight; cannot widen it to the tokenizer vocab '
                        f'{len(tokenizer)}. A token id past the embedding rows fails at the first forward.')
         return
-    old_vocab = emb.weight.shape[0]
     new_vocab = len(tokenizer)
-    if new_vocab <= old_vocab:
+    emb_shape = _full_param_shape(emb.weight)
+    if len(emb_shape) == 2 and new_vocab <= emb_shape[0]:
         return
+    if _is_zero3_partitioned(emb.weight):
+        # Widening replaces the parameter, and a partitioned parameter cannot be replaced from here:
+        # the replacement would have to be partitioned again, which needs the DeepSpeed config.
+        raise RuntimeError(
+            f'cannot widen the input embedding from {emb_shape[0] if emb_shape else None} to the tokenizer vocab '
+            f'{new_vocab}: the embedding weight is a DeepSpeed ZeRO-3 partitioned parameter (placeholder shape '
+            f'{tuple(emb.weight.shape)}, real shape {emb_shape}). Widen the checkpoint embedding before ZeRO-3 '
+            'partitions it, or run without ZeRO-3 (zero3 / zero3_offload).')
+    if len(emb_shape) != 2:
+        raise RuntimeError(f'cannot widen the input embedding to the tokenizer vocab {new_vocab}: '
+                           f'{type(emb).__name__}.weight has shape {tuple(emb.weight.shape)}, '
+                           'which is not a 2-D vocabulary matrix.')
+    old_vocab = emb_shape[0]
     import torch
     from torch import nn
     head = model.get_output_embeddings()

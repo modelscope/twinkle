@@ -380,6 +380,10 @@ class TransformerStrategyBase(ABC):
         """
         return nullcontext()
 
+    def read_chunk_bytes(self) -> int | None:
+        """Byte budget of one read scope; None reads a whole publication in a single scope."""
+        return None
+
     def readout_forward(self, model, inputs):
         """Run the wrapped ``model`` on ``inputs`` for a forward whose outputs are only read,
         letting the strategy undo training-only wrapper behavior. The default is the plain call."""

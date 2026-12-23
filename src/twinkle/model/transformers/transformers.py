@@ -61,8 +61,8 @@ from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.storage import Storage, is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
-from twinkle.utils.transformers_utils import (convert_weight_keys, ensure_input_embedding_vocab,
-                                              filter_from_config_kwargs, unwrap_tokenizer)
+from twinkle.utils.transformers_utils import (_full_param_shape, convert_weight_keys, ensure_input_embedding_vocab,
+                                              filter_from_config_kwargs, revert_weight_chunks, unwrap_tokenizer)
 
 logger = get_logger()
 
@@ -596,9 +596,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             vocab_size = ((len(tokenizer) + 127) // 128) * 128
             # Grow only, never shrink: a base embedding can be wider than the aligned tokenizer length
             # (Qwen3 ships 151936 rows for 151669 tokens) and the sampler engine expects every row.
+            # Under ZeRO-3 the weight is a placeholder, so its real row count comes from ``ds_shape``.
             weight = getattr(self.model.get_input_embeddings(), 'weight', None)
             if weight is not None:
-                vocab_size = max(vocab_size, weight.shape[0])
+                vocab_size = max(vocab_size, _full_param_shape(weight)[0])
             self.model.resize_token_embeddings(vocab_size)
 
     def _ensure_input_embedding_vocab(self) -> None:
@@ -3717,38 +3718,58 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             from torch.distributed.tensor import DTensor
             if isinstance(tensor, DTensor):
                 tensor = tensor.to(Torch.get_device(None), non_blocking=True)
-            return Torch.to_local_tensor(tensor)
+            # A keep_vars state dict hands over the live parameters; publish them detached, as state_dict() does.
+            return Torch.to_local_tensor(tensor).detach()
 
         def _local_tied_names() -> set:
             return _tied_duplicate_names(getattr(self, 'hf_config', None), model)
 
-        # ZeRO-3 shards would read empty: params_for_read gathers for the whole generator stream.
+        # ZeRO-3 shards would read empty: params_for_read gathers what the publication reads.
         # Pass the PREPARED model (the strategy resolves the engine by walking .module).
+        lora_only = bool(adapter_name) and base_sync_done and not merge_and_sync
+        published = None
+        if lora_only:
+            # The read scope is what this publication reads, not a name guess: peft filters the
+            # state dict it is handed and returns those entries, so handing it the live parameters
+            # makes the published entries the parameter objects themselves. They are read after
+            # params_for_read gathered them, so this one call serves both the scope and the export.
+            from peft.utils import get_peft_model_state_dict
+            published = get_peft_model_state_dict(
+                model, state_dict=model.state_dict(keep_vars=True), adapter_name=adapter_name)
+            if not published:
+                raise ValueError(f'peft returned no adapter state for {adapter_name!r}; a LoRA-only weight sync '
+                                 'would publish nothing.')
+            live = {id(param): param for _, param in model.named_parameters()}
+            read_params = list({id(value): live[id(value)]
+                                for value in published.values() if id(value) in live}.values())
+        else:
+            read_params = list(model.parameters())
+
         def weight_generator():
-            with self.strategy.params_for_read(self.model, list(model.parameters())):
-                _tied_duplicates = _local_tied_names()
+            _tied_duplicates = _local_tied_names()
 
-                def _publish(state_dict):
-                    # The one key-shaping exit for every full-model publication: runtime names go back to
-                    # checkpoint keys, adapter and duplicate tied tensors are dropped, PEFT segments stripped.
-                    names = []
-                    for name, tensor in convert_weight_keys(state_dict, model).items():
-                        if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
-                            continue
-                        tensor = _checkpoint_tensor(tensor)
-                        name = normalize_param_name(name, keep_base_layer=False)
-                        if not merge_and_sync:
-                            # With enable_lora, name the frozen original of a LoRA-wrapped module the
-                            # way vLLM addresses it; a merged or plain base gets canonical names.
-                            name = add_base_layer_suffix(name, model_keys)
-                        names.append(name)
-                        yield name, tensor
-                    print_weight_example(names)
+            def _publish(state_dict):
+                # The one key-shaping exit for every full-model publication: runtime names go back to
+                # checkpoint keys, adapter and duplicate tied tensors are dropped, PEFT segments stripped.
+                names = []
+                for name, tensor in convert_weight_keys(state_dict, model).items():
+                    if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
+                        continue
+                    tensor = _checkpoint_tensor(tensor)
+                    name = normalize_param_name(name, keep_base_layer=False)
+                    if not merge_and_sync:
+                        # With enable_lora, name the frozen original of a LoRA-wrapped module the
+                        # way vLLM addresses it; a merged or plain base gets canonical names.
+                        name = add_base_layer_suffix(name, model_keys)
+                    names.append(name)
+                    yield name, tensor
+                print_weight_example(names)
 
-                # A merged publication must fold the adapter in on EVERY call; base_sync_done only
-                # distinguishes base from adapter in the LoRA-only protocol.
-                merged_peft = merge_and_sync and isinstance(model, PeftModel)
-                if adapter_name and (base_sync_done or merged_peft):
+            # A merged publication must fold the adapter in on EVERY call; base_sync_done only
+            # distinguishes base from adapter in the LoRA-only protocol.
+            merged_peft = merge_and_sync and isinstance(model, PeftModel)
+            if adapter_name and (base_sync_done or merged_peft):
+                with self.strategy.params_for_read(self.model, read_params):
                     if merge_and_sync:
                         # LoRA training + full-model sync: merge, then publish the merged base.
                         def buckets():
@@ -3767,15 +3788,19 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
                         yield from buckets()
                     else:
-                        # LoRA-only mode: send only adapter weights.
-                        # Use PEFT's get_peft_model_state_dict for clean LoRA extraction
-                        from peft.utils import get_peft_model_state_dict
-                        lora_state_dict = get_peft_model_state_dict(model, adapter_name=adapter_name)
-
+                        # LoRA-only mode: send only adapter weights. ``published`` was resolved before
+                        # the read scope, so its entries are the parameters that scope gathered.
                         def buckets():
                             names = []
-                            for name, tensor in lora_state_dict.items():
+                            for name, tensor in published.items():
                                 tensor = _checkpoint_tensor(tensor)
+                                if tensor.numel() == 0:
+                                    # An entry peft built instead of taking from the state dict lies
+                                    # outside the read scope, so it is still a shard placeholder.
+                                    raise RuntimeError(
+                                        f'{name} was published empty: it is outside the read scope this '
+                                        'publication gathered, so it is still a shard placeholder. Sync the '
+                                        'base once with merge_and_sync instead.')
                                 name = normalize_param_name(name, keep_base_layer=True)
                                 names.append(name)
                                 yield name, tensor
@@ -3783,10 +3808,19 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
                         yield from buckets()
 
-                else:
-                    # Base sync of a model without a merged adapter (full-parameter training, or
-                    # enable_lora): the bare base goes through the same publication as a merged one.
+            else:
+                # Base sync of a model without a merged adapter (full-parameter training, or
+                # enable_lora): the bare base goes through the same publication as a merged one.
+                chunk_bytes = self.strategy.read_chunk_bytes()
+                if not chunk_bytes:
                     yield from _publish(model.state_dict())
+                else:
+                    # keep_vars hands over the parameters themselves, so one scope gathers exactly
+                    # what its chunk publishes and the rest stays partitioned.
+                    state_dict = model.state_dict(keep_vars=True)
+                    for chunk in revert_weight_chunks(model, state_dict, chunk_bytes):
+                        with self.strategy.params_for_read(self.model, list(chunk.values())):
+                            yield from _publish(chunk)
 
         return weight_generator()
 

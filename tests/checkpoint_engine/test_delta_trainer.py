@@ -234,6 +234,9 @@ class _Strategy:
     def params_for_read(self, model, params):
         return nullcontext()
 
+    def read_chunk_bytes(self):
+        return None
+
 
 def test_full_sync_baseline_also_stages_cpu_offloaded_dtensor(monkeypatch):
     from twinkle.model.transformers.transformers import TransformersModel
