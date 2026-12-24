@@ -359,6 +359,30 @@ class WriteLease:
         #: a failure only this rank saw (e.g. rank 0's own file writes), carried into the seal so that every rank
         #: still reaches the seal's exchanges and raises there, instead of the others waiting on this one
         self._error: Optional[BaseException] = None
+        #: handed to commit() or to the model's deferred seal; a save that fails before that drops this rank's
+        #: staging copy when it leaves the ``with lease:`` block
+        self.handed_off = False
+
+    def __enter__(self) -> 'WriteLease':
+        """``with lease:`` scopes one save: a failure before the lease is handed off aborts it (see
+        :meth:`abort`)."""
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        if exc is not None and not self.handed_off:
+            self.abort()
+        return False
+
+    def run(self, write: Callable, *args, **kwargs) -> None:
+        """Run one of this rank's file writes; its failure is recorded for the seal to raise on every rank.
+
+        The write's own failure must not stop this rank: its peers would wait in the seal's collective until the
+        process-group timeout. The seal raises it (:meth:`fail`).
+        """
+        try:
+            write(*args, **kwargs)
+        except BaseException as e:  # noqa: BLE001 -- carried into the seal
+            self.fail(e)
 
     def fail(self, error: BaseException) -> None:
         """Record a rank-local failure: this rank uploads nothing more, and the seal raises it on every rank.
@@ -445,6 +469,7 @@ class WriteLease:
         Locally, and for a ``'sync'`` remote storage, that is :meth:`flush_and_seal` right here; under
         ``upload_mode='background'`` the storage's :class:`UploadQueue` takes it over.
         """
+        self.handed_off = True
         self.storage.commit_lease(self)
 
     def flush_and_seal(self) -> None:

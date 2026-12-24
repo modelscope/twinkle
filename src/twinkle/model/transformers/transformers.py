@@ -35,7 +35,7 @@ from twinkle.data_format import InputFeature, ModelOutput, SampleResponse, Sampl
 from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
-from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, rotate_checkpoints, set_vision_tower_checkpointing,
+from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, set_vision_tower_checkpointing,
                                 stage_checkpoint_args, write_task_head_checkpoint)
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, global_loss_normalizer,
                                        merge_micro_batch_outputs, plan_micro_batches, sample_mean_micro_batch_scales,
@@ -59,7 +59,7 @@ from twinkle.utils import (construct_class, get_logger, prepare_replayed_selecti
                            replayed_selective_log_softmax, selective_log_softmax, torch_util)
 from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
-from twinkle.utils.storage import Storage, is_remote_url, to_local, write_dir
+from twinkle.utils.storage import is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import (_full_param_shape, convert_weight_keys, ensure_input_embedding_vocab,
                                               filter_from_config_kwargs, revert_weight_chunks, unwrap_tokenizer)
@@ -2842,22 +2842,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             name = f'checkpoint-step-{optimizer_config.cur_step}'
         if output_dir is None:
             output_dir = 'output'
-        checkpoint_dir = os.path.join(output_dir, name)
         if optimizer_config.cur_step % interval != 0:
             return
         if kwargs.get('save_optimizer', False):
             self._validate_training_state_save(adapter_name)
-        # A local destination leases checkpoint_dir itself (the existing I/O runs in
-        # place); a remote one stages locally and flushes into the object store.
-        self._join_saves_to(checkpoint_dir)
-        lease = Storage.from_url(checkpoint_dir).write_lease(
-            checkpoint_dir, markers=('trainer_state.json', ) if kwargs.get('save_optimizer', False) else ())
-        lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
+        lease = self._open_checkpoint(
+            output_dir,
+            name,
+            markers=('trainer_state.json', ) if kwargs.get('save_optimizer', False) else (),
+            save_total_limit=save_total_limit)
         checkpoint_dir = lease.path
-        # Until the lease is handed to commit / the deferred seal, a failure must drop its staging
-        # (and owner lock) instead of leaving it until the process exits.
-        handed_off = False
-        try:
+        with lease:
             if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
                 # Initial adapter snapshots precede the first forward. Materialize on every
                 # rank before state-dict collectives: non-source ranks still hold meta tensors.
@@ -2914,7 +2909,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     # waits forever. should_save_on_this_rank() still keeps the file writes on rank 0.
                     dist_cfg = getattr(model.config, 'distributed_config', None)
                     needs_all_ranks = dist_cfg is not None and (getattr(dist_cfg, 'tp_size', 1) > 1
-                                                or getattr(dist_cfg, 'fsdp_size', 1) > 1)
+                                                                or getattr(dist_cfg, 'fsdp_size', 1) > 1)
                     if not is_master and not needs_all_ranks:
                         return
                     model.save_pretrained(
@@ -2939,21 +2934,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     lease.flush_files()
 
                 self.submit_async_write(_write_tail)
-                handed_off = True
                 self._defer_lease_seal(lease)
             else:
-                try:
-                    _write_checkpoint()  # rank-0 file I/O after every collective
-                except BaseException as e:  # noqa: BLE001 -- raised on every rank by the seal
-                    lease.fail(e)
-                handed_off = True  # commit aborts the lease itself on failure
+                lease.run(_write_checkpoint)  # rank-0 file I/O after every collective
                 lease.commit()
-        except BaseException:
-            if not handed_off:
-                # Rank-local: other ranks may already have uploaded, so the old checkpoint is put back only where
-                # that is known not to be the case (a single process; see WriteLease.abort).
-                lease.abort()
-            raise
         return lease.target
 
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:

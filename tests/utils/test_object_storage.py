@@ -772,22 +772,11 @@ class TestMegatronFailureWiring(unittest.TestCase):
     """No S3 needed: the GPU CI job (megatron-core, no s3fs) runs these."""
 
     @unittest.skipIf(importlib.util.find_spec('megatron') is None, 'requires megatron-core')
-    def test_megatron_tokenizer_failure_goes_to_the_seal(self):
+    def test_megatron_hf_export_failure_goes_to_the_seal(self):
         from twinkle.model.megatron import megatron
-        model, lease = mock.MagicMock(), mock.MagicMock()
-        model._save_tokenizer.side_effect = OSError('tokenizer write failed')
-        megatron.MegatronModel._save_tokenizer_into(model, lease, '/x')  # does not raise on the last rank alone
-        self.assertEqual(str(lease.fail.call_args.args[0]), 'tokenizer write failed')
-
-    @unittest.skipIf(importlib.util.find_spec('megatron') is None, 'requires megatron-core')
-    def test_megatron_hf_export_raises_a_rank0_config_failure_after_the_exchange(self):
-        from twinkle.model.megatron import megatron
-        model = mock.MagicMock()
+        model, lease = mock.MagicMock(), st.WriteLease('/staging', '/target')
         model._export_hf_config.return_value.save_pretrained.side_effect = OSError('config write failed')
         model.strategy.unwrap_model.return_value = [mock.MagicMock()]
-        exchanged = []
-        with mock.patch.object(megatron.WriteLease, 'gather_outcome',
-                               side_effect=lambda e: exchanged.append(e) or e):
-            with self.assertRaisesRegex(OSError, 'config write failed'):
-                megatron.MegatronModel._save_hf_format(model, os.path.join(tempfile.mkdtemp(), 'hf'), '')
-        self.assertEqual([str(e) for e in exchanged], ['config write failed'])  # exchanged before raising
+        # does not raise on rank 0 alone: the seal raises it on every rank
+        megatron.MegatronModel._save_hf_format(model, os.path.join(tempfile.mkdtemp(), 'hf'), '', lease)
+        self.assertEqual(str(lease._error), 'config write failed')

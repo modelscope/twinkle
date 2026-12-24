@@ -102,7 +102,6 @@ def set_vision_tower_checkpointing(tower: Any,
 
 #: A checkpoint is resumable when any of these markers lands (trainer_state.json, the HF-format
 
-
 #: The family twinkle's and ms-swift's own saves belong to: exactly ``checkpoint-<step>``, ``checkpoint-step-<step>``
 #: and ``checkpoint-final`` (user-named dirs such as ``checkpoint-best-50`` are never part of it).
 _DEFAULT_FAMILY = re.compile(r'checkpoint-(?:step-)?\d+|checkpoint-final')
@@ -432,8 +431,21 @@ class TrainableModel(ABC):
         """Join and seal every in-flight save (all ranks); backends with more async channels extend it."""
         self._join_async_save()
 
+    def _open_checkpoint(self, output_dir: str, name: str, *, markers=(), save_total_limit=None) -> WriteLease:
+        """The lease a save writes into: the checkpoint directory itself locally, a staging copy remotely.
+
+        An earlier save of the same name that is still in flight is finished first, and the lease rotates the
+        checkpoint family once the save is sealed.
+        """
+        checkpoint_dir = os.path.join(output_dir, name)
+        self._join_saves_to(checkpoint_dir)
+        lease = Storage.from_url(checkpoint_dir).write_lease(checkpoint_dir, markers=markers)
+        lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
+        return lease
+
     def _defer_lease_seal(self, lease: WriteLease) -> None:
-        """Queue an async save's lease for the next join's seal."""
+        """Queue an async save's lease for the next join's seal; from here the save is written."""
+        lease.handed_off = True
         if self._pending_write_leases is None:
             self._pending_write_leases = []
         self._pending_write_leases.append(lease)

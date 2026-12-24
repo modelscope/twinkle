@@ -853,6 +853,26 @@ def _resave_on_rank(rank, port, env, url, result):
         dist.destroy_process_group()
 
 
+class TestLeaseBlock(unittest.TestCase):
+    """``with lease:`` scopes one save: a failure before the lease is handed off aborts it, a handed-off
+    one is left to the seal that raises on every rank."""
+
+    def test_a_failure_before_commit_aborts_the_lease(self):
+        lease = st.WriteLease('/staging', '/target')
+        with mock.patch.object(lease, 'abort') as abort, self.assertRaises(OSError):
+            with lease:
+                raise OSError('disk full')
+        abort.assert_called_once_with()
+
+    def test_a_handed_off_lease_is_left_to_its_seal(self):
+        lease = st.WriteLease('/staging', '/target')
+        lease.handed_off = True  # committed, or queued for a deferred seal
+        with mock.patch.object(lease, 'abort') as abort, self.assertRaises(OSError):
+            with lease:
+                raise OSError('disk full')
+        abort.assert_not_called()
+
+
 @unittest.skipIf(_Moto is None, 'requires s3fs and moto[server]')
 class TestRankLocalFailure(unittest.TestCase):
 
