@@ -260,6 +260,8 @@ class _PoolView:
 
         ``dead`` (a RayActorError) also removes it from the registry pool: a dead replica never
         comes back. A draining replica stays -- its removal is the remove_workers flow's to make.
+        The registry call runs outside the lock: it is a ray call, and holding the lock across it
+        blocks every other pool operation until it returns.
         """
         with self.lock:
             self.members.pop(worker_id, None)
@@ -267,10 +269,13 @@ class _PoolView:
                 self.bindings.pop(key)
             if self.key is not None:
                 self.refreshed = 0.0
-                if dead:
-                    from ._ray import RayHelper
+        if dead and self.key is not None:
+            from ._ray import RayHelper
 
-                    RayHelper.pool_remove(self.key, [worker_id])
+            RayHelper.pool_remove(self.key, [worker_id])
+            # A refresh that ran meanwhile may have read the replica back; the next one must not.
+            with self.lock:
+                self.refreshed = 0.0
 
     def assign(self, count: int, sticky_value=None) -> List[Tuple[str, Any, List[int]]]:
         """Split ``count`` requests over members: the sticky owner if bound, else least loaded first."""
@@ -428,8 +433,6 @@ class _ContinuousCall:
     def _on_part(self, worker_id, part, value, exc):
         self.view.release(worker_id, len(part))
         if exc is not None and _is_retryable(exc):
-            import ray
-
             # Check-and-increment under one lock: concurrent failure callbacks must not both
             # read the pre-increment count and slip past the retry cap together.
             with self.lock:
@@ -439,15 +442,13 @@ class _ContinuousCall:
                     self.retries += 1
                     retry = True
             if retry:
+                # This runs as a future callback, the thread that also delivers this process's ray
+                # replies: a ray call that waits here, or a lock held across one, stops every later ray
+                # call in the process until it times out. Evict and resubmit on a worker thread.
                 try:
-                    self.view.evict(worker_id, dead=isinstance(exc, ray.exceptions.RayActorError))
-                    _retry_executor().submit(self._submit, part, True)
+                    _retry_executor().submit(self._replace, worker_id, part, exc)
                 except BaseException as bookkeeping_exc:  # noqa
-                    # Eviction/resubmission bookkeeping must never leave the caller's Future unresolved:
-                    # a registry timeout here would otherwise swallow the replica error and hang the caller.
-                    logger.error(f'{self.func_name}: retry bookkeeping failed '
-                                 f'({type(bookkeeping_exc).__name__}: {bookkeeping_exc}); failing the call')
-                    self._fail(exc)
+                    self._bookkeeping_failed(exc, bookkeeping_exc)
                 return
         if exc is not None:
             self._fail(exc)
@@ -474,6 +475,23 @@ class _ContinuousCall:
             self.pending -= 1
             if self.pending == 0 and not self.future.done():
                 self.future.set_result(self.results[0] if self.batch_len is None else self.results)
+
+    def _replace(self, worker_id, part, exc) -> None:
+        """Forget the replica that failed ``part``, then resubmit ``part`` elsewhere."""
+        import ray
+
+        try:
+            self.view.evict(worker_id, dead=isinstance(exc, ray.exceptions.RayActorError))
+            self._submit(part, True)
+        except BaseException as bookkeeping_exc:  # noqa
+            self._bookkeeping_failed(exc, bookkeeping_exc)
+
+    def _bookkeeping_failed(self, exc, bookkeeping_exc) -> None:
+        # Eviction/resubmission bookkeeping must never leave the caller's Future unresolved: a registry
+        # timeout here would otherwise swallow the replica error and hang the caller.
+        logger.error(f'{self.func_name}: retry bookkeeping failed '
+                     f'({type(bookkeeping_exc).__name__}: {bookkeeping_exc}); failing the call')
+        self._fail(exc)
 
     def _fail(self, exc):
         with self.lock:
