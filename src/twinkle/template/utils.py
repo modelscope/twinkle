@@ -444,6 +444,60 @@ def _assistant_content_cut(original, render_kwargs, messages, index, start, end)
     return cut
 
 
+def _decode_tokens(tokenizer: 'PreTrainedTokenizer', token_ids: List[int]) -> str:
+    params = inspect.signature(tokenizer.decode).parameters
+    decode_kwargs: Dict[str, Any] = {}
+    if 'skip_special_tokens' in params:
+        decode_kwargs['skip_special_tokens'] = False
+    if 'clean_up_tokenization_spaces' in params:
+        decode_kwargs['clean_up_tokenization_spaces'] = False
+    return tokenizer.decode(token_ids, **decode_kwargs)
+
+
+def _resolve_prefix_length(
+    tokenizer: Optional['PreTrainedTokenizer'],
+    full_ids: List[int],
+    partial_ids: List[int],
+    *,
+    is_start: bool,
+) -> Optional[int]:
+    """Return the token index in ``full_ids`` aligned with the end of ``partial_ids``.
+
+    Returns ``len(partial_ids)`` on an exact token prefix match. When tokenization merges across
+    the boundary (e.g. ``<think>\\n`` + ``\\n</think>`` merging ``\\n`` into ``\\n\\n``), verifies
+    decoded text-prefix equivalence from the divergence point and returns the aligned boundary.
+    Returns ``None`` when ``partial_ids`` is not a prefix of ``full_ids`` even in decoded text.
+    """
+    if full_ids[:len(partial_ids)] == partial_ids:
+        return len(partial_ids)
+    if tokenizer is None or not callable(getattr(tokenizer, 'decode', None)):
+        return None
+    lcp = 0
+    limit = min(len(full_ids), len(partial_ids))
+    while lcp < limit and full_ids[lcp] == partial_ids[lcp]:
+        lcp += 1
+    if lcp == len(full_ids):
+        return None
+    # Anchor with one preceding token so stateful decoders (e.g. SentencePiece) keep identical
+    # whitespace handling on both slices.
+    anchor = max(0, lcp - 1)
+    anchor_text = _decode_tokens(tokenizer, partial_ids[anchor:lcp]) if anchor < lcp else ''
+    partial_tail = _decode_tokens(tokenizer, partial_ids[anchor:])
+    if len(partial_tail) <= len(anchor_text):
+        return None
+    for end in range(lcp + 1, len(full_ids) + 1):
+        full_span = _decode_tokens(tokenizer, full_ids[anchor:end])
+        if full_span.startswith(partial_tail):
+            # A straddling token belongs to neither side (matches fast-path offset_mapping):
+            # skip past it for a span start, stop before it for a span end.
+            if len(full_span) > len(partial_tail):
+                return end if is_start else end - 1
+            return end
+        if not (partial_tail.startswith(full_span) or full_span.endswith('\ufffd')):
+            return None
+    return None
+
+
 class TokenizeByRound:
     """Tokenize by encoding messages round-by-round, deriving boundaries from consecutive encode
     results; assistant prefixes are excluded from labels via add_generation_prompt=True.
@@ -515,9 +569,10 @@ class TokenizeByRound:
             partial_trajectory['messages'] = list(prefix)
             partial_ids = _coerce_ids_to_list(
                 encode_func(partial_trajectory, add_generation_prompt=add_generation_prompt, **kwargs)['input_ids'])
-            if full_ids[:len(partial_ids)] != partial_ids:
+            boundary = _resolve_prefix_length(tokenizer, full_ids, partial_ids, is_start=add_generation_prompt)
+            if boundary is None:
                 raise ValueError('Chat template is not prefix-stable and cannot provide safe assistant boundaries')
-            return len(partial_ids)
+            return boundary
 
         for i, msg in enumerate(messages):
             if msg['role'] != 'assistant':

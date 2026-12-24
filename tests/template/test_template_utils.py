@@ -294,3 +294,255 @@ class TestTokenizeByRoundLabels:
         full_ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(
             None, _round_encode_func, trajectory, add_generation_prompt=True)
         assert full_ids == _round_encode_func(trajectory)['input_ids']
+
+
+_QWEN35_THINKING_TEMPLATE = (
+    "{% for m in messages %}"
+    "{% if m['role'] == 'assistant' %}"
+    "<|im_start|>assistant\n<think>\n{{ m.get('reasoning_content', '') }}\n</think>\n\n{{ m['content'] }}<|im_end|>\n"
+    "{% else %}"
+    "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+    "{% endif %}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}<|im_start|>assistant\n<think>\n{% endif %}"
+)
+
+
+class _BpeMergeTokenizer:
+    """Minimal fast tokenizer stand-in that merges '\\n\\n' into a single token (271),
+    reproducing Qwen3.5's '<think>\\n' (198) vs '<think>\\n\\n</think>' (271) boundary merge."""
+
+    is_fast = True
+    chat_template = _QWEN35_THINKING_TEMPLATE
+    special_tokens_map: dict = {}
+
+    _MULTI_TOKENS = (
+        ('<|im_start|>', 248000),
+        ('<|im_end|>', 248001),
+        ('<|image_pad|>', 248002),
+        ('<think>', 248068),
+        ('</think>', 248069),
+        ('\n\n', 271),
+        ('\n', 198),
+    )
+    _SPECIAL_IDS = frozenset({248000, 248001, 248002, 248068, 248069})
+    _ID_TO_STR = {tok_id: text for text, tok_id in _MULTI_TOKENS}
+
+    def get_chat_template(self, chat_template=None, tools=None):
+        return self.chat_template
+
+    def apply_chat_template(self, messages, add_generation_prompt=False, **kwargs):
+        import jinja2
+        return jinja2.Template(self.chat_template).render(
+            messages=messages, add_generation_prompt=add_generation_prompt)
+
+    def __call__(self, text, add_special_tokens=False, return_offsets_mapping=False):
+        ids = []
+        offsets = []
+        i = 0
+        while i < len(text):
+            matched = False
+            for piece, tok_id in self._MULTI_TOKENS:
+                if text.startswith(piece, i):
+                    ids.append(tok_id)
+                    offsets.append((i, i + len(piece)))
+                    i += len(piece)
+                    matched = True
+                    break
+            if not matched:
+                ids.append(ord(text[i]))
+                offsets.append((i, i + 1))
+                i += 1
+        result = {'input_ids': ids}
+        if return_offsets_mapping:
+            result['offset_mapping'] = offsets
+        return result
+
+    def decode(self, token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=None):
+        parts = []
+        for tok_id in token_ids:
+            if skip_special_tokens and tok_id in self._SPECIAL_IDS:
+                continue
+            parts.append(self._ID_TO_STR.get(tok_id, chr(tok_id)))
+        return ''.join(parts)
+
+
+def _expand_image_pads(ids, repeat=4):
+    expanded = []
+    for tok_id in ids:
+        if tok_id == 248002:
+            expanded.extend([248002] * repeat)
+        else:
+            expanded.append(tok_id)
+    return expanded
+
+
+class TestTokenizeByRoundBpeBoundaryMerge:
+
+    def test_qwen35_multimodal_empty_thinking_boundary_merge(self):
+        tok = _BpeMergeTokenizer()
+
+        def encode_vlm(trajectory, add_generation_prompt=False, **kwargs):
+            text = tok.apply_chat_template(trajectory['messages'], add_generation_prompt=add_generation_prompt)
+            return {'input_ids': _expand_image_pads(tok(text)['input_ids'], repeat=4)}
+
+        trajectory = {
+            'messages': [
+                {'role': 'user', 'content': '<|image_pad|>describe'},
+                {'role': 'assistant', 'content': 'a cat'},
+            ]
+        }
+        full_ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(tok, encode_vlm, trajectory)
+        assert full_ids.count(248002) == 4
+        # Straddling '\n\n' (271) after '<think>' (248068) must be excluded; training starts at '</think>' (248069).
+        think_idx = full_ids.index(248068)
+        assert full_ids[think_idx + 1] == 271
+        assert full_ids[think_idx + 2] == 248069
+        assert labels[think_idx] == -100
+        assert labels[think_idx + 1] == -100
+        trained = [full_ids[i] for i, label in enumerate(labels) if label != -100]
+        assert tok.decode(trained) == '</think>\n\na cat<|im_end|>\n'
+
+    def test_qwen35_multiturn_multimodal_boundary_merges(self):
+        tok = _BpeMergeTokenizer()
+
+        def encode_vlm(trajectory, add_generation_prompt=False, **kwargs):
+            text = tok.apply_chat_template(trajectory['messages'], add_generation_prompt=add_generation_prompt)
+            return {'input_ids': _expand_image_pads(tok(text)['input_ids'], repeat=3)}
+
+        trajectory = {
+            'messages': [
+                {'role': 'user', 'content': '<|image_pad|>q1'},
+                {'role': 'assistant', 'content': 'a1'},
+                {'role': 'user', 'content': 'q2'},
+                {'role': 'assistant', 'content': 'a2'},
+            ]
+        }
+        full_ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(tok, encode_vlm, trajectory)
+        trained = [full_ids[i] for i, label in enumerate(labels) if label != -100]
+        assert tok.decode(trained) == '</think>\n\na1<|im_end|>\n</think>\n\na2<|im_end|>\n'
+
+    def test_round_fallback_matches_fast_path_on_straddling_token(self):
+        tok = _BpeMergeTokenizer()
+        trajectory = {
+            'messages': [
+                {'role': 'user', 'content': 'hi'},
+                {'role': 'assistant', 'content': 'ok'},
+            ]
+        }
+
+        def encode_text(traj, add_generation_prompt=False, **kwargs):
+            text = tok.apply_chat_template(traj['messages'], add_generation_prompt=add_generation_prompt)
+            return {'input_ids': tok(text)['input_ids']}
+
+        fast_ids, fast_labels, _ = TokenizeByRound.tokenize_with_assistant_labels(tok, encode_text, trajectory)
+        # Force the round-by-round fallback by disabling is_fast while keeping decode.
+        tok.is_fast = False
+        round_ids, round_labels, _ = TokenizeByRound.tokenize_with_assistant_labels(tok, encode_text, trajectory)
+        assert round_ids == fast_ids
+        assert round_labels == fast_labels
+
+    def test_end_boundary_straddling_token_is_excluded(self):
+        tok = _BpeMergeTokenizer()
+        tok.is_fast = False
+
+        def encode_merging_end(trajectory, add_generation_prompt=False, **kwargs):
+            parts = []
+            for msg in trajectory['messages']:
+                if msg['role'] == 'assistant':
+                    parts.append('<|im_start|>assistant\n' + msg['content'] + '\n')
+                else:
+                    parts.append(msg['content'])
+            if add_generation_prompt:
+                parts.append('<|im_start|>assistant\n')
+            return {'input_ids': tok(''.join(parts))['input_ids']}
+
+        # Assistant turn ends with '\n' and next user turn starts with '\n' -> merged into 271 ('\n\n').
+        trajectory = {
+            'messages': [
+                {'role': 'user', 'content': 'Q'},
+                {'role': 'assistant', 'content': 'A'},
+                {'role': 'user', 'content': '\nQ2'},
+            ]
+        }
+        full_ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(tok, encode_merging_end, trajectory)
+        assert 271 in full_ids
+        assert labels[full_ids.index(271)] == -100
+        trained = [full_ids[i] for i, label in enumerate(labels) if label != -100]
+        assert tok.decode(trained) == 'A'
+
+    def test_exact_multi_token_resegmentation_without_straddling(self):
+        class _PairMergeTok:
+            _VOCAB = {1000: 'ab'}
+
+            def decode(self, token_ids, skip_special_tokens=False, clean_up_tokenization_spaces=None):
+                return ''.join(self._VOCAB.get(t, chr(t)) for t in token_ids)
+
+        def encode_reseg(trajectory, add_generation_prompt=False, **kwargs):
+            if add_generation_prompt:
+                return {'input_ids': [ord('U'), ord('a'), ord('b')]}
+            if len(trajectory['messages']) == 2:
+                return {'input_ids': [ord('U'), 1000, ord('X'), ord('Y')]}
+            return {'input_ids': [ord('U')]}
+
+        trajectory = {
+            'messages': [
+                {'role': 'user', 'content': 'U'},
+                {'role': 'assistant', 'content': 'XY'},
+            ]
+        }
+        full_ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(
+            _PairMergeTok(), encode_reseg, trajectory)
+        assert labels == [-100, -100, ord('X'), ord('Y')]
+
+    def test_genuinely_non_prefix_stable_template_still_raises(self):
+        tok = _BpeMergeTokenizer()
+        tok.is_fast = False
+
+        def encode_unstable(trajectory, add_generation_prompt=False, **kwargs):
+            prefix = f'N={len(trajectory["messages"])}:'
+            body = ''.join(m['content'] for m in trajectory['messages'])
+            return {'input_ids': tok(prefix + body)['input_ids']}
+
+        trajectory = {
+            'messages': [
+                {'role': 'user', 'content': 'q'},
+                {'role': 'assistant', 'content': 'a'},
+            ]
+        }
+        with pytest.raises(ValueError, match='not prefix-stable'):
+            TokenizeByRound.tokenize_with_assistant_labels(tok, encode_unstable, trajectory)
+
+    def test_mismatch_without_tokenizer_still_raises(self):
+        def encode_mismatch(trajectory, add_generation_prompt=False, **kwargs):
+            if add_generation_prompt:
+                return {'input_ids': [1, 2]}
+            return {'input_ids': [1, 3, 4]}
+
+        trajectory = {
+            'messages': [
+                {'role': 'user', 'content': 'q'},
+                {'role': 'assistant', 'content': 'a'},
+            ]
+        }
+        with pytest.raises(ValueError, match='not prefix-stable'):
+            TokenizeByRound.tokenize_with_assistant_labels(None, encode_mismatch, trajectory)
+
+    def test_divergent_special_tokens_still_raise(self):
+        tok = _BpeMergeTokenizer()
+        tok.is_fast = False
+
+        def encode_bad_vision_count(trajectory, add_generation_prompt=False, **kwargs):
+            text = tok.apply_chat_template(trajectory['messages'], add_generation_prompt=add_generation_prompt)
+            # Partial encode expands to 2 image pads while full encode expands to 4: not prefix-stable.
+            repeat = 2 if add_generation_prompt else 4
+            return {'input_ids': _expand_image_pads(tok(text)['input_ids'], repeat=repeat)}
+
+        trajectory = {
+            'messages': [
+                {'role': 'user', 'content': '<|image_pad|>q'},
+                {'role': 'assistant', 'content': 'a'},
+            ]
+        }
+        with pytest.raises(ValueError, match='not prefix-stable'):
+            TokenizeByRound.tokenize_with_assistant_labels(tok, encode_bad_vision_count, trajectory)
