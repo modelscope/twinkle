@@ -312,6 +312,10 @@ DEFAULT_WEIGHT_DECAY = 0.01
 # sampler's default; larger is faster until the padding waste from mixed prompt lengths outweighs it.
 _GENERATION_MAX_BATCH_SIZE = 8
 
+#: Checkpoint files only an optimizer-state resume reads (weights-only loads skip downloading them).
+_OPTIMIZER_STATE_PATTERNS = ('optimizer.pt', 'scheduler.pt', 'rng_state_rank_*.pt', 'global_step*/*', 'latest',
+                             'zero_to_fp32.py', 'zero_to_torch.py')
+
 
 def _read_hf_state_dict(checkpoint_dir: str) -> Dict[str, torch.Tensor]:
     """Read a full HuggingFace checkpoint directory into a CPU state dict.
@@ -2845,96 +2849,111 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self._validate_training_state_save(adapter_name)
         # A local destination leases checkpoint_dir itself (the existing I/O runs in
         # place); a remote one stages locally and flushes into the object store.
+        self._join_saves_to(checkpoint_dir)
         lease = Storage.from_url(checkpoint_dir).write_lease(
             checkpoint_dir, markers=('trainer_state.json', ) if kwargs.get('save_optimizer', False) else ())
         lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
         checkpoint_dir = lease.path
-        if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
-            # Initial adapter snapshots precede the first forward. Materialize on every
-            # rank before state-dict collectives: non-source ranks still hold meta tensors.
-            self._lazy_wrap_model()
-        model = self.strategy.unwrap_model(self.model)
-        is_peft = isinstance(model, PeftModel)
-        if is_peft and max_shard_size != '5GB':
-            raise NotImplementedError(
-                'max_shard_size is not supported for PEFT adapter checkpoints; remove the option or save a '
-                'full-model checkpoint.')
-        save_kwargs = {
-            'safe_serialization': safe_serialization,
-            'max_shard_size': max_shard_size,
-        }
-        if adapter_name == _default_adapter_name:
-            # Full model save
-            processed_state_dict = self.strategy.get_full_state_dict(self.model)
-        else:
-            processed_state_dict = self._get_adapter_state_dict_for_save(adapter_name)
-
-        # Capture the head while all ranks participate and the tenant still owns its slot.
-        head_state = self._task_head_state(adapter_name)
-        is_master = Platform.is_master()
-        tokenizer = self._checkpoint_processor(adapter_name) if is_master else None
-        peft_config = model.peft_config[adapter_name] if is_master and is_peft else None
-
-        # Optimizer/scheduler/scaler/rng state goes through the strategy's save protocol (collectives),
-        # so it stays synchronous; async only offloads the staged weight/tokenizer/trainer-state I/O.
-        self._deferred_trainer_state_writes = []
-        if kwargs.get('save_optimizer', False):
-            self._save_training_state(
-                checkpoint_dir,
-                adapter_name=adapter_name,
-                consumed_train_samples=kwargs.get('consumed_train_samples', 0),
-                component_states=kwargs.get('component_states', {}),
-                defer_trainer_state=async_save,
-            )
-
-        deferred = list(self._deferred_trainer_state_writes)
-
-        def _write_checkpoint() -> None:
-            if is_peft:
-                if not is_master:
-                    return
-                peft_config.save_pretrained(checkpoint_dir)
-                contiguous_dict = {k: v.contiguous() for k, v in processed_state_dict.items()}
-                if safe_serialization:
-                    save_file(contiguous_dict, os.path.join(checkpoint_dir, 'adapter_model.safetensors'))
-                else:
-                    torch.save(contiguous_dict, os.path.join(checkpoint_dir, 'adapter_model.bin'))
+        # Until the lease is handed to commit / the deferred seal, a failure must drop its staging
+        # (and owner lock) instead of leaving it until the process exits.
+        handed_off = False
+        try:
+            if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
+                # Initial adapter snapshots precede the first forward. Materialize on every
+                # rank before state-dict collectives: non-source ranks still hold meta tensors.
+                self._lazy_wrap_model()
+            model = self.strategy.unwrap_model(self.model)
+            is_peft = isinstance(model, PeftModel)
+            if is_peft and max_shard_size != '5GB':
+                raise NotImplementedError(
+                    'max_shard_size is not supported for PEFT adapter checkpoints; remove the option or save a '
+                    'full-model checkpoint.')
+            save_kwargs = {
+                'safe_serialization': safe_serialization,
+                'max_shard_size': max_shard_size,
+            }
+            if adapter_name == _default_adapter_name:
+                # Full model save
+                processed_state_dict = self.strategy.get_full_state_dict(self.model)
             else:
-                # A transformers DistributedConfig save ends in barrier_after_gathered_checkpoint_save,
-                # an all-rank collective: non-writer ranks must call save_pretrained too or rank 0
-                # waits forever. should_save_on_this_rank() still keeps the file writes on rank 0.
-                dist_cfg = getattr(model.config, 'distributed_config', None)
-                needs_all_ranks = dist_cfg is not None and (getattr(dist_cfg, 'tp_size', 1) > 1
-                                                            or getattr(dist_cfg, 'fsdp_size', 1) > 1)
-                if not is_master and not needs_all_ranks:
-                    return
-                model.save_pretrained(
-                    checkpoint_dir, state_dict=processed_state_dict, is_main_process=is_master, **save_kwargs)
+                processed_state_dict = self._get_adapter_state_dict_for_save(adapter_name)
+
+            # Capture the head while all ranks participate and the tenant still owns its slot.
+            head_state = self._task_head_state(adapter_name)
+            is_master = Platform.is_master()
+            tokenizer = self._checkpoint_processor(adapter_name) if is_master else None
+            peft_config = model.peft_config[adapter_name] if is_master and is_peft else None
+
+            # Optimizer/scheduler/scaler/rng state goes through the strategy's save protocol (collectives),
+            # so it stays synchronous; async only offloads the staged weight/tokenizer/trainer-state I/O.
+            self._deferred_trainer_state_writes = []
+            if kwargs.get('save_optimizer', False):
+                self._save_training_state(
+                    checkpoint_dir,
+                    adapter_name=adapter_name,
+                    consumed_train_samples=kwargs.get('consumed_train_samples', 0),
+                    component_states=kwargs.get('component_states', {}),
+                    defer_trainer_state=async_save,
+                )
+
+            deferred = list(self._deferred_trainer_state_writes)
+
+            def _write_checkpoint() -> None:
                 if not is_master:
                     return
-                # save_pretrained may re-apply the model's load-time renaming, so compare with what
-                # was handed in rather than with the model: prefixed keys are not loadable elsewhere.
-                prefixed = verify_saved_checkpoint_keys(checkpoint_dir, set(processed_state_dict))
-                if prefixed:
-                    logger.warning(f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
-                                   f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
-            tokenizer.save_pretrained(checkpoint_dir)
-            write_task_head_checkpoint(checkpoint_dir, head_state)
-            stage_checkpoint_args(output_dir, lease)
-            for write in deferred:
-                write()
+                if peft_config is not None:
+                    peft_config.save_pretrained(checkpoint_dir)
+                    contiguous_dict = {k: v.contiguous() for k, v in processed_state_dict.items()}
+                    if safe_serialization:
+                        save_file(contiguous_dict, os.path.join(checkpoint_dir, 'adapter_model.safetensors'))
+                    else:
+                        torch.save(contiguous_dict, os.path.join(checkpoint_dir, 'adapter_model.bin'))
+                else:
+                    # A transformers DistributedConfig save ends in barrier_after_gathered_checkpoint_save,
+                    # an all-rank collective: non-writer ranks must call save_pretrained too or rank 0
+                    # waits forever. should_save_on_this_rank() still keeps the file writes on rank 0.
+                    dist_cfg = getattr(model.config, 'distributed_config', None)
+                    needs_all_ranks = dist_cfg is not None and (getattr(dist_cfg, 'tp_size', 1) > 1
+                                                or getattr(dist_cfg, 'fsdp_size', 1) > 1)
+                    if not is_master and not needs_all_ranks:
+                        return
+                    model.save_pretrained(
+                        checkpoint_dir, state_dict=processed_state_dict, is_main_process=is_master, **save_kwargs)
+                    # save_pretrained may re-apply the model's load-time renaming, so compare with what
+                    # was handed in rather than with the model: prefixed keys are not loadable elsewhere.
+                    prefixed = verify_saved_checkpoint_keys(checkpoint_dir, set(processed_state_dict))
+                    if prefixed:
+                        logger.warning(
+                            f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
+                            f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
+                tokenizer.save_pretrained(checkpoint_dir)
+                write_task_head_checkpoint(checkpoint_dir, head_state)
+                stage_checkpoint_args(output_dir, lease)
+                for write in deferred:
+                    write()
 
-        if async_save:
-            # All ranks join previous saves in order and flush their own staged files.
-            def _write_tail() -> None:
-                _write_checkpoint()
-                lease.flush_files()
+            if async_save:
+                # All ranks join previous saves in order and flush their own staged files.
+                def _write_tail() -> None:
+                    _write_checkpoint()
+                    lease.flush_files()
 
-            self.submit_async_write(_write_tail)
-            self._defer_lease_seal(lease)
-        else:
-            _write_checkpoint()
-            lease.commit()
+                self.submit_async_write(_write_tail)
+                handed_off = True
+                self._defer_lease_seal(lease)
+            else:
+                try:
+                    _write_checkpoint()  # rank-0 file I/O after every collective
+                except BaseException as e:  # noqa: BLE001 -- raised on every rank by the seal
+                    lease.fail(e)
+                handed_off = True  # commit aborts the lease itself on failure
+                lease.commit()
+        except BaseException:
+            if not handed_off:
+                # Rank-local: other ranks may already have uploaded, so the old checkpoint is put back only where
+                # that is known not to be the case (a single process; see WriteLease.abort).
+                lease.abort()
+            raise
         return lease.target
 
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
@@ -3068,11 +3087,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 load_optimizer: Whether to load optimizer and scheduler states.
         """
         load_optimizer = kwargs.get('load_optimizer', False)
+        # Without the optimizer, an object-store checkpoint only needs its weights / configs: skip the
+        # optimizer, scheduler, RNG and DeepSpeed shard files instead of downloading them. A resume refuses an
+        # incomplete checkpoint before reading anything from it.
+        ignore_patterns = None if load_optimizer else _OPTIMIZER_STATE_PATTERNS
+        require = ('trainer_state.json', ) if load_optimizer else ()
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
 
         if output_dir is None:
             if is_remote_url(name):
-                checkpoint_dir = to_local(name)
+                checkpoint_dir = to_local(name, require=require, ignore_patterns=ignore_patterns)
             elif os.path.exists(name):
                 checkpoint_dir = name
             else:
@@ -3080,7 +3104,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 token = kwargs.pop('token', None)
                 checkpoint_dir = HubOperation.download_model(name, token=token)
         else:
-            checkpoint_dir = to_local(os.path.join(output_dir, name))
+            checkpoint_dir = to_local(os.path.join(output_dir, name), require=require, ignore_patterns=ignore_patterns)
         model = self.strategy.unwrap_model(self.model)
         if isinstance(model, PeftModel):
             adapter_weights = load_peft_weights(checkpoint_dir, device='cpu')
