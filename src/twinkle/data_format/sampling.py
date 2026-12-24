@@ -347,6 +347,10 @@ class PoolingParams:
                 params['use_activation'] = True
             elif 'activation' in signature:
                 params['activation'] = True
+        elif self.task == 'decision' and 'use_activation' in signature:
+            # An absent flag resolves to the backend's model-config default, which poolers may
+            # apply as an activation; only an explicit False pins the raw pooled output.
+            params['use_activation'] = False
         if self.dimensions is not None and 'dimensions' in signature:
             params['dimensions'] = self.dimensions
         return VLLMPoolingParams(**params)
