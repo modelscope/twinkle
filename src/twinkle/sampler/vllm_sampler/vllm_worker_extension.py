@@ -592,6 +592,11 @@ class TwinkleWorkerExtension:
         name = re.sub(r'\.lora_B\.[^.]+\.', '.lora_B.', name)
         return name
 
+    def _mixed_moe_lora_format_enabled(self) -> bool:
+        """Whether the engine was started with vLLM's mixed 2D/3D MoE LoRA format."""
+        lora_config = getattr(getattr(self.model_runner, 'vllm_config', None), 'lora_config', None)
+        return bool(getattr(lora_config, 'enable_mixed_moe_lora_format', False))
+
     def _load_weights(
         self,
         weights: List[Tuple[str, torch.Tensor]],
@@ -612,7 +617,20 @@ class TwinkleWorkerExtension:
         if peft_config and base_sync_done:
             from twinkle.patch.vllm_lora_weights import make_tensor_lora_request
 
+            from .moe_lora_layout import fuse_packed_expert_lora, has_fused_expert_lora, has_packed_expert_lora
+
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}
+            is_3d_lora_weight = False
+            if has_packed_expert_lora(converted):
+                if not self._mixed_moe_lora_format_enabled():
+                    raise RuntimeError(
+                        'packed per-expert MoE LoRA needs vLLM enable_mixed_moe_lora_format=True, but the '
+                        'engine was started with it disabled; the fused MoE LoRA path is unavailable')
+                converted, is_3d_lora_weight = fuse_packed_expert_lora(converted)
+            elif has_fused_expert_lora(converted):
+                # Already in vLLM's fused layout: the request must say so, or the universal 2D wrapper
+                # would try to pack it as per-expert tensors.
+                is_3d_lora_weight = True
             lora_request = make_tensor_lora_request(
                 lora_name=VLLM_LORA_NAME,
                 lora_int_id=VLLM_LORA_INT_ID,
@@ -620,6 +638,7 @@ class TwinkleWorkerExtension:
                 peft_config=peft_config,
                 lora_tensors=converted,
                 load_inplace=True,
+                is_3d_lora_weight=is_3d_lora_weight,
             )
             if not getattr(self.__class__, '_lora_names_logged', False):
                 self.__class__._lora_names_logged = True

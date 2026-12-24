@@ -42,6 +42,46 @@ def _capture_caller() -> Optional[str]:
     return f'{f.f_code.co_filename}:{f.f_lineno}' if f else None
 
 
+def _is_wait_timeout(exc: BaseException, result) -> bool:
+    """Whether ``exc`` is the bounded wait expiring rather than a teardown failure.
+
+    ``concurrent.futures.TimeoutError`` is the builtin ``TimeoutError``, so a teardown that itself times
+    out would otherwise be reported as "the wait expired"; only a result still pending counts.
+    """
+    try:
+        import ray
+    except ImportError:
+        ray = None
+    if ray is not None and isinstance(exc, ray.exceptions.GetTimeoutError):
+        return True
+    from concurrent.futures import TimeoutError as FuturesTimeoutError
+    if isinstance(exc, FuturesTimeoutError):
+        done = getattr(result, 'done', None)
+        return done is not None and not done()
+    return False
+
+
+def _await_teardown(result, actors):
+    """Wait for a component teardown with a bound instead of blocking forever.
+
+    A replica that died without settling its ref (OOM, node loss) would otherwise hang teardown
+    for good and hide the failure that killed it; the timeout turns that hang into an error that
+    names the replicas, and the caller's ``finally`` still releases them.
+    """
+    timeout = float(os.environ.get('TWINKLE_TEARDOWN_TIMEOUT_S', 600))
+    try:
+        return result.result(timeout=timeout)
+    except BaseException as exc:
+        if not _is_wait_timeout(exc, result):
+            raise
+        pending = getattr(result, '_futures', None)
+        raise RuntimeError(
+            f'component teardown did not settle within {timeout:.0f}s: {len(actors)} owned replica(s) '
+            f'left {len(pending) if pending is not None else 1} result(s) unsettled. A replica that died '
+            'without settling its ref used to hang teardown forever; set TWINKLE_TEARDOWN_TIMEOUT_S to '
+            'raise the bound.') from exc
+
+
 def _tag_exc(exc: BaseException, caller: Optional[str]) -> None:
     """Stamp driver-caller location onto exc for both traceback and str(exc)."""
     if not caller:
@@ -555,7 +595,7 @@ def remote_class(execute: Literal['first', 'peer', 'all'] = 'all', max_concurren
                         result = method(handle, *args, **kwargs)
                         from ._ray.ray_helper import LazyCollect
                         if isinstance(result, (Future, LazyCollect)):
-                            return result.result()
+                            return _await_teardown(result, actors)
                         return result
                 finally:
                     primary_error = sys.exc_info()[0]

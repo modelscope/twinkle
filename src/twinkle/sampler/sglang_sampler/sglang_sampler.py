@@ -5,6 +5,7 @@ import json
 import numpy as np
 import os
 import tempfile
+import uuid
 from typing import Any, Dict, List, Optional
 
 from twinkle import DeviceMesh, get_logger, remote_class, requires
@@ -24,9 +25,9 @@ logger = get_logger()
 class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMixin):
     """An sglang-based sampler using :class:`SGLangEngine`; mirrors :class:`vLLMSampler`.
 
-    :meth:`sleep`/:meth:`wake_up` need ``enable_memory_saver=True`` in ``engine_args``. LoRA-only weight
-    sync is not supported (sglang registers adapters from a path, not tensors): use the default
-    ``sync_weights(merge_and_sync=True)``, which sends merged base weights.
+    :meth:`sleep`/:meth:`wake_up` need ``enable_memory_saver=True`` in ``engine_args``. A LoRA-only
+    weight sync is materialized into twinkle's adapter cache and registered, because sglang loads
+    adapters from a path rather than from tensors.
     """
 
     template_backend = 'sglang'
@@ -74,6 +75,16 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
         # knob the user set on purpose must raise, not warn-and-vanish in the engine's injected-key filter.
         accepted = sglang_engine_arg_names()
         if accepted is not None:
+            # The caller spells the resident-adapter cap with vLLM's ``max_loras``; sglang renamed that knob
+            # between versions, so map it to the one the installed engine takes. An sglang name the user
+            # set explicitly wins.
+            if 'max_loras' in engine_kwargs:
+                cap = engine_kwargs.pop('max_loras')
+                name = next((n for n in ('max_device_loras', 'max_loras_per_batch') if n in accepted), None)
+                if name is None:
+                    raise RuntimeError('engine_args set max_loras, but the installed sglang takes neither '
+                                       'max_device_loras nor max_loras_per_batch.')
+                engine_kwargs.setdefault(name, cap)
             own_params = {'tensor_parallel_size', 'data_parallel_size', 'enable_memory_saver'}
             unknown_user_keys = set(engine_kwargs) - accepted - own_params
             if unknown_user_keys:
@@ -87,9 +98,12 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
         # sglang spells this `random_seed`, user-supplied values win.
         self._default_engine_kwargs(engine_kwargs, 'sglang', 'random_seed')
 
-        # Normalize peft target suffixes into sglang's fused module vocabulary, and teach sglang the
-        # Qwen3.5 GDN in_proj_ba geometry when an adapter targets it (see sglang_lora / sglang_ext_models).
+        # Normalize peft target suffixes into sglang's fused module vocabulary, and load the external model
+        # package whenever LoRA is on: it carries the module geometry sglang cannot derive by itself
+        # (see sglang_lora / sglang_ext_models).
         self._sglang_lora_cache_root = os.path.join(tempfile.gettempdir(), 'twinkle_sglang_lora')
+        # The synced adapter's directory is per replica: replicas and concurrent runs share this cache root.
+        self._synced_adapter_dir = os.path.join(self._sglang_lora_cache_root, f'synced_{uuid.uuid4().hex}')
         self._base_model_config = None
         self._prepare_sglang_lora_targets(engine_kwargs)
 
@@ -107,11 +121,13 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
         return self._base_model_config
 
     def _prepare_sglang_lora_targets(self, engine_kwargs: Dict[str, Any]) -> None:
-        """Map ``lora_target_modules`` peft suffixes to sglang fused names; enable in_proj_ba support.
+        """Map ``lora_target_modules`` peft suffixes to sglang fused names; enable the external model package.
 
-        sglang reserves LoRA buffers at startup from its fused vocabulary only. When ``in_proj_ba`` is
-        targeted, activate the external model package (imported in every TP worker) that teaches sglang
-        the geometry.
+        sglang reserves LoRA buffers at startup from the geometry its model classes report. The external
+        package registers subclasses under the stock architecture names for the geometry sglang cannot
+        derive on its own: Qwen3.5 ``in_proj_ba``, and Qwen4's fused projections whose stock class has no
+        ``get_hidden_dim`` at all. That second case does not depend on which modules the adapter targets,
+        so the package is active whenever LoRA is on, not only when ``in_proj_ba`` is targeted.
         """
         from . import sglang_lora
 
@@ -119,12 +135,11 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
         if isinstance(targets, (list, tuple, set)):
             targets = sglang_lora.normalize_target_modules(targets)
             engine_kwargs['lora_target_modules'] = targets
-        if not isinstance(targets, list) or 'in_proj_ba' not in targets:
+        if not engine_kwargs.get('enable_lora'):
             return
-        # The external package registers Qwen3.5 subclasses under the stock architecture names that
-        # teach sglang's LoRA memory pool the in_proj_ba geometry. sglang imports it in every TP worker.
+        # sglang imports the package in every TP worker, before it resolves the model class.
         os.environ['SGLANG_EXTERNAL_MODEL_PACKAGE'] = 'twinkle.sampler.sglang_sampler.sglang_ext_models'
-        logger.info('sglang LoRA: activated in_proj_ba support via external model package')
+        logger.info('sglang LoRA: activated the external model package (fused GDN geometry)')
 
     def encode_trajectory_for_sglang(self,
                                      trajectory: Trajectory,
@@ -158,41 +173,48 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
             images.append(load_image(image) if isinstance(image, (str, bytes, bytearray)) else image)
         return images or None
 
-    def _engine_sample(self, prompt_ids, sampling_params, request_id, lora_name, image_data, feat):
+    def _engine_sample(self, prompt_ids, sampling_params, request_id, lora, image_data, feat):
         """``engine.sample`` with sglang's keyword names."""
+        lora_name, disable_lora = lora
         return self.engine.sample(
             prompt=prompt_ids,
             sampling_params=sampling_params,
             image_data=image_data,
             lora_name=lora_name,
+            disable_lora=disable_lora,
             request_id=request_id,
         )
 
     async def _resolve_loras(self, adapter_path, adapter_name, adapter_paths, use_base_model, count):
-        """``use_base_model`` drops the adapter; an unnamed adapter path already registered under
-        ``adapter_name`` keeps serving under that name."""
-        if use_base_model:
-            return [None] * count
-        if adapter_paths is not None:
-            return [await self._aregister_lora(path) for path in adapter_paths]
-        registered = await self._aregister_lora(adapter_path, adapter_name)
-        return [registered or (adapter_name or None)] * count
+        """One ``(lora_name, disable_lora)`` pair per input.
 
-    async def _encode_single(self, feat, pooling_params, lora_name, image_data):
+        ``disable_lora`` is what keeps an explicit base-weight request base: the engine otherwise falls
+        back to the adapter a LoRA-only weight sync installed. An unnamed adapter path already registered
+        under ``adapter_name`` keeps serving under that name."""
+        if use_base_model:
+            return [(None, True)] * count
+        if adapter_paths is not None:
+            return [(await self._aregister_lora(path), path is None) for path in adapter_paths]
+        registered = await self._aregister_lora(adapter_path, adapter_name)
+        return [(registered or (adapter_name or None), False)] * count
+
+    async def _encode_single(self, feat, pooling_params, lora, image_data):
         """Run a single pooling forward asynchronously, the counterpart of ``_engine_sample``."""
+        lora_name, disable_lora = lora
         return await self.engine.encode(
             prompt=engine_input_ids(feat),
             pooling_params=pooling_params,
             image_data=image_data,
             lora_name=lora_name,
+            disable_lora=disable_lora,
         )
 
-    async def _encode_batch(self, pooling_params, encoded_inputs, lora_names) -> Optional[List[PoolingResponse]]:
+    async def _encode_batch(self, pooling_params, encoded_inputs, loras) -> Optional[List[PoolingResponse]]:
         """Serve ``task='decision'`` with one request that carries every record; sglang schedules them
         itself. The layout must be built on the rank that encoded the record, never in the caller."""
         if pooling_params.task != 'decision':
             return None
-        if any(lora_name for lora_name in lora_names):
+        if any(lora_name for lora_name, _ in loras):
             raise ValueError("task 'decision' takes no adapter: sglang scores the checkpoint weights it "
                              'loaded and serves no per-request LoRA on this route. Merge the adapter first.')
         records = []
@@ -261,6 +283,45 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
                                                                 self._sglang_lora_cache_root)
         logger.info(f'sglang LoRA: normalized adapter {local_path} -> {normalized}')
         return normalized
+
+    def _materialize_synced_adapter(self, tensors: Dict[str, Any], peft_config: Dict[str, Any]) -> str:
+        """Write a weight-synced adapter into twinkle's cache and return a path sglang can register.
+
+        sglang loads adapters from a path, so tensors that arrived over the weight-sync channel become a
+        peft adapter directory here, re-laid out into sglang's fused layout the same way an adapter
+        directory is normalized. The directory is rewritten on every sync and deliberately bypasses the
+        adapter cache, whose key ignores weight values and would keep serving the first round's copy.
+        """
+        from . import sglang_lora
+
+        sglang_lora.write_adapter(self._synced_adapter_dir,
+                                  sglang_lora.transform_state_dict(tensors, self._load_base_model_config()),
+                                  sglang_lora.normalized_config(peft_config, tensors.keys()))
+        logger.info(f'sglang LoRA: materialized synced adapter -> {self._synced_adapter_dir}')
+        return self._synced_adapter_dir
+
+    async def _after_receive_weights(self, base_sync_done: bool, peft_config) -> None:
+        """Register a LoRA-only sync's adapter and point sampling at it; drop it on a base sync.
+
+        The engine only collects the adapter tensors -- it cannot register them, because sglang loads
+        adapters from a path -- so this is where they become an adapter sglang serves. Registering a
+        name twice is an error in sglang, so the previous round's adapter is unloaded first.
+        """
+        engine = self.engine
+        tensors = engine.take_pending_lora_tensors()
+        previous = engine.synced_lora_name
+        if not (base_sync_done and peft_config):
+            if previous:
+                await engine.unload_lora_adapter(previous)
+            engine.synced_lora_name = None
+            return
+        if not tensors:
+            raise RuntimeError('LoRA-only weight sync delivered no adapter tensors')
+        if previous:
+            await engine.unload_lora_adapter(previous)
+        path = await asyncio.to_thread(self._materialize_synced_adapter, tensors, peft_config)
+        await engine.load_lora_adapter(lora_name='twinkle_synced_lora', lora_path=path)
+        engine.synced_lora_name = 'twinkle_synced_lora'
 
     def _register_lora(self, adapter_path: Optional[str], adapter_name: Optional[str] = None) -> Optional[str]:
         """Register an adapter and return its ``lora_path`` name; blocking wrapper for callers outside

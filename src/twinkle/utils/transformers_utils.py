@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import importlib
 import re
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
 from .logger import get_logger
@@ -11,6 +12,8 @@ if TYPE_CHECKING:
     import torch.nn as nn
 
 logger = get_logger()
+
+_MISSING = object()
 
 #: The spellings model authors use for the routed-expert count on an HF config.
 EXPERT_COUNT_NAMES = ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')
@@ -50,12 +53,71 @@ def routed_expert_count(config) -> Optional[int]:
     return walk(config)
 
 
+#: The prefix a ``PeftModel`` puts in front of every wrapped-model parameter name.
+_PEFT_NAME_PREFIX = 'base_model.model.'
+
+
 def _revert_input(model, state_dict: 'Dict[str, torch.Tensor]') -> 'Dict[str, torch.Tensor]':
     """The dict transformers' revert matches on: a PEFT wrapper's ``.base_layer.`` segment is dropped."""
     from peft import PeftModel
     if isinstance(model, PeftModel):
         return {name.replace('.base_layer.', '.'): tensor for name, tensor in state_dict.items()}
     return state_dict
+
+
+def _detach_peft_prefix(model, state_dict: 'Dict[str, torch.Tensor]') -> 'tuple':
+    """Take PEFT's ``base_model.model.`` prefix off the names the reversion matches on.
+
+    transformers' reverse renaming replaces the first ``model.`` occurrence in a name, and with the
+    wrapper prefix attached that occurrence is the one inside ``base_model.``: the wrapper gets renamed
+    instead of the weight (``base_model.model.lm_head.weight`` -> ``base_backbone.model.lm_head.weight``,
+    which no engine can load). Returns ``(names, prefix)``; the prefix is ``''`` unless every name
+    carries it, so a mixed dict keeps today's behaviour.
+    """
+    from peft import PeftModel
+    if not isinstance(model, PeftModel) or not state_dict:
+        return state_dict, ''
+    if not all(name.startswith(_PEFT_NAME_PREFIX) for name in state_dict):
+        return state_dict, ''
+    return {name[len(_PEFT_NAME_PREFIX):]: tensor for name, tensor in state_dict.items()}, _PEFT_NAME_PREFIX
+
+
+def _was_applied(conversion) -> bool:
+    """Whether a load-time conversion matched at least one checkpoint weight."""
+    was_used = getattr(conversion, 'was_used', None)
+    return True if was_used is None else bool(was_used())
+
+
+def _applied_conversions(model) -> list:
+    """The model's load-time conversions that matched at least one checkpoint weight.
+
+    ``from_pretrained`` attaches ``[c for c in weight_mapping if c.was_used()]`` while the DeepSpeed
+    zero3 loader attaches the whole mapping; reversing one that never matched renames weights into a
+    layout this checkpoint never used.
+    """
+    return [c for c in (getattr(model, '_weight_conversions', None) or []) if _was_applied(c)]
+
+
+@contextmanager
+def _applied_weight_conversions(model):
+    """Expose only the conversions that matched at load, for the duration of one reversion."""
+    conversions = getattr(model, '_weight_conversions', None)
+    if not conversions:
+        yield
+        return
+    applied = _applied_conversions(model)
+    if len(applied) == len(conversions):
+        yield
+        return
+    own = model.__dict__.get('_weight_conversions', _MISSING)
+    model._weight_conversions = applied
+    try:
+        yield
+    finally:
+        if own is _MISSING:
+            delattr(model, '_weight_conversions')
+        else:
+            model._weight_conversions = own
 
 
 def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[str, torch.Tensor]':
@@ -67,10 +129,11 @@ def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[s
     checkpoint keys, so every sender of a full model has to apply the same reversion.
     Models without conversion rules get their input back unchanged.
 
-    A PEFT wrapper keeps its ``base_model.model.`` prefix (transformers scopes the conversion
-    rules by that prefix, so the names still match) but inserts a ``.base_layer.`` segment
-    into every LoRA-wrapped module; that segment is dropped so key-anchored rules still match.
-    Callers strip the wrapper prefix afterwards with ``normalize_param_name``.
+    A PEFT wrapper inserts a ``.base_layer.`` segment into every LoRA-wrapped module (dropped so
+    key-anchored rules still match) and prefixes every name with ``base_model.model.``; that prefix
+    is taken off before the reversion and put back afterwards, because a prefix renaming rule would
+    otherwise match the ``model.`` inside ``base_model.``. Callers strip the wrapper prefix
+    afterwards with ``normalize_param_name``.
     """
     try:
         from transformers.core_model_loading import revert_weight_conversion
@@ -82,7 +145,14 @@ def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[s
     if not hasattr(model, 'named_modules'):
         return state_dict
     state_dict = _revert_input(model, state_dict)
-    converted = state_dict if revert_weight_conversion is None else revert_weight_conversion(model, state_dict)
+    state_dict, peft_prefix = _detach_peft_prefix(model, state_dict)
+    if revert_weight_conversion is None:
+        converted = dict(state_dict)
+    else:
+        with _applied_weight_conversions(model):
+            converted = revert_weight_conversion(model, state_dict)
+    if peft_prefix:
+        converted = {peft_prefix + name: tensor for name, tensor in converted.items()}
     # Publication walks these keys one collective at a time; transformers' reversion does not
     # promise a rank-invariant order, so fix it here for every sender.
     return dict(sorted(converted.items()))
@@ -127,7 +197,7 @@ def _revert_group_ids(model, keys: List[str]) -> Optional[Dict[str, str]]:
         from transformers.core_model_loading import WeightConverter, WeightRenaming, apply_converters, apply_renamings
     except ImportError:
         return None
-    conversions = getattr(model, '_weight_conversions', None)
+    conversions = _applied_conversions(model)
     if not conversions:
         return None
     try:
@@ -137,10 +207,12 @@ def _revert_group_ids(model, keys: List[str]) -> Optional[Dict[str, str]]:
         return None
     converters = [c for c in reversed_conversions if isinstance(c, WeightConverter)]
     renamings = [c for c in reversed_conversions if isinstance(c, WeightRenaming)]
+    prefixed = bool(keys) and all(key.startswith(_PEFT_NAME_PREFIX) for key in keys)
     group_of = {}
     for key in keys:
-        renamed, pattern = apply_converters(key, converters) if converters else (key, None)
-        group_of[key] = renamed if pattern is not None else apply_renamings(key, renamings)
+        probe = key[len(_PEFT_NAME_PREFIX):] if prefixed else key
+        renamed, pattern = apply_converters(probe, converters) if converters else (probe, None)
+        group_of[key] = renamed if pattern is not None else apply_renamings(probe, renamings)
     return group_of
 
 

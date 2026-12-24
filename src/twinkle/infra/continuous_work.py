@@ -439,8 +439,15 @@ class _ContinuousCall:
                     self.retries += 1
                     retry = True
             if retry:
-                self.view.evict(worker_id, dead=isinstance(exc, ray.exceptions.RayActorError))
-                _retry_executor().submit(self._submit, part, True)
+                try:
+                    self.view.evict(worker_id, dead=isinstance(exc, ray.exceptions.RayActorError))
+                    _retry_executor().submit(self._submit, part, True)
+                except BaseException as bookkeeping_exc:  # noqa
+                    # Eviction/resubmission bookkeeping must never leave the caller's Future unresolved:
+                    # a registry timeout here would otherwise swallow the replica error and hang the caller.
+                    logger.error(f'{self.func_name}: retry bookkeeping failed '
+                                 f'({type(bookkeeping_exc).__name__}: {bookkeeping_exc}); failing the call')
+                    self._fail(exc)
                 return
         if exc is not None:
             self._fail(exc)

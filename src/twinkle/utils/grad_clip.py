@@ -44,7 +44,7 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
 
     # EP-aware path: separate reduce for expert / non-expert params.
     if ep_param_groups is not None:
-        return _ep_aware_clip_grad_norm(
+        grad_norm = _ep_aware_clip_grad_norm(
             ep_param_groups=ep_param_groups,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,
@@ -52,9 +52,27 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
             ep_group=ep_group,
             ep_fsdp_group=ep_fsdp_group,
         )
+        clipped = [*ep_param_groups.get('ep', []), *ep_param_groups.get('non_ep', [])]
+    else:
+        # Standard path: handles pure DTensor, pure local, and mixed cases.
+        grad_norm = _standard_clip_grad_norm(parameters, grads, max_grad_norm, norm_type, group)
+        clipped = parameters
 
-    # Standard path: handles pure DTensor, pure local, and mixed cases.
-    return _standard_clip_grad_norm(parameters, grads, max_grad_norm, norm_type, group)
+    _drop_update_on_nan_norm(clipped, grad_norm)
+    return grad_norm
+
+
+def _drop_update_on_nan_norm(params, grad_norm: float) -> None:
+    """Drop this step's gradients when the norm is NaN.
+
+    Clipping leaves NaN gradients unscaled, so the optimizer would turn every trainable parameter into
+    NaN from this step on; dropping the gradients skips the update and keeps the parameters intact.
+    """
+    import math
+    if not math.isnan(grad_norm):
+        return
+    for param in params:
+        param.grad = None
 
 
 # Gradient normalization
