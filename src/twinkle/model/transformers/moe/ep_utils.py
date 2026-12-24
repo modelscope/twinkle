@@ -221,6 +221,34 @@ def token_pre_all2all(
     )
 
 
+class _CombineTokens(torch.autograd.Function):
+    """Sum the fixed number of expert assignments per token in a repeatable order."""
+
+    @staticmethod
+    def forward(ctx, weighted_outputs, token_indices, num_tokens):
+        ctx.save_for_backward(token_indices)
+        shape = (num_tokens, weighted_outputs.size(1))
+        if token_indices.numel() == 0:
+            return weighted_outputs.new_zeros(shape)
+
+        # The one-hot router emits one row per (token, top-k slot). Keep expert order within each token.
+        rows = torch.argsort(token_indices, stable=True).view(num_tokens, -1)
+        top_k = rows.size(1)
+        dtype = weighted_outputs.dtype
+        acc_dtype = torch.float32 if dtype in (torch.float16, torch.bfloat16) else dtype
+        result = weighted_outputs.new_empty(shape)
+        # Chunk by token so each gather holds about one output tensor, even for large top-k.
+        for out, idx in zip(result.chunk(top_k), rows.chunk(top_k)):
+            out.copy_(weighted_outputs[idx].sum(dim=1, dtype=acc_dtype))
+        return result
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (token_indices, ) = ctx.saved_tensors
+        # Each assignment receives exactly one token gradient, without a scatter per chunk.
+        return grad_output[token_indices], None, None
+
+
 def tokens_post_all2all(
     expert_outputs: torch.Tensor,
     local_assignment_weights: torch.Tensor,
@@ -243,11 +271,4 @@ def tokens_post_all2all(
 
     unpermute_outputs = all_to_all(ep_group, expert_outputs, input_splits, output_splits)
     weighted_outputs = unpermute_outputs * local_assignment_weights.unsqueeze(-1)
-    hidden_dim = org_hidden_states_shape[-1]
-    final_outputs = torch.zeros(org_hidden_states_shape, device=weighted_outputs.device, dtype=weighted_outputs.dtype)
-    final_outputs.scatter_add_(
-        0,
-        local_input_permutation_mapping.unsqueeze(1).expand(-1, hidden_dim),
-        weighted_outputs,
-    )
-    return final_outputs
+    return _CombineTokens.apply(weighted_outputs, local_input_permutation_mapping, org_hidden_states_shape[0])
