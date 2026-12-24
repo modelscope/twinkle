@@ -1059,6 +1059,25 @@ class TrainableModel(ABC):
         when every rank holds the same slice; pipeline-parallel runs must reject it at the config
         layer.
         """
+        self._apply_parameter_freezes(
+            freeze_ratio=freeze_ratio,
+            freeze_names=freeze_names,
+            freeze_regex=freeze_regex,
+            trainable_names=trainable_names,
+            trainable_regex=trainable_regex,
+            freeze_towers=freeze_towers)
+
+    def _apply_parameter_freezes(
+        self,
+        *,
+        freeze_ratio: float = 0.0,
+        freeze_names=(),
+        freeze_regex: Optional[str] = None,
+        trainable_names=(),
+        trainable_regex: Optional[str] = None,
+        freeze_towers: dict[str, bool] | None = None,
+    ) -> None:
+        """Shared body of :meth:`freeze_parameters`, also callable during construction."""
         model = self.strategy.unwrap_model(self.model)
         modules = model if isinstance(model, (list, tuple)) else [model]
         named = []

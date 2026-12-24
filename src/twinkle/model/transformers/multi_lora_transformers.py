@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import os
+import torch
 import torch.distributed as dist
 import transformers
 from contextlib import contextmanager, nullcontext
@@ -57,6 +58,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
             kernels: Optional[List[str]] = None,
+            language_model_only: bool = False,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -85,6 +87,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         for _role in ('language_model', 'vision_tower', 'aligner'):
             _value = self.model_arch.get(_role)
             self.model_arch[_role] = [_value] if isinstance(_value, str) else list(_value or [])
+        self.language_model_only = bool(language_model_only)
         self._decide_strategy(strategy)
         self.grad_scaler_config = grad_scaler_config
         self.lora_config = lora_config
@@ -124,6 +127,10 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # Trigger transformers' FSDP-aware loading: meta-device init + rank-0-only weight load.
             with self.strategy.pretrained_load_context():
                 self.model = model_cls.from_pretrained(model_id, config=self.hf_config, **kwargs)
+        if self.language_model_only:
+            from .frozen_tower import mark_language_model_only
+            mark_language_model_only(self.model, self.model_arch)
+            self._apply_parameter_freezes(freeze_towers={'vision_tower': True, 'aligner': True})
         # from_pretrained/from_config may deepcopy the config; keep self.hf_config aligned with the
         # model's actual config (the packed/padding-free guard reads ``_attn_implementation``).
         self.hf_config = self.model.config
@@ -146,7 +153,13 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
                 'use_reentrant': False,
                 **(gradient_checkpointing_kwargs or {})
             })
-        self.model = self.multi_adapter.patch(self.model, target_modules=target_modules, lora_config=self.lora_config)
+        exclude_modules = None
+        if self.language_model_only:
+            from .frozen_tower import lora_excludes_for_language_model_only
+            targets = self.multi_adapter.resolve_target_modules(target_modules, self.lora_config)
+            exclude_modules = lora_excludes_for_language_model_only(self.model, self.model_arch, targets)
+        self.model = self.multi_adapter.patch(
+            self.model, target_modules=target_modules, lora_config=self.lora_config, exclude_modules=exclude_modules)
         # PEFT creates LoRA parameters in FP32; align the preallocated slots before FSDP2
         # records their parameter and gradient dtypes.
         self._ensure_lora_dtype(self.model)
