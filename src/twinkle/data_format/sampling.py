@@ -253,7 +253,10 @@ class SampleResponse:
 PoolingTask = Literal['embed', 'classify', 'decision']
 
 #: The decision (System-1 scoring) checkpoint families a serving engine scores natively.
-DECISION_FAMILIES = ('kev', 'clef')
+DECISION_FAMILIES = ('kev', 'clef', 'd3')
+#: The decision families the vLLM engine serves natively -- the subset of ``DECISION_FAMILIES``
+#: with a vLLM pooling readout (d3 classify, clef token_classify).
+VLLM_DECISION_FAMILIES = ('d3', 'clef')
 
 
 def pooling_to_list(raw: Any, normalize: bool = False) -> list[float]:
@@ -299,7 +302,8 @@ class PoolingParams:
     marks a (query, document) relevance score; sglang routes on it explicitly, vLLM infers it
     from the model. ``dimensions`` truncates an embedding (Matryoshka-style); ``normalize``
     L2-normalises the vector. ``decision`` is a System-1 scoring forward (one logit per option),
-    served only by SGLang for the ``decision_family`` checkpoint families (``kev`` / ``clef``).
+    served natively per ``decision_family``: ``kev`` by SGLang, ``clef`` by SGLang and vLLM,
+    ``d3`` by vLLM.
     """
 
     task: PoolingTask = 'embed'
