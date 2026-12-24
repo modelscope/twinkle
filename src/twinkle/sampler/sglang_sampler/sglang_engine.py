@@ -605,12 +605,16 @@ class SGLangEngine(BaseSamplerEngine):
             return
         from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
         from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
-
         tags = [GPU_MEMORY_TYPE_KV_CACHE]
         if level >= 2:
             tags.append(GPU_MEMORY_TYPE_WEIGHTS)
+        # Only release what this level asks for and is still resident: a level-1 sleep must not
+        # skip a later level-2 weight release, and re-releasing would touch freed memory.
+        tags = [tag for tag in tags if tag not in self._offloaded_tags]
+        if not tags:
+            return
         await self._manager.release_memory_occupation(ReleaseMemoryOccupationReqInput(tags=tags), None)
-        self._offloaded_tags = tags
+        self._offloaded_tags = self._offloaded_tags + tags
 
     async def wake_up(self, tags: Optional[List[str]] = None, **kwargs) -> None:
         """Take the memory back; defaults to resuming exactly what :meth:`sleep` gave up.

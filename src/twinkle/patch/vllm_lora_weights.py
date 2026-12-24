@@ -151,6 +151,10 @@ class VLLMLoraWeights(Patch):
             except Exception as e:
                 raise e
 
+            # Native vLLM stamps the request's MoE layout onto the model (lora/worker_manager.py);
+            # without it the 2D wrapper skips 3D->2D conversion and set_lora asserts on a tensor.
+            lora.is_3d_lora_weight = getattr(lora_request, 'is_3d_lora_weight', False)
+
             if hasattr(self.lora_config, 'lora_extra_vocab_size'):
                 if lora.extra_vocab_size > self.lora_config.lora_extra_vocab_size:
                     raise ValueError(f'LoRA added vocab size {lora.extra_vocab_size} is greater than '

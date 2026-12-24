@@ -917,6 +917,9 @@ class VLLMEngine(BaseSamplerEngine):
         if not self.enable_sleep_mode:
             logger.warning('sleep_mode not enabled, skipping sleep')
             return
+        if self._sleeping_tags >= {'weights', 'kv_cache'}:
+            # Both tags are already released; re-offloading would touch unmapped cumem handles.
+            return
 
         await self.engine.sleep(level=level)
         self._sleeping_tags = {'weights', 'kv_cache'}
