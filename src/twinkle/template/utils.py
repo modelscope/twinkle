@@ -447,13 +447,11 @@ def _assistant_content_cut(original, render_kwargs, messages, index, start, end)
 
 
 class TokenizeByRound:
-    """Tokenize by encoding messages round-by-round, deriving boundaries from consecutive encode
-    results; assistant prefixes are excluded from labels via add_generation_prompt=True.
+    """Label assistant spans from full-render offsets, allowing repeated media placeholders
+    to expand without reprocessing media. Media tokens are excluded from supervision.
 
-    Boundaries align prefix encodes against ``full_ids`` (exact token-prefix length, or decoded
-    text-prefix alignment via ``tokenizer.decode`` when tokenization merges across the seam). The
-    caller must hand in a normalized message list (multiple system messages already collapsed), or
-    full and prefix encodes disagree and labels shift.
+    If offsets cannot be aligned, compare round prefixes with the full encoding and use
+    ``tokenizer.decode`` for local boundary merges. System messages must already be collapsed.
     """
 
     @staticmethod
@@ -464,16 +462,15 @@ class TokenizeByRound:
             return None
 
         aligned = []
-        for token, offset in zip(ids, offsets):
+        for i, (token, offset) in enumerate(zip(ids, offsets)):
             pos = len(aligned)
             if pos == len(full_ids) or full_ids[pos] != token:
                 return None
-            if token in media_ids:
-                while pos < len(full_ids) and full_ids[pos] == token:
+            aligned.append(offset)
+            # Reserve one match per adjacent placeholder before consuming extra copies.
+            if token in media_ids and (i + 1 == len(ids) or ids[i + 1] != token):
+                while len(aligned) < len(full_ids) and full_ids[len(aligned)] == token:
                     aligned.append((0, 0))
-                    pos += 1
-            else:
-                aligned.append(offset)
         return aligned if len(aligned) == len(full_ids) else None
 
     @staticmethod
@@ -545,7 +542,8 @@ class TokenizeByRound:
                 pass
         if spans is not None:
             for index, (start, end) in enumerate(offsets):
-                if end > start and any(left <= start and end <= right for left, right in spans):
+                if end > start and full_ids[index] not in media_ids and any(left <= start and end <= right
+                                                                            for left, right in spans):
                     labels[index] = full_ids[index]
             return full_ids, labels, encoded
 
@@ -572,11 +570,11 @@ class TokenizeByRound:
             options = decode_options()
             anchor = max(0, common - 1)
             # A byte-level token can start inside a four-byte UTF-8 character.
-            context = tokenizer.decode(partial_ids[anchor:common], **options) if common else ''
-            while anchor and common - anchor < 4 and context.startswith('\ufffd'):
-                anchor -= 1
-                context = tokenizer.decode(partial_ids[anchor:common], **options)
             prefix = tokenizer.decode(partial_ids[anchor:], **options)
+            while anchor and common - anchor < 4 and prefix.startswith('\ufffd'):
+                anchor -= 1
+                prefix = tokenizer.decode(partial_ids[anchor:], **options)
+            context = tokenizer.decode(partial_ids[anchor:common], **options) if common else ''
             # Replacement characters cannot distinguish literal text from incomplete byte sequences.
             if not prefix or '\ufffd' in prefix or prefix == context:
                 return None
@@ -606,7 +604,8 @@ class TokenizeByRound:
             start_pos = render_boundary(messages[:i], add_generation_prompt=True)[1]
             end_pos = render_boundary(messages[:i + 1])[0]
             for j in range(start_pos, min(end_pos, len(full_ids))):
-                labels[j] = full_ids[j]
+                if full_ids[j] not in media_ids:
+                    labels[j] = full_ids[j]
 
         return full_ids, labels, encoded
 

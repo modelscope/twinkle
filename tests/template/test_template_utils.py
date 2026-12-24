@@ -319,6 +319,9 @@ class TestTokenizeByRoundLabels:
         (['61', 'efbfbd'], ['61', 'c3', 'a9'], None),
         (['c3a9f09f9880'], ['c3', 'a9f0', '9f', '98', '80'], 5),
         (['c3', 'a9'], ['c3', 'a921'], 2),
+        (['e4', 'b8', 'ad', 'e4', 'b8', 'ad'], ['e4', 'b8', 'ad', 'e4', 'b8', 'ad21'], 6),
+        (['e4', 'b8', 'ad', 'f0', '9f', '98', '80'], ['e4', 'b8', 'ad', 'f0', '9f', '98', '8021'], 7),
+        (['c3', 'a9', 'f0', '9f', '98', '80'], ['c3', 'a9', 'f0', '9f', '98', '8021'], 6),
         (['e4b8ad'], ['e4', 'b8', 'ad'], 3),
         (['61', '62'], ['6162'], 1),
         (['61', '62', '63'], ['61', '62'], None),
@@ -407,8 +410,22 @@ class TestTokenizeByRoundLabels:
         assert ids == turn * 2
         assert labels == ([-100] * 4 + answer) * 2
 
-    @pytest.mark.parametrize('vision', ['[III]', '[[III]', '[VVV]', '[III]x'])
-    def test_only_media_tokens_can_expand(self, vision):
+    def test_round_fallback_masks_media_inside_assistant(self):
+        trajectory = self._trajectory(['Q', 'IA'])
+        ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(
+            None, _round_encode_func, trajectory, media_ids=(ord('I'),))
+        assert labels == [-100] * (len(ids) - 2) + [ord('A'), 12]
+
+    @pytest.mark.parametrize('source, vision, valid', [
+        ('[I]', '[III]', True),
+        ('[I]', '[[III]', False),
+        ('[I]', '[VVV]', False),
+        ('[I]', '[III]x', False),
+        ('II', 'IIIII', True),
+        ('IIV', 'IVVV', False),
+        ('I', 'I', True),
+    ])
+    def test_only_media_tokens_can_expand(self, source, vision, valid):
         from tokenizers import Tokenizer, decoders, models
         from transformers import PreTrainedTokenizerFast
 
@@ -416,22 +433,22 @@ class TestTokenizeByRoundLabels:
         backend.decoder = decoders.Fuse()
         tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
         template = ("{{ messages|length }}{% for m in messages %}{{ m.content }}{% endfor %}")
-        trajectory = self._trajectory(['[I]', 'A'])
+        trajectory = self._trajectory([source, 'A'] if source.startswith('[') else ['Q', source + 'A'])
         calls = []
 
         def encode(traj, add_generation_prompt=False):
             calls.append(add_generation_prompt)
             text = tokenizer.apply_chat_template(traj['messages'], chat_template=template, tokenize=False)
-            return {'input_ids': tokenizer.encode(text.replace('[I]', vision))}
+            return {'input_ids': tokenizer.encode(text.replace(source, vision))}
 
         def run():
             return TokenizeByRound.tokenize_with_assistant_labels(
                 tokenizer, encode, trajectory, media_ids=(ord('I') - 32, ord('V') - 32), processor_template=template)
 
-        if vision != '[III]':
+        if not valid:
             with pytest.raises(ValueError, match='not prefix-stable'):
                 run()
         else:
             ids, labels, _ = run()
-            assert labels == [-100] * 6 + [ord('A') - 32]
+            assert labels == [-100] * (len(ids) - 1) + [ord('A') - 32]
             assert calls == [False]
