@@ -44,7 +44,7 @@ from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 from twinkle.template.utils import construct_template
 from twinkle.utils import construct_class, get_logger, pad_and_stack_tensors, seed_from_env, selective_log_softmax
-from twinkle.utils.storage import Storage, is_remote_url, to_local
+from twinkle.utils.storage import Storage, WriteLease, is_remote_url, to_local
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import unwrap_tokenizer
 from .moe.router_replay import RouterReplay
@@ -1778,78 +1778,99 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         checkpoint_dir = os.path.join(output_dir, name)
         # A local destination leases checkpoint_dir itself (the existing I/O runs in
         # place); a remote one stages locally and flushes into the object store.
+        self._join_saves_to(checkpoint_dir)
         lease = Storage.from_url(checkpoint_dir).write_lease(
             checkpoint_dir,
             markers=('trainer_state.json', 'latest_checkpointed_iteration.txt') if save_optimizer else ())
         lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
         checkpoint_dir = lease.path
+        # Until the lease is handed to commit / the deferred seal, a failure must drop its staging
+        # (and owner lock) instead of leaving it until the process exits.
+        handed_off = False
+        try:
 
-        is_lora = (optimizer_config.adapter_name != _default_adapter_name)
+            is_lora = (optimizer_config.adapter_name != _default_adapter_name)
 
-        if merge_lora and is_lora:
-            self._merge_lora_adapters(optimizer_config.adapter_name)
-            self._save_hf_format(checkpoint_dir, _default_adapter_name, max_shard_size=max_shard_size)
-            self._save_tokenizer(checkpoint_dir, adapter_name=adapter_name)
-            self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
-            self._unmerge_lora_adapters()
-        else:
-            self._save_hf_format(checkpoint_dir, optimizer_config.adapter_name, max_shard_size=max_shard_size)
-            self._save_tokenizer(checkpoint_dir, adapter_name=adapter_name)
-            self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+            if merge_lora and is_lora:
+                self._merge_lora_adapters(optimizer_config.adapter_name)
+                self._save_hf_format(checkpoint_dir, _default_adapter_name, max_shard_size=max_shard_size)
+                self._save_tokenizer_into(lease, checkpoint_dir, adapter_name=adapter_name)
+                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                self._unmerge_lora_adapters()
+            else:
+                self._save_hf_format(checkpoint_dir, optimizer_config.adapter_name, max_shard_size=max_shard_size)
+                self._save_tokenizer_into(lease, checkpoint_dir, adapter_name=adapter_name)
+                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
 
-        # Optionally save mcore optimizer state (for training resumption).
-        async_request = None
-        if save_optimizer:
-            async_request = self._save_mcore_optimizer(
-                checkpoint_dir,
-                optimizer_config=optimizer_config,
-                async_save=async_save,
-                **kwargs,
-            )
-        trainer_state = {
-            'checkpoint_version': 1,
-            'cur_step': optimizer_config.cur_step,
-            'consumed_train_samples': kwargs.get('consumed_train_samples', 0),
-            'gradient_accumulation_steps': optimizer_config.gradient_accumulation_steps,
-            'component_states': kwargs.get('component_states', {}),
-        }
-        state_path = os.path.join(checkpoint_dir, 'trainer_state.json')
-        if async_request is not None:
-            # trainer_state.json + the iteration tracker are what a resume reads, so they ride the
-            # async finalize and are written only after every rank's shard write landed.
-            def _finalize_async_checkpoint() -> None:
-                rank = dist.get_rank()
-                if rank == 0:
+            # Optionally save mcore optimizer state (for training resumption).
+            async_request = None
+            if save_optimizer:
+                async_request = self._save_mcore_optimizer(
+                    checkpoint_dir,
+                    optimizer_config=optimizer_config,
+                    async_save=async_save,
+                    **kwargs,
+                )
+            trainer_state = {
+                'checkpoint_version': 1,
+                'cur_step': optimizer_config.cur_step,
+                'consumed_train_samples': kwargs.get('consumed_train_samples', 0),
+                'gradient_accumulation_steps': optimizer_config.gradient_accumulation_steps,
+                'component_states': kwargs.get('component_states', {}),
+            }
+            state_path = os.path.join(checkpoint_dir, 'trainer_state.json')
+            if async_request is not None:
+                # trainer_state.json + the iteration tracker are what a resume reads, so they ride the
+                # async finalize and are written only after every rank's shard write landed.
+                def _finalize_async_checkpoint() -> None:
+                    try:
+                        if dist.get_rank() == 0:
+                            dump_trainer_state(trainer_state, state_path, indent=2)
+                            tracker_path = os.path.join(checkpoint_dir, 'latest_checkpointed_iteration.txt')
+                            with open(tracker_path, 'w') as f:
+                                # frozen trigger-time step, not the live cur_step which training advances before
+                                # this deferred finalize runs (async staging race wrote a later iteration).
+                                f.write(str(trainer_state['cur_step']))
+                            stage_checkpoint_args(output_dir, lease)
+                    except BaseException as e:  # noqa: BLE001 -- rank-0 file I/O: raised on every rank by the seal
+                        lease.fail(e)
+                    # Every rank uploads its own staging here (pure file I/O, safe on this
+                    # mcore thread); the barrier + marker upload wait for the join's seal. An upload failure is this
+                    # rank's alone: it goes to the seal too, or the other ranks would wait there for this one.
+                    try:
+                        lease.flush_files()
+                    except BaseException as e:  # noqa: BLE001 -- raised on every rank by the seal
+                        lease.fail(e)
+
+                async_request.finalize_fns.append(_finalize_async_checkpoint)
+                self._mcore_async_calls_queue().schedule_async_request(async_request)
+                handed_off = True
+                # The lease is sealed (barrier + markers + rotation) at the next wait_async_saves,
+                # AFTER the mcore queue joined -- the finalize above is what stages the markers.
+                self._defer_lease_seal(lease)
+                # Join any earlier write that has since completed (mirrors v4's per-step finalize probe).
+                self._maybe_finalize_mcore_async_saves()
+                return lease.target
+            rank = dist.get_rank() if dist.is_initialized() else 0
+            try:
+                if rank == 0 and save_optimizer:
                     dump_trainer_state(trainer_state, state_path, indent=2)
-                    tracker_path = os.path.join(checkpoint_dir, 'latest_checkpointed_iteration.txt')
-                    with open(tracker_path, 'w') as f:
-                        # frozen trigger-time step, not the live cur_step which training advances before
-                        # this deferred finalize runs (async staging race wrote a later iteration).
-                        f.write(str(trainer_state['cur_step']))
-                    stage_checkpoint_args(output_dir, lease)
-                # Every rank uploads its own staging here (pure file I/O, safe on this
-                # mcore thread); the barrier + marker upload wait for the join's seal.
-                lease.flush_files()
+                # Copy run metadata and rotate only after every component completed: commit flushes this rank's
+                # files, its seal orders barrier + markers before rotation; the final barrier guards rotation.
+                stage_checkpoint_args(output_dir, lease)
+            except BaseException as e:  # noqa: BLE001 -- rank-0 file I/O: raised on every rank by the seal
+                lease.fail(e)
+            handed_off = True  # commit aborts the lease itself on failure
+            lease.commit()  # this rank's files, then barrier + markers + rotation (local: rotation only)
+            if dist.is_initialized():
+                dist.barrier()
 
-            async_request.finalize_fns.append(_finalize_async_checkpoint)
-            self._mcore_async_calls_queue().schedule_async_request(async_request)
-            # The lease is sealed (barrier + markers + rotation) at the next wait_async_saves,
-            # AFTER the mcore queue joined -- the finalize above is what stages the markers.
-            self._defer_lease_seal(lease)
-            # Join any earlier write that has since completed (mirrors v4's per-step finalize probe).
-            self._maybe_finalize_mcore_async_saves()
-            return lease.target
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        if rank == 0 and save_optimizer:
-            dump_trainer_state(trainer_state, state_path, indent=2)
-
-        # Copy run metadata and rotate only after every component completed: commit flushes this rank's
-        # files, its seal orders barrier + markers before rotation; the final barrier guards rotation.
-        stage_checkpoint_args(output_dir, lease)
-        lease.commit()  # this rank's files, then barrier + markers + rotation (local: rotation only)
-        if dist.is_initialized():
-            dist.barrier()
-
+        except BaseException:
+            if not handed_off:
+                # Rank-local: other ranks may already have uploaded, so the old checkpoint is put back only where
+                # that is known not to be the case (a single process; see WriteLease.abort).
+                lease.abort()
+            raise
         return lease.target
 
     @remote_function(dispatch='all')
@@ -1867,12 +1888,18 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 ``no_load_rng``, etc.).
         """
         resume = kwargs.pop('load_optimizer', False)
-        if output_dir is not None:
-            checkpoint_dir = os.path.join(output_dir, name)
-        elif is_remote_url(name):
-            # An object-store checkpoint: materialize into the local cache before the
-            # local probes below would misread the URL as a missing path / hub id.
-            checkpoint_dir = to_local(name)
+        source = os.path.join(output_dir, name) if output_dir is not None else name
+        if is_remote_url(source):
+            # An object-store checkpoint: materialize into the local cache before the local probes
+            # below would misread the URL as a missing path / hub id -- but only what this load reads.
+            # A resume restores the model from the iter_* dist-ckpt shards, never from the HF weights;
+            # a weights-only load reads the HF weights, never the shards.
+            ignore = ['*.safetensors', '*.safetensors.index.json'] if resume else ['iter_*/*']
+            # A resume refuses an incomplete checkpoint before reading anything from it.
+            require = ('trainer_state.json', 'latest_checkpointed_iteration.txt') if resume else ()
+            checkpoint_dir = to_local(source, require=require, ignore_patterns=ignore)
+        elif output_dir is not None:
+            checkpoint_dir = source
         elif os.path.exists(name):
             checkpoint_dir = name
         elif not resume:
@@ -1948,8 +1975,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 'component_states': {},
             }
 
+        # Only the progress file: load() above already read the shards it needs; an unfiltered
+        # to_local here re-downloaded the whole remote checkpoint.
         trainer_state_path = os.path.join(
-            to_local(checkpoint_dir, require=('trainer_state.json', )), 'trainer_state.json')
+            to_local(checkpoint_dir, require=('trainer_state.json', ), allow_patterns=['trainer_state.json']),
+            'trainer_state.json')
         trainer_state = load_trainer_state(trainer_state_path)
         from twinkle.model.base import warn_cumulative_metric_state_not_restored
         warn_cumulative_metric_state_not_restored(optimizer_config, 'megatron')
@@ -2058,6 +2088,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from megatron.core.dist_checkpointing.strategies.async_utils import AsyncCallsQueue
             self._mcore_async_queue = AsyncCallsQueue(persistent=False)
         return self._mcore_async_queue
+
+    def _wait_pending_saves(self) -> None:
+        # The mcore queue first: its finalize stages the markers the base join's seal uploads.
+        self._maybe_finalize_mcore_async_saves(blocking=True)
+        super()._wait_pending_saves()
 
     def _maybe_finalize_mcore_async_saves(self, blocking: bool = False) -> None:
         """Join completed async shard writes; runs on all ranks (the finalize holds a barrier)."""
@@ -2188,8 +2223,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         )
         iteration = self._read_iteration(tracker_path)
         if iteration == 0:
-            logger.warning(f'No checkpoint found in {checkpoint_dir}')
-            return
+            # A resume that cannot find the optimizer state must not report success with the state unrestored.
+            raise FileNotFoundError(f'No Megatron checkpoint to resume in {checkpoint_dir}: '
+                                    'latest_checkpointed_iteration.txt is missing or empty.')
 
         iter_dir = os.path.join(checkpoint_dir, f'iter_{iteration:07d}')
 
@@ -2370,15 +2406,21 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         save_weights(model, output_dir, **save_kwargs)
 
         # Save config on global rank 0 only (avoid concurrent writers).
-        if is_global_zero:
-            self._export_hf_config().save_pretrained(output_dir)
-            # Only write adapter_config for a real PEFT adapter: merge_lora saves merged weights with
-            # adapter_name='' while still PeftModel-wrapped; peft_config[''] would raise KeyError.
-            if is_peft_format and isinstance(model[0], PeftModel):
-                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
-
-        if dist.is_initialized():
-            dist.barrier()
+        error = None
+        try:
+            if is_global_zero:
+                self._export_hf_config().save_pretrained(output_dir)
+                # Only write adapter_config for a real PEFT adapter: merge_lora saves merged weights with
+                # adapter_name='' while still PeftModel-wrapped; peft_config[''] would raise KeyError.
+                if is_peft_format and isinstance(model[0], PeftModel):
+                    self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
+        except BaseException as e:  # noqa: BLE001 -- exchanged below
+            error = e
+        # The closing barrier also exchanges rank 0's outcome: a failed config write raises on every rank
+        # instead of leaving the others in the next collective.
+        error = WriteLease.gather_outcome(error)
+        if error is not None:
+            raise error
 
     @staticmethod
     def _adapter_config_for_save(config: PeftConfig) -> PeftConfig:
@@ -2423,6 +2465,14 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # before the caller proceeds (e.g. uploading / loading the ckpt).
         if dist.is_initialized():
             dist.barrier()
+
+    def _save_tokenizer_into(self, lease, output_dir: str, **kwargs) -> None:
+        """The tokenizer is written by the last rank alone: its failure goes to the lease's seal, raised there on
+        every rank, rather than stopping this rank while the others enter the next collective."""
+        try:
+            self._save_tokenizer(output_dir, **kwargs)
+        except BaseException as e:  # noqa: BLE001 -- raised on every rank by the seal
+            lease.fail(e)
 
     def _save_tokenizer(self, output_dir: str, **kwargs):
         from twinkle.utils import is_last_rank

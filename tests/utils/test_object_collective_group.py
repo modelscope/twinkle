@@ -46,12 +46,27 @@ def one_rank(monkeypatch):
     return collectives, platforms
 
 
-def test_gather_outcome_uses_platform_group(one_rank):
-    """``WriteLease.gather_outcome``: the cross-rank checkpoint-write outcome exchange."""
+def test_gather_outcome_uses_platform_group(one_rank, monkeypatch):
+    """``WriteLease.gather_outcome``: the cross-rank checkpoint-write outcome exchange. The platform is asked;
+    where it narrows to a subgroup, a save still needs every rank, so it runs over a Gloo group of the whole job."""
+    from twinkle.utils import storage
     collectives, platforms = one_rank
+    made = []
+    monkeypatch.setattr(storage, '_SAVE_GROUP', None)
+    monkeypatch.setattr(dist, 'new_group', lambda *args, **kwargs: made.append((args, kwargs)) or 'every-rank')
     assert WriteLease.gather_outcome(None) is None
-    assert platforms == [None]  # no device mesh on this path: the platform answers for the whole job
-    assert collectives == [{'group': GROUP, 'obj': False}]
+    assert WriteLease.gather_outcome(None) is None
+    assert platforms == [None, None]  # no device mesh on this path: the platform answers for the whole job
+    assert made == [((), {'backend': 'gloo'})]  # made once, over every rank (no ranks= subset)
+    assert collectives == [{'group': 'every-rank', 'obj': (False, None)}] * 2
+
+
+def test_gather_outcome_keeps_the_default_group_when_the_platform_does(one_rank, monkeypatch):
+    collectives, platforms = one_rank
+    monkeypatch.setattr(Platform, 'get_platform', staticmethod(lambda: SimpleNamespace(
+        resolve_object_collective_group=lambda mesh: platforms.append(mesh))))
+    assert WriteLease.gather_outcome(None) is None
+    assert collectives == [{'group': None, 'obj': (False, None)}]
 
 
 def test_task_head_temperatures_uses_platform_group(one_rank, monkeypatch):
