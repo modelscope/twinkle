@@ -324,6 +324,11 @@ class ModelLoaderProtocol(Protocol):
         """Optional post-tuning hook, executed on the worker before strategy wrapping."""
         ...
 
+    needs_full_params_during_load: bool
+    """Optional declaration (default absent = False): the loader must see unpartitioned parameters
+    while loading, e.g. to move a frozen table to host before a sharder flattens it. ZeRO-3 then
+    defers partitioning until after ``prepare_model_for_training``."""
+
 
 def _collect_lend_headroom(results, device_mesh=None):
     """The least headroom over the workers; ``None`` when any of them could not measure."""

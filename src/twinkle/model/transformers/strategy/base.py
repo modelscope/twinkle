@@ -410,6 +410,34 @@ class TransformerStrategyBase(ABC):
             f'{type(self).__name__} does not support weight offload, which the colocation '
             'flow requires. Use a strategy with offload support (accelerate / native FSDP / deepspeed / megatron).')
 
+    def reload_params(self, model, params) -> None:
+        """Bring back only ``params`` from an offload; the rest stays offloaded, so is the offload record.
+
+        ZeRO-3 moves the parameter's shard (``ds_tensor``), everyone else its storage. A parameter already
+        on the device, and a strategy that never offloaded, need nothing.
+        """
+        import torch
+
+        device = getattr(self, '_offload_device', None)
+        if device is None:
+            return
+        wanted = {id(param) for param in params}
+        for param in self.unwrap_model(model).parameters():
+            if id(param) not in wanted:
+                continue
+            target = getattr(param, 'ds_tensor', None)
+            if not torch.is_tensor(target):
+                target = param
+            if hasattr(target, 'to_local'):
+                # A sharded tensor stays where its module placed it; the export stages its copy onto the device.
+                continue
+            if target.numel() > 0 and target.device.type == 'cpu':
+                target.data = target.data.to(device, non_blocking=False)
+            grad = getattr(param, 'grad', None)
+            if torch.is_tensor(grad) and grad.numel() > 0 and grad.device.type == 'cpu':
+                # Rebind storage: assigning a device tensor to a parameter that still sits on the host is rejected.
+                grad.data = grad.data.to(device, non_blocking=False)
+
     def optimizer_checkpoint_exists(self, output_dir: str) -> bool:
         """Whether this strategy's optimizer checkpoint is present in ``output_dir``.
 

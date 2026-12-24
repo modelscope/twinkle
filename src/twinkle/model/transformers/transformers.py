@@ -441,7 +441,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         attach_task = kwargs.pop('task', None)
         attach_num_labels = kwargs.pop('num_labels', None)
         attach_task_head_loader = kwargs.pop('task_head_loader', None)
-        self._decide_strategy(strategy, deepspeed_config=deepspeed_config)
+        self._decide_strategy(strategy, deepspeed_config=deepspeed_config, model_loader=model_loader)
         self.grad_scaler_config = grad_scaler_config
         if model_id is not None:
             model_id = HubOperation.download_model(model_id, revision=kwargs.get('revision'))
@@ -719,7 +719,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     def _decide_strategy(self,
                          strategy: Literal['accelerate', 'native_fsdp', 'deepspeed'],
-                         deepspeed_config: Dict[str, Any] = None):
+                         deepspeed_config: Dict[str, Any] = None,
+                         model_loader=None):
         if self.device_mesh is not None and self.device_mesh.pp_world_size > 1:
             raise ValueError(
                 f'The transformers backend has no pipeline-parallel runtime (pp_world_size='
@@ -732,10 +733,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         self._expert_parallel_applied = False
 
         if strategy == 'deepspeed':
+            # A loader that pins host tables while loading must see unflattened parameters, so
+            # partitioning has to wait until prepare_model_for_training has run (see wrap_model).
+            defer_zero3 = bool(getattr(model_loader, 'needs_full_params_during_load', False))
             self.strategy = DeepSpeedStrategy(
                 mixed_precision=self.mixed_precision,
                 deepspeed_config=deepspeed_config,
                 device_mesh=self.device_mesh,
+                zero3_init=not defer_zero3,
             )
         else:
             use_native_fsdp = self._enable_expert_parallel or strategy == 'native_fsdp'
@@ -3750,10 +3755,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         model = self.strategy.unwrap_model(self.model)
 
         def _checkpoint_tensor(tensor):
-            # Stage a (possibly CPU-offloaded) DTensor onto the device before the full_tensor all-gather.
+            # Stage a (possibly CPU-offloaded) DTensor or host tensor onto the device before the
+            # full_tensor all-gather.
             from torch.distributed.tensor import DTensor
             if isinstance(tensor, DTensor):
                 tensor = tensor.to(Torch.get_device(None), non_blocking=True)
+            elif tensor.device.type == 'cpu':
+                tensor = tensor.to(Torch.get_device(None))
             # A keep_vars state dict hands over the live parameters; publish them detached, as state_dict() does.
             return Torch.to_local_tensor(tensor).detach()
 
@@ -3778,6 +3786,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             live = {id(param): param for _, param in model.named_parameters()}
             read_params = list({id(value): live[id(value)]
                                 for value in published.values() if id(value) in live}.values())
+            # Only these are read, so only these come back from an offload: the training loop can then
+            # leave the base on the host instead of sharing the device with the sampler's weights.
+            self.strategy.reload_params(self.model, read_params)
         else:
             read_params = list(model.parameters())
 
