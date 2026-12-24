@@ -1,14 +1,18 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 import torch
+import transformers
 from functools import wraps
 from inspect import unwrap
+from packaging.version import Version
 from typing import Optional
 
 from twinkle import Platform
 from twinkle.patch import Patch
 from twinkle.utils.transformers_utils import is_flash_linear_attention_available, is_gated_delta_net
 from twinkle.utils.utils import call_with_supported_kwargs
+
+_TRANSFORMERS_GE_5_23 = Version(transformers.__version__) >= Version('5.23.0')
 
 
 def _find_gdn_class_pairs(module: Optional[torch.nn.Module], enable_sp: bool):
@@ -22,8 +26,10 @@ def _find_gdn_class_pairs(module: Optional[torch.nn.Module], enable_sp: bool):
         # Match concrete classes without inheriting support through the MRO.
         if not is_gated_delta_net(gdn):
             continue
-        # Qwen4Exp forwards varlen kwargs natively; its decoder also owns PLE and hyper-connections.
-        decoder_cls = None if type(gdn).__name__ == 'Qwen4ExpTextGatedDeltaNet' else type(layer)
+        # Since Transformers 5.23, replacing decoder.forward bypasses its checkpoint wrapper.
+        # These decoders already forward varlen kwargs, as does Qwen4Exp on older versions.
+        native_decoder = _TRANSFORMERS_GE_5_23 or type(gdn).__name__ == 'Qwen4ExpTextGatedDeltaNet'
+        decoder_cls = None if native_decoder else type(layer)
         pair = (decoder_cls, type(gdn))
         if pair not in class_pairs:
             class_pairs.append(pair)

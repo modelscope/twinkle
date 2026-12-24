@@ -338,6 +338,43 @@ class TestEncodeMatchesApplyChatTemplate:
         assert '<think>\n\n</think>\n\n<think>' not in got
         assert got.count('<think>') == got.count('</think>')
 
+    @pytest.mark.parametrize('turns', [1, 2])
+    def test_image_expansion_preserves_assistant_labels(self, template, turns):
+        from PIL import Image
+        from unittest.mock import patch
+
+        _skip_without_chat_template(template)
+        processor = template.processor
+        if not hasattr(processor, 'image_processor'):
+            pytest.skip('requires a local vision processor')
+        pytest.importorskip('qwen_vl_utils')
+        image = Image.new('RGB', (256, 256))
+        messages, reference = [], []
+        for answer in ('A', 'B')[:turns]:
+            messages.extend([Message(role='user', content='<image>Q', images=[image]),
+                             Message(role='assistant', content=answer)])
+            reference.extend([{'role': 'user', 'content': [{'type': 'image', 'image': image},
+                                                           {'type': 'text', 'text': 'Q'}]},
+                              {'role': 'assistant', 'content': [{'type': 'text', 'text': answer}]}])
+        expected = processor.apply_chat_template(reference, tokenize=True, return_dict=True, return_tensors='pt',
+                                                 preserve_thinking=True)
+        vision = processor.image_processor
+        with patch.object(vision, 'preprocess', wraps=vision.preprocess) as preprocess:
+            row = template.encode(Trajectory(messages=messages))
+        assert preprocess.call_count == 1
+        assert row['input_ids'] == expected['input_ids'][0].tolist()
+        assert row['input_ids'].count(processor.image_token_id) > turns
+        np.testing.assert_array_equal(row['pixel_values'], expected['pixel_values'])
+
+        text = template.encode(Trajectory(messages=[Message(role=m['role'], content=m['content'].replace('<image>', ''))
+                                                    for m in messages]))
+        # Labels are shifted: compare targets at their input positions, not the preceding logits.
+        aligned = list(zip(row['input_ids'], [-100] + row['labels'][:-1]))
+        assert all(label == -100 for token, label in aligned if token in template.placeholder_tokens)
+        assert [(token, label) for token, label in aligned if token not in template.placeholder_tokens] == list(
+            zip(text['input_ids'], [-100] + text['labels'][:-1]))
+        assert [label for label in row['labels'] if label != -100]
+
     def test_labels_align_with_input_ids(self, template):
         """Sanity: the assistant span is supervised, the prompt span is not."""
         _skip_without_chat_template(template)

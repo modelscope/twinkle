@@ -776,8 +776,16 @@ class Template:
                     labels = np.where(assistant_masks, input_ids, -100)
             else:
                 if kwargs.get('tokenize', True):
+                    media_ids = tuple(
+                        token for kind in self.media_types
+                        if (token := getattr(self.processor, f'{kind}_token_id', None)) is not None)
                     input_ids, labels, encoded = TokenizeByRound.tokenize_with_assistant_labels(
-                        self.tokenizer, self._apply_chat_template, trajectory, **kwargs)
+                        self.tokenizer,
+                        self._apply_chat_template,
+                        trajectory,
+                        media_ids=media_ids,
+                        processor_template=getattr(self.processor, 'chat_template', None),
+                        **kwargs)
                 else:
                     encoded = self._apply_chat_template(trajectory, **kwargs)
         else:

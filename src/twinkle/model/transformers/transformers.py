@@ -218,6 +218,24 @@ def _resolve_mm_graph_context(model, template):
     return contextlib.nullcontext()
 
 
+def _backbone_final_norm(model):
+    """The backbone's final-norm module for a HF model wrapper.
+
+    Pure-text CausalLM wrappers keep it at ``model.model.norm``; multimodal wrappers nest one
+    deeper at ``model.model.language_model.norm``. Heads declaring ``final_norm_hidden`` read
+    normed states, but a CausalLM forward only exposes pre-norm hidden states
+    (``hidden_states[-1]``), so the wrapper applies it itself.
+    """
+    backbone = getattr(model, 'model', None)
+    for owner in (backbone, getattr(backbone, 'language_model', None)):
+        norm = getattr(owner, 'norm', None)
+        if norm is not None:
+            return norm
+    raise ValueError(f'cannot locate the backbone final norm (model.model.norm or model.model.language_model.norm) '
+                     f'on {type(model).__name__}; a head that declares final_norm_hidden needs it to reproduce its '
+                     'reference readout.')
+
+
 @dataclass
 class OptimizerGroup(BaseOptimizerGroup):
     """Optimizer group for Transformers training."""
@@ -1235,12 +1253,22 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if meta is None and task == 'decision':
             raise ValueError(f'task {task!r} requires decision_meta in the batch (staged by its template _encode / '
                              'collate); got none.')
+        if meta is not None and 'input_ids' not in meta:
+            # Span-based decision heads locate their token spans on the collated (padded) ids, which
+            # exist only here: after collation, before the model forward rebuilds its call kwargs.
+            token_ids = inputs.get('input_ids')
+            if token_ids is not None:
+                meta = {**meta, 'input_ids': token_ids}
         inputs['return_dict'] = True
         if not head.encoder_backbone:
             inputs['output_hidden_states'] = True
 
         def _readout(module, args, kwargs, output):
             hidden_states = output.last_hidden_state if head.encoder_backbone else output.hidden_states[-1]
+            if getattr(head, 'final_norm_hidden', False) and not head.encoder_backbone:
+                # The CausalLM forward only exposes pre-norm hidden states; heads whose reference
+                # readout consumes normed states get the final norm applied here.
+                hidden_states = _backbone_final_norm(unwrapped_model)(hidden_states)
             lm_logits = output.logits if head.needs_lm_logits else None
             # The backbone's output dtype need not match its parameter dtype (autocast runs the final norm in
             # fp32); keep_fp32 heads carry fp32 parameters and upcast themselves, so align to the head dtype.

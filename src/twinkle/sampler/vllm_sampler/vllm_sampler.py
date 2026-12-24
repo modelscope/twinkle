@@ -155,7 +155,12 @@ class vLLMSampler(_EngineSampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         )
 
     async def _encode_single(self, feat, pooling_params, lora, multi_modal_data):
-        """Run a single pooling forward asynchronously, the counterpart of ``_engine_sample``."""
+        """Run a single pooling forward asynchronously, the counterpart of ``_engine_sample``.
+
+        ``task='decision'`` takes its own route: the engine's native decision head is scored without a LoRA
+        request and its raw logits come back untouched."""
+        if pooling_params.task == 'decision':
+            return await self._encode_decision_single(feat, pooling_params)
         lora_request, _disable_lora = lora
         return await self.engine.encode(
             prompt=engine_input_ids(feat),
@@ -166,10 +171,50 @@ class vLLMSampler(_EngineSampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         )
 
     async def _encode_batch(self, pooling_params, encoded_inputs, loras):
-        if pooling_params.task == 'decision':
-            # Only SGLang serves the decision pooler; a generation/classify engine has no such head.
-            raise NotImplementedError("vLLMSampler does not serve task 'decision'; use the SGLang sampler.")
+        """``task='decision'`` is scored record by record on the engine's native decision head, so this
+        only validates the route and returns ``None`` to send every input through ``_encode_single``."""
+        if pooling_params.task != 'decision':
+            return None
+        from .decision import VLLM_DECISION_FAMILIES
+
+        if pooling_params.decision_family not in VLLM_DECISION_FAMILIES:
+            raise NotImplementedError(
+                f'vLLM has no native pooler for decision family {pooling_params.decision_family!r}; the '
+                f'families it serves natively are {", ".join(VLLM_DECISION_FAMILIES)}. Use the SGLang '
+                'sampler for kev, or the transformers forward.')
+        if any(lora_request for lora_request, _disable_lora in loras):
+            raise ValueError("task 'decision' takes no adapter: the engine scores the decision head it "
+                             'loaded with the checkpoint and serves no per-request LoRA on this route. '
+                             'Merge the adapter first.')
         return None
+
+    async def _encode_decision_single(self, feat, pooling_params):
+        """Score one decision record on the engine's native decision head.
+
+        The record's ``decision_meta`` drives the request: clef rides as a token_classify
+        joint-schema read, d3 as a plain classify read of the raw answer-code logits. Either way
+        the raw logits come back untouched -- the caller masks and softmaxes them.
+        """
+        from .decision import DECISION_META_MISSING, decision_n_options, joint_schema
+
+        meta = feat.get('decision_meta') if isinstance(feat, dict) else None
+        if meta is None:
+            raise ValueError(DECISION_META_MISSING)
+        prompt = engine_input_ids(feat)
+        kwargs: Dict[str, Any] = {}
+        if pooling_params.decision_family == 'clef':
+            kwargs['extra_kwargs'] = {'joint_schema': joint_schema(meta, len(prompt))}
+        response = await self.engine.encode(prompt=prompt, pooling_params=pooling_params, **kwargs)
+        counts = decision_n_options(meta)
+        needed = sum(counts)
+        scored = len(response.data)
+        # clef returns exactly one logit per option of the record; d3 returns the raw logits of
+        # every answer code, of which the record's own codes are a prefix.
+        if (scored != needed if pooling_params.decision_family == 'clef' else scored < needed):
+            raise RuntimeError(f'the decision head scored {scored} options, but the record has {needed} '
+                               f'({counts}); the backend dropped part of the schema.')
+        response.meta = {'n_options': counts}
+        return response
 
     async def _aload_lora(self, adapter_path: Optional[str]):
         """Async :meth:`_load_lora`: resolve an adapter path to a ``LoRARequest`` on the event loop;

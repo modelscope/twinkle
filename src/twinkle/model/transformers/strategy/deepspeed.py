@@ -351,6 +351,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         """Context manager for loading pretrained weights: ``deepspeed.zero.Init`` under ZeRO-3
         (partition during ``from_pretrained``); no special context for ZeRO-1/2."""
         if self.is_zero_stage(3):
+            if not self._deepspeed_plugin.is_zero3_init_enabled():
+                return self._deferred_zero3_context()
+
             import deepspeed
 
             cfg = self._deepspeed_plugin.deepspeed_config
@@ -358,6 +361,19 @@ class DeepSpeedStrategy(TransformerStrategyBase):
                 cfg = getattr(cfg, 'config', cfg)
             return deepspeed.zero.Init(config_dict_or_path=cfg)
         return nullcontext()
+
+    @contextmanager
+    def _deferred_zero3_context(self):
+        """Suppress Transformers' own zero.Init while the loader needs full parameters."""
+        from transformers.integrations import deepspeed as hf_deepspeed
+
+        # The active config can belong to another plugin or an enclosing load context.
+        previous = hf_deepspeed._hf_deepspeed_config_weak_ref
+        hf_deepspeed.unset_hf_deepspeed_config()
+        try:
+            yield
+        finally:
+            hf_deepspeed._hf_deepspeed_config_weak_ref = previous
 
     def wrap_model(self, model, *args):
         """Wrap model with DeepSpeed via ``accelerator.prepare``.
@@ -368,6 +384,12 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         """
         if self.is_zero_stage(3):
             self._force_reentrant_gradient_checkpointing(model)
+            if not self._deepspeed_plugin.is_zero3_init_enabled():
+                import deepspeed
+
+                # Partition after the loader has placed frozen host tables. Init only moves parameters.
+                deepspeed.zero.Init(module=model, config_dict_or_path=self._deepspeed_plugin.deepspeed_config)
+                model.to(self.accelerator.device)
         apply_patch(model, DeepSpeedLeafModulesPatch)
         apply_patch(model, DeepSpeedModulesToSavePatch)
 
