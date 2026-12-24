@@ -616,7 +616,6 @@ class TwinkleWorkerExtension:
 
         if peft_config and base_sync_done:
             from twinkle.patch.vllm_lora_weights import make_tensor_lora_request
-
             from .moe_lora_layout import fuse_packed_expert_lora, has_fused_expert_lora, has_packed_expert_lora
 
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}

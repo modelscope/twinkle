@@ -11,6 +11,7 @@ from sglang.srt.lora import utils as _lora_utils
 from sglang.srt.lora.utils import get_stacked_multiply as _default_stacked_multiply
 from sglang.srt.models.qwen3_5 import (Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration, Qwen3_5MoeForCausalLM,
                                        Qwen3_5MoeForConditionalGeneration)
+
 try:
     from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 except ImportError:
@@ -94,7 +95,6 @@ TwinkleQwen3_5ForCausalLM.__name__ = 'Qwen3_5ForCausalLM'
 TwinkleQwen3_5MoeForCausalLM.__name__ = 'Qwen3_5MoeForCausalLM'
 TwinkleQwen3_5ForConditionalGeneration.__name__ = 'Qwen3_5ForConditionalGeneration'
 TwinkleQwen3_5MoeForConditionalGeneration.__name__ = 'Qwen3_5MoeForConditionalGeneration'
-
 
 EntryClass = [
     TwinkleQwen3_5ForCausalLM,

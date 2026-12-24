@@ -1,8 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import re
-from typing import Dict, Tuple
-
 import torch
+from typing import Dict, Tuple
 
 # Per-expert packed MoE LoRA keys, e.g.
 # ``model.language_model.layers.0.mlp.experts.7.gate_up_proj.lora_A.weight``.
@@ -70,18 +69,14 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
                              f'down B {tuple(down_b.shape)}')
 
         stacked = {
-            ('gate_up_proj', 'lora_A'): torch.empty((num_experts, rank, gate_up_a.shape[1]),
-                                                    dtype=gate_up_a.dtype,
-                                                    device=gate_up_a.device),
-            ('gate_up_proj', 'lora_B'): torch.empty((gate_up_b.shape[0], rank, num_experts),
-                                                    dtype=gate_up_b.dtype,
-                                                    device=gate_up_b.device),
-            ('down_proj', 'lora_A'): torch.empty((num_experts, rank, down_a.shape[1]),
-                                                 dtype=down_a.dtype,
-                                                 device=down_a.device),
-            ('down_proj', 'lora_B'): torch.empty((down_b.shape[0], rank, num_experts),
-                                                 dtype=down_b.dtype,
-                                                 device=down_b.device),
+            ('gate_up_proj', 'lora_A'):
+            torch.empty((num_experts, rank, gate_up_a.shape[1]), dtype=gate_up_a.dtype, device=gate_up_a.device),
+            ('gate_up_proj', 'lora_B'):
+            torch.empty((gate_up_b.shape[0], rank, num_experts), dtype=gate_up_b.dtype, device=gate_up_b.device),
+            ('down_proj', 'lora_A'):
+            torch.empty((num_experts, rank, down_a.shape[1]), dtype=down_a.dtype, device=down_a.device),
+            ('down_proj', 'lora_B'):
+            torch.empty((down_b.shape[0], rank, num_experts), dtype=down_b.dtype, device=down_b.device),
         }
         for index in range(num_experts):
             stacked[('gate_up_proj', 'lora_A')][index] = fused.pop(names[('gate_up_proj', 'lora_A')][index])
@@ -93,12 +88,12 @@ def fuse_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> Tuple[Dict[str,
         if leftover:
             raise ValueError(f'{prefix} mixes packed and split per-expert MoE LoRA layouts, e.g. {leftover[:2]}')
 
-        fused[f'{prefix}.base_layer.lora_A.weight'] = stacked[('gate_up_proj', 'lora_A')].reshape(
-            rank * num_experts, -1)
-        fused[f'{prefix}.base_layer.lora_B.weight'] = stacked[('gate_up_proj', 'lora_B')].reshape(
-            gate_up_b.shape[0], rank * num_experts)
+        fused[f'{prefix}.base_layer.lora_A.weight'] = stacked[('gate_up_proj',
+                                                               'lora_A')].reshape(rank * num_experts, -1)
+        fused[f'{prefix}.base_layer.lora_B.weight'] = stacked[('gate_up_proj',
+                                                               'lora_B')].reshape(gate_up_b.shape[0],
+                                                                                  rank * num_experts)
         fused[f'{prefix}.lora_A.weight'] = stacked[('down_proj', 'lora_A')].reshape(rank * num_experts, -1)
-        fused[f'{prefix}.lora_B.weight'] = stacked[('down_proj', 'lora_B')].reshape(
-            down_b.shape[0], rank * num_experts)
+        fused[f'{prefix}.lora_B.weight'] = stacked[('down_proj', 'lora_B')].reshape(down_b.shape[0], rank * num_experts)
 
     return fused, True

@@ -136,8 +136,10 @@ def _json_default(obj: Any) -> Any:
     raise TypeError(f'Object of type {type(obj).__name__} is not JSON serializable')
 
 
-def write_adapter(dst: str, state_dict: dict[str, Any], adapter_config: dict[str, Any],
-                  link_from: Optional[str] = None) -> None:
+def write_adapter(dst: str,
+                  state_dict: dict[str, Any],
+                  adapter_config: dict[str, Any],
+                  link_from: str | None = None) -> None:
     """Write ``state_dict`` and ``adapter_config`` as a peft adapter directory under ``dst``.
 
     Other files of ``link_from`` (tokenizer, readme) are symlinked in instead of copied.
