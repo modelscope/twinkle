@@ -24,20 +24,26 @@ _FINISH_REASON_MAP: dict[str, StopReason] = {
 }
 
 
-def _map_finish_reason(reason: str | None) -> StopReason:
-    if reason is None:
-        return 'length'
-    return _FINISH_REASON_MAP.get(str(reason), 'length')
-
-
 def vllm_engine_arg_names() -> Optional[set]:
-    """Names of the engine arguments the installed vllm accepts, or ``None`` when vllm is not
-    importable; a probe erroring for any other reason must raise, not disable downstream checks."""
+    """Names of the engine arguments the installed vLLM ``AsyncEngineArgs`` accepts, or ``None`` only
+    when vLLM is not importable; a probe erroring for any other reason must raise, not disable
+    downstream checks."""
     try:
         from vllm.engine.arg_utils import AsyncEngineArgs
     except ImportError:
         return None
-    return set(inspect.signature(AsyncEngineArgs).parameters) or None
+    accepted = set(getattr(AsyncEngineArgs, '__annotations__', {}) or {})
+    try:
+        accepted |= set(inspect.signature(AsyncEngineArgs).parameters)
+    except (TypeError, ValueError):
+        pass
+    return accepted or None
+
+
+def _map_finish_reason(reason: str | None) -> StopReason:
+    if reason is None:
+        return 'length'
+    return _FINISH_REASON_MAP.get(str(reason), 'length')
 
 
 def _logprob_text(item: Any, token_id: int) -> str:
@@ -656,10 +662,21 @@ class VLLMEngine(BaseSamplerEngine):
         # Some reward architectures build a token_classify pooler and reject task='classify': map
         # onto token_classify for those and read the reward off the last prompt token's row below.
         backend_task = None
-        if pooling_params.task == 'classify':
+        trim_last_row = False
+        if pooling_params.task == 'decision':
+            # Native decision heads: d3 serves a plain classify read (the raw answer-code logits),
+            # the clef pooler a token_classify read whose joint_schema the sampler attached. Both
+            # return their final per-option logits, so neither takes the last-row trim below.
+            if pooling_params.use_activation or pooling_params.normalize:
+                raise ValueError("task 'decision' returns the raw per-option logits; use_activation and "
+                                 'normalize have no meaning on this route and would silently double-normalise '
+                                 'the caller-side softmax.')
+            backend_task = 'token_classify' if pooling_params.decision_family == 'clef' else 'classify'
+        elif pooling_params.task == 'classify':
             supported = await self._supported_pooling_tasks()
             if supported is not None and 'classify' not in supported and 'token_classify' in supported:
                 backend_task = 'token_classify'
+                trim_last_row = True
         vllm_pooling = pooling_params.to_vllm(task=backend_task, **kwargs)
 
         if request_id is None:
@@ -697,7 +714,7 @@ class VLLMEngine(BaseSamplerEngine):
             raise RuntimeError('Pooling encode did not produce a result')
 
         raw = result.outputs.data
-        if backend_task == 'token_classify':
+        if trim_last_row:
             # token_classify returns one row per prompt token ([T, C]); the classify/reward readout
             # is the LAST prompt token's row -- the position a sequence-classification head scores.
             raw = raw[-1]
