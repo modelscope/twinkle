@@ -2,18 +2,18 @@
 from __future__ import annotations
 
 import json
-import logging
 import torch
 from collections.abc import Iterator
 
+from twinkle import get_logger
 from twinkle.utils.network import find_free_port
 from ...nccl_checkpoint_engine import MasterMetadata, NCCLCheckpointEngine
 from ...zmq_auth import recv_auth_pyobj
 # Re-exported for callers that import the pipeline internals from this module.
 from .pipeline import _GatherQueue  # noqa: F401
-from .pipeline import DeltaSyncMixin, _bucket_sliced, _FlushBucket, _FlushPiece, _prodshape, _ValuesPiece
+from .pipeline import DeltaSyncMixin, _bucket_sliced, _FlushBucket, _FlushPiece, _ValuesPiece
 
-logger = logging.getLogger(__name__)
+logger = get_logger()
 
 
 def _record_delta_flush_fp(side, seq, pos_u8, val_u8, rank):

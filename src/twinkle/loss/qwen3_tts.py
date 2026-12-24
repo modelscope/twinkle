@@ -10,6 +10,7 @@ class Qwen3TTSLoss(Loss):
 
     For multi-utterance batches the model's scalar Talker mean has lost the row boundaries.
     Retain its logits and use the collator's codec labels and row-major frame mask instead.
+    ``codec_mask`` is required: it carries the row boundaries the per-utterance mean depends on.
     """
 
     require_logps = False
@@ -39,7 +40,12 @@ class Qwen3TTSLoss(Loss):
         frame_loss = F.cross_entropy(logits.flatten(0, 1).float(), targets.flatten(), reduction='none')
         frame_loss = frame_loss.view_as(targets).mean(dim=1)
         mask = inputs.get('codec_mask') if isinstance(inputs, dict) else None
-        if mask is None or mask.size(0) == 1:
+        if mask is None:
+            # Without the row mask the residual term can only be averaged over every frame at once,
+            # which weights the utterances by length instead of equally. Refuse rather than compute it.
+            raise ValueError('codec_mask is required: it marks the real audio frames of every utterance; '
+                             'without it the residual term is averaged over all frames at once')
+        if mask.size(0) == 1:
             main = outputs['talker_loss']
             residual = frame_loss.mean()
         else:

@@ -41,7 +41,7 @@ class _CopyStorage(Storage):
 
 
 def _lease(tmp_path, storage, markers=('DONE',)):
-    staging = tempfile.mkdtemp(prefix='f17-lease-', dir=str(tmp_path))
+    staging = tempfile.mkdtemp(prefix='lease-', dir=str(tmp_path))
     target = str(tmp_path / 'shared-target')
     return WriteLease(staging, target, markers=markers, storage=storage)
 
@@ -113,7 +113,7 @@ def _seal_worker(rank, world, init_file, target, out_dir):
     dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=world)
     try:
         storage = _CopyStorage()
-        staging = tempfile.mkdtemp(prefix=f'f17-rank{rank}-')
+        staging = tempfile.mkdtemp(prefix=f'rank{rank}-')
         lease = WriteLease(staging, target, markers=('DONE',), storage=storage)
         with open(os.path.join(staging, f'rank{rank}.bin'), 'w') as f:
             f.write('w')

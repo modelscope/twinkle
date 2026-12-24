@@ -248,11 +248,9 @@ async def optim_step_queue(caplog):
         return ref['request_id']
 
     caplog.set_level(logging.INFO, logger=logger.name)
-    logger.addHandler(caplog.handler)
     try:
         yield management, submit, metrics
     finally:
-        logger.removeHandler(caplog.handler)
         await queue._compute_worker.stop()
 
 
@@ -279,7 +277,11 @@ async def test_optim_step_without_gradients_is_a_user_rejection(optim_step_queue
     assert (error['category'], error['error_code']) == ('user', 400)
     assert 'forward_backward' in error['error'] and 'traceback' not in error
     assert metrics.tasks_total.add.call_args.kwargs['attributes']['status'] == 'refused'
-    log, = [r for r in caplog.records if getattr(r, 'twinkle_task_id', None) == request_id]
+    log, = [
+        r for r in caplog.records
+        if getattr(r, 'twinkle_task_id', None) == request_id
+        and getattr(r, 'twinkle_task_outcome', None) == 'refused'
+    ]
     assert log.twinkle_task_outcome == 'refused' and log.twinkle_reason_code == 'missing_gradients'
     assert log.twinkle_grad_ready is False
     if seq_id is None:

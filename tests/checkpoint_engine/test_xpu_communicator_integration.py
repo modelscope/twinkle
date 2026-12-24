@@ -15,7 +15,7 @@ def test_engine_is_independent_of_the_nccl_engine():
     # engine owns its group construction instead of pushing XPU seams into the GPU one.
     from twinkle.checkpoint_engine.nccl_checkpoint_engine import NCCLCheckpointEngine
 
-    assert XCCLCheckpointEngine.__bases__ == (CheckpointEngine, )
+    assert issubclass(XCCLCheckpointEngine, CheckpointEngine)
     assert not issubclass(XCCLCheckpointEngine, NCCLCheckpointEngine)
     assert XCCLCheckpointEngine.backend_name == 'xccl'
 

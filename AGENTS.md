@@ -96,6 +96,7 @@ If an essential step is private, expose an appropriately scoped public API in it
 
 ## 4. Implementation and Code Quality
 
+- Use the `swift-twinkle-dev` skill to write and review code. Install it with `curl -fsSL https://www.modelscope.cn/skills/install.sh | bash -s -- swift/swift-twinkle-dev`.
 - Write and obtain confirmation on a plan before non-trivial features or refactors: scope, external contracts, invariants, component ownership, reuse, trade-offs, and acceptance criteria.
 - Read and implement by file group. Keep a durable progress record for multi-step tasks; do not repeatedly reread the whole repository before making changes.
 - During production-code authoring, do not add, modify, or run tests or temporary behavioral probes unless explicitly requested or included in the authorized regression task. At the end, run AST checks, `py_compile`, and `pyflakes` for changed Python files.
@@ -116,7 +117,7 @@ If an essential step is private, expose an appropriately scoped public API in it
 - Testing rules below apply in an authorized testing phase, not automatically during implementation. Before submission, fulfill the contribution test gates or report the submission as blocked.
 - Before writing tests, create `case | input | expected | failure it kills`. Derive cases from actual parsing, branching, tensor dtype/device/shape/grad, RNG ordering, versions, and optional-dependency behavior.
 - Use an independent oracle and reverse-verify regression tests: removing/reversing the fix must fail, restoring it must pass. Use test-local controls without altering the shared product working tree; if no safe control is available, mark reverse verification pending. Do not mock away the changed path or substitute degenerate parameters that skip it.
-- Reuse existing tests and parameterize related cases. Keep PR-tier tests small, CPU-only, and free of network/Ray/engine startup; schedule GPU, multi-rank, model-download, and live-service cases separately.
+- Reuse existing tests and parameterize related cases. Do not add test cases unless they are necessary; every case you add must be reliable and concise. Keep PR-tier tests small, CPU-only, and free of network/Ray/engine startup; schedule GPU, multi-rank, model-download, and live-service cases separately.
 - Reload written config/checkpoints and assert the persisted state. Check numerical tolerances against an independent reference and explain their basis.
 - A green smoke test or static check is not proof of full behavior. Runtime-verification claims require actual execution and evidence; unresolved checks remain pending.
 

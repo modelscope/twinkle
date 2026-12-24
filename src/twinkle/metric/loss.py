@@ -27,6 +27,7 @@ class LossMetric(Metric):
         self.grad_norm = None
         self.num_tokens = 0
         self.channel_loss = {}
+        self.loss_reduction = 'mean'
 
     @staticmethod
     def _deferred_tensor(value, *, integral=False):
@@ -61,19 +62,19 @@ class LossMetric(Metric):
             return
         loss = outputs['loss']
         loss_reduction = kwargs.get('loss_reduction', 'mean')
-        if loss_reduction == 'sum':
-            output_num_tokens = outputs.get('num_tokens')
-            if output_num_tokens is not None:
-                # Sum-reduction losses return float tensors (e.g. CrossEntropyLoss mask.sum().float());
-                # token denominators are integral, so keep the metric counter an int.
-                self.num_tokens = self._sum_value(self.num_tokens, output_num_tokens, integral=True)
-            else:
-                if not isinstance(inputs, list):
-                    inputs = [inputs]
-                for input in inputs:
-                    # Fallback for losses that do not expose an explicit token denominator in outputs.
-                    labels = input['labels']
-                    self.num_tokens = self._sum_value(self.num_tokens, (labels >= 0).sum(), integral=True)
+        self.loss_reduction = loss_reduction
+        output_num_tokens = outputs.get('num_tokens')
+        if output_num_tokens is not None:
+            # Sum-reduction losses return float tensors (e.g. CrossEntropyLoss mask.sum().float());
+            # token denominators are integral, so keep the metric counter an int.
+            self.num_tokens = self._sum_value(self.num_tokens, output_num_tokens, integral=True)
+        elif loss_reduction == 'sum':
+            if not isinstance(inputs, list):
+                inputs = [inputs]
+            for input in inputs:
+                # Fallback for losses that do not expose an explicit token denominator in outputs.
+                labels = input['labels']
+                self.num_tokens = self._sum_value(self.num_tokens, (labels >= 0).sum(), integral=True)
         grad_norm = kwargs.get('grad_norm')
         if grad_norm is not None:
             self.grad_norm = grad_norm
@@ -91,6 +92,7 @@ class LossMetric(Metric):
         self.grad_norm = None
         self.num_tokens = 0
         self.channel_loss = {}
+        self.loss_reduction = 'mean'
 
     def calculate(self):
         local_results = [{
@@ -118,7 +120,9 @@ class LossMetric(Metric):
                 current = channel_loss.setdefault(channel, [0.0, 0.0])
                 current[0] += stats[0]
                 current[1] += stats[1]
-        if num_tokens > 0:
+        # A sum-reduced loss reports the token total, so the per-token average divides by it; a
+        # pre-normalized loss already is per-token, so its steps average instead.
+        if self.loss_reduction == 'sum' and num_tokens > 0:
             avg_loss = total_loss / num_tokens
         elif total_count > 0:
             avg_loss = total_loss / total_count

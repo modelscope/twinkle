@@ -31,8 +31,6 @@ class WorkerMixin:
         """
         if not hasattr(self, '_actors'):
             raise RuntimeError('add_workers needs ray mode: a local component has no replicas to add.')
-        import ray
-
         from ._ray import RayHelper
         if n <= 0:
             return []

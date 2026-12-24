@@ -5,12 +5,11 @@ import transformers
 from functools import wraps
 from inspect import unwrap
 from packaging.version import Version
-from transformers.utils.import_utils import is_flash_linear_attention_available
 from typing import Optional
 
 from twinkle import Platform
 from twinkle.patch import Patch
-from twinkle.utils.transformers_utils import is_gated_delta_net
+from twinkle.utils.transformers_utils import is_flash_linear_attention_available, is_gated_delta_net
 from twinkle.utils.utils import call_with_supported_kwargs
 
 _TRANSFORMERS_GE_5_23 = Version(transformers.__version__) >= Version('5.23.0')

@@ -16,6 +16,9 @@ from .base import TransformerStrategyBase
 
 _OFFLOAD_BUFFER = '_offload_buffer'
 
+#: Byte budget of one ZeRO-3 read scope during a weight publication.
+_READ_CHUNK_BYTES = 1 << 30
+
 
 def _is_zero_optimizer(obj) -> bool:
     """A ZeRO optimizer owns ``offload_states`` / ``reload_states``. A torch Adam does not."""
@@ -246,6 +249,10 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             ZeRO-2 config is used.
         device_mesh: Model device mesh (unused by DeepSpeed but kept for
             interface parity with other strategies).
+        zero3_init: Partition parameters during ``from_pretrained`` (accelerate's default for
+            ZeRO-3). Set ``False`` when the loader must see full parameters while loading, e.g. to
+            pin a frozen host table before it gets flattened; ``wrap_model`` then partitions after
+            ``prepare_model_for_training`` has run.
     """
 
     def __init__(
@@ -253,6 +260,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         mixed_precision: Literal['no', 'fp8', 'fp16', 'bf16'] = 'bf16',
         deepspeed_config: Optional[Dict[str, Any]] = None,
         device_mesh=None,
+        zero3_init: bool = True,
     ):
         from accelerate import Accelerator
         from accelerate.utils import InitProcessGroupKwargs
@@ -261,7 +269,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         self.mixed_precision = mixed_precision
 
         config = deepspeed_config or {'zero_optimization': {'stage': 2}}
-        self._deepspeed_plugin = self._build_plugin(config)
+        self._deepspeed_plugin = self._build_plugin(config, zero3_init)
 
         self.accelerator = Accelerator(
             deepspeed_plugin=self._deepspeed_plugin,
@@ -297,11 +305,14 @@ class DeepSpeedStrategy(TransformerStrategyBase):
                 cfg[key] = value
 
     @staticmethod
-    def _build_plugin(config: Dict[str, Any]):
+    def _build_plugin(config: Dict[str, Any], zero3_init: bool = True):
         """Build a ``DeepSpeedPlugin`` from a raw config dict.
 
         Uses ``HfTrainerDeepSpeedConfig`` when available so that ``"auto"``
         values are resolved; falls back to a plain dict otherwise.
+
+        ``zero3_init`` is passed explicitly: accelerate otherwise defaults it to ``is_zero3()``,
+        which would silently bypass the deferred-partition path this strategy implements.
         """
         from accelerate.utils import DeepSpeedPlugin
 
@@ -309,9 +320,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             from transformers.integrations.deepspeed import HfTrainerDeepSpeedConfig
 
             hf_ds_config = HfTrainerDeepSpeedConfig(config)
-            return DeepSpeedPlugin(hf_ds_config=hf_ds_config)
+            return DeepSpeedPlugin(hf_ds_config=hf_ds_config, zero3_init_flag=zero3_init)
         except ImportError:
-            return DeepSpeedPlugin(hf_ds_config=config)
+            return DeepSpeedPlugin(hf_ds_config=config, zero3_init_flag=zero3_init)
 
     # -- state queries ------------------------------------------------------
 
@@ -1043,6 +1054,11 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             yield
         finally:
             self._release_after_read(model, zero_params)
+
+    def read_chunk_bytes(self) -> Optional[int]:
+        # A read scope allocates the gathered form of every parameter it is handed before the first
+        # collective, so one scope over the whole model peaks at a full model copy.
+        return _READ_CHUNK_BYTES if self.is_zero_stage(3) else None
 
     def _gather_for_read(self, model, zero_params) -> None:
         """Drain in-flight gathers, then bring ``zero_params`` to the full gathered state.

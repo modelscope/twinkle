@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from twinkle import DeviceMesh, Platform, torch_util
 from twinkle.utils import get_logger
+from twinkle.utils.transformers_utils import routed_expert_count
 
 logger = get_logger()
 _INITIALIZED_PARALLEL_ORDER = None
@@ -134,7 +135,7 @@ class MegatronStrategy:
             self.hf_config = AutoConfig.from_pretrained(self.model_dir, trust_remote_code=True)
         else:
             self.hf_config = config
-        num_experts = getattr(self.hf_config, 'num_experts', getattr(self.hf_config, 'num_local_experts', None))
+        num_experts = routed_expert_count(self.hf_config)
         if (num_experts not in (None, 0, 1) and (self.device_mesh.tp_world_size or 1) > 1
                 and not getattr(self.device_mesh, 'sequence_parallel', False)):
             # Megatron 0.15.3 requires sequence parallelism for MoE training when tensor

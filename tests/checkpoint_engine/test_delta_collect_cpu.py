@@ -1,6 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-# BucketedWeightSender two-process ipc:// round-trip, rebuild_ipc and TestMegatronDeltaSegments
-# are not covered here: they need a CUDA device or the megatron trainer harness.
 import asyncio
 from multiprocessing import Process, Queue
 
