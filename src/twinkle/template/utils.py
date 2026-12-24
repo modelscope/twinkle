@@ -444,67 +444,106 @@ def _assistant_content_cut(original, render_kwargs, messages, index, start, end)
     return cut
 
 
-def _decode_tokens(tokenizer: 'PreTrainedTokenizer', token_ids: List[int]) -> str:
-    params = inspect.signature(tokenizer.decode).parameters
-    decode_kwargs: Dict[str, Any] = {}
-    if 'skip_special_tokens' in params:
-        decode_kwargs['skip_special_tokens'] = False
-    if 'clean_up_tokenization_spaces' in params:
-        decode_kwargs['clean_up_tokenization_spaces'] = False
-    return tokenizer.decode(token_ids, **decode_kwargs)
-
-
-def _resolve_prefix_length(
-    tokenizer: Optional['PreTrainedTokenizer'],
-    full_ids: List[int],
-    partial_ids: List[int],
-    *,
-    is_start: bool,
-) -> Optional[int]:
-    """Return the token index in ``full_ids`` aligned with the end of ``partial_ids``.
-
-    Returns ``len(partial_ids)`` on an exact token prefix match. When tokenization merges across
-    the boundary (e.g. ``<think>\\n`` + ``\\n</think>`` merging ``\\n`` into ``\\n\\n``), verifies
-    decoded text-prefix equivalence from the divergence point and returns the aligned boundary.
-    Returns ``None`` when ``partial_ids`` is not a prefix of ``full_ids`` even in decoded text.
-    """
-    if full_ids[:len(partial_ids)] == partial_ids:
-        return len(partial_ids)
-    if tokenizer is None or not callable(getattr(tokenizer, 'decode', None)):
-        return None
-    lcp = 0
-    limit = min(len(full_ids), len(partial_ids))
-    while lcp < limit and full_ids[lcp] == partial_ids[lcp]:
-        lcp += 1
-    if lcp == len(full_ids):
-        return None
-    # Anchor with one preceding token so stateful decoders (e.g. SentencePiece) keep identical
-    # whitespace handling on both slices.
-    anchor = max(0, lcp - 1)
-    anchor_text = _decode_tokens(tokenizer, partial_ids[anchor:lcp]) if anchor < lcp else ''
-    partial_tail = _decode_tokens(tokenizer, partial_ids[anchor:])
-    if len(partial_tail) <= len(anchor_text):
-        return None
-    for end in range(lcp + 1, len(full_ids) + 1):
-        full_span = _decode_tokens(tokenizer, full_ids[anchor:end])
-        if full_span.startswith(partial_tail):
-            # A straddling token belongs to neither side (matches fast-path offset_mapping):
-            # skip past it for a span start, stop before it for a span end.
-            if len(full_span) > len(partial_tail):
-                return end if is_start else end - 1
-            return end
-        if not (partial_tail.startswith(full_span) or full_span.endswith('\ufffd')):
-            return None
-    return None
-
-
 class TokenizeByRound:
     """Tokenize by encoding messages round-by-round, deriving boundaries from consecutive encode
     results; assistant prefixes are excluded from labels via add_generation_prompt=True.
 
-    Boundaries are prefix-encode LENGTHS: the caller must hand in a normalized message list
-    (multiple system messages already collapsed), or full and prefix encodes disagree and labels shift.
+    Boundaries align prefix encodes against ``full_ids`` (exact token-prefix length, or decoded
+    text-prefix alignment via ``tokenizer.decode`` when tokenization merges across the seam). The
+    caller must hand in a normalized message list (multiple system messages already collapsed), or
+    full and prefix encodes disagree and labels shift.
     """
+
+    @staticmethod
+    def _build_decode_kwargs(tokenizer: 'PreTrainedTokenizer') -> Dict[str, Any]:
+        params = inspect.signature(tokenizer.decode).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        decode_kwargs: Dict[str, Any] = {}
+        if has_var_kw or 'skip_special_tokens' in params:
+            decode_kwargs['skip_special_tokens'] = False
+        if has_var_kw or 'clean_up_tokenization_spaces' in params:
+            decode_kwargs['clean_up_tokenization_spaces'] = False
+        return decode_kwargs
+
+    @staticmethod
+    def _resolve_prefix_boundary(
+        tokenizer: Optional['PreTrainedTokenizer'],
+        full_ids: List[int],
+        partial_ids: List[int],
+    ) -> Optional[Tuple[int, int]]:
+        """Return ``(before_straddle, after_straddle)`` in ``full_ids`` for ``partial_ids``.
+
+        Returns ``(len(partial_ids), len(partial_ids))`` on an exact token prefix match. When
+        tokenization merges across the boundary (e.g. ``<think>\\n`` + ``\\n</think>`` merging
+        ``\\n`` into ``\\n\\n``), verifies decoded text-prefix equivalence from the divergence
+        point and returns ``(end - 1, end)`` when the boundary token straddles both sides or
+        ``(end, end)`` on an exact text match. Returns ``None`` when ``partial_ids`` is not a
+        prefix of ``full_ids`` even in decoded text.
+        """
+        if full_ids[:len(partial_ids)] == partial_ids:
+            length = len(partial_ids)
+            return length, length
+        if tokenizer is None or not callable(getattr(tokenizer, 'decode', None)):
+            return None
+        lcp = 0
+        limit = min(len(full_ids), len(partial_ids))
+        while lcp < limit and full_ids[lcp] == partial_ids[lcp]:
+            lcp += 1
+        if lcp == len(full_ids):
+            return None
+        decode_kwargs = TokenizeByRound._build_decode_kwargs(tokenizer)
+
+        def decode(ids: List[int]) -> str:
+            return tokenizer.decode(ids, **decode_kwargs)
+
+        # Anchor with one preceding token so stateful decoders (e.g. SentencePiece) keep identical
+        # whitespace handling on both slices.
+        anchor = max(0, lcp - 1)
+        anchor_text = decode(partial_ids[anchor:lcp]) if anchor < lcp else ''
+        partial_tail = decode(partial_ids[anchor:])
+        if not partial_tail or partial_tail == anchor_text:
+            return None
+
+        # Exponentially probe for an upper bound covering partial_tail, then binary-search
+        # for the minimal end index (1 decode for common single-token merges, O(D log D) worst case).
+        lo = lcp
+        step = 1
+        replacement_steps = 0
+        hi = None
+        hi_span = ''
+        while lo < len(full_ids):
+            probe = min(len(full_ids), lo + step)
+            full_span = decode(full_ids[anchor:probe])
+            if full_span.startswith(partial_tail):
+                hi = probe
+                hi_span = full_span
+                break
+            if partial_tail.startswith(full_span):
+                lo = probe
+                step *= 2
+                replacement_steps = 0
+            elif (full_span.endswith('\ufffd') and replacement_steps < 3
+                  and partial_tail.startswith(full_span.rstrip('\ufffd'))):
+                # Multi-byte UTF-8 sequence (at most 3 continuation bytes): step one token at a time.
+                lo = probe
+                step = 1
+                replacement_steps += 1
+            else:
+                return None
+        if hi is None:
+            return None
+
+        left, right = lo + 1, hi
+        while left < right:
+            mid = (left + right) // 2
+            if decode(full_ids[anchor:mid]).startswith(partial_tail):
+                right = mid
+            else:
+                left = mid + 1
+        full_span = hi_span if left == hi else decode(full_ids[anchor:left])
+        if len(full_span) > len(partial_tail):
+            return left - 1, left
+        return left, left
 
     @staticmethod
     def tokenize_with_assistant_labels(tokenizer: 'PreTrainedTokenizer', encode_func: Callable, trajectory: Trajectory,
@@ -512,7 +551,8 @@ class TokenizeByRound:
         """Tokenize trajectory and generate labels for assistant turns.
 
         Args:
-            tokenizer: Fast tokenizer for full-render offsets, or None for verified round encoders.
+            tokenizer: Fast tokenizer for full-render offsets (and ``decode`` for BPE boundary
+                alignment in the round-by-round fallback), or None for exact-prefix round encoders.
             encode_func: Function to encode a trajectory. Must support add_generation_prompt.
             trajectory: The trajectory containing messages.
 
@@ -564,12 +604,12 @@ class TokenizeByRound:
                     labels[index] = full_ids[index]
             return full_ids, labels, encoded
 
-        def render_length(prefix, add_generation_prompt=False):
+        def render_boundary(prefix, add_generation_prompt=False):
             partial_trajectory = copy(trajectory)
             partial_trajectory['messages'] = list(prefix)
             partial_ids = _coerce_ids_to_list(
                 encode_func(partial_trajectory, add_generation_prompt=add_generation_prompt, **kwargs)['input_ids'])
-            boundary = _resolve_prefix_length(tokenizer, full_ids, partial_ids, is_start=add_generation_prompt)
+            boundary = TokenizeByRound._resolve_prefix_boundary(tokenizer, full_ids, partial_ids)
             if boundary is None:
                 raise ValueError('Chat template is not prefix-stable and cannot provide safe assistant boundaries')
             return boundary
@@ -577,9 +617,10 @@ class TokenizeByRound:
         for i, msg in enumerate(messages):
             if msg['role'] != 'assistant':
                 continue
-            # start: after the assistant prefix, which the add_generation_prompt encode includes
-            start_pos = render_length(messages[:i], add_generation_prompt=True)
-            end_pos = render_length(messages[:i + 1])
+            # Exclude any token straddling the boundary (matches fast-path offset_mapping):
+            # start after a straddling opening token, end before a straddling closing token.
+            start_pos = render_boundary(messages[:i], add_generation_prompt=True)[1]
+            end_pos = render_boundary(messages[:i + 1])[0]
             for j in range(start_pos, min(end_pos, len(full_ids))):
                 labels[j] = full_ids[j]
 
