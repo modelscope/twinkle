@@ -19,7 +19,7 @@ by <a href="https://modelscope.cn/home">ModelScope</a> & <a href="https://www.cm
 </p>
 
 <p align="center">
-        <a href="https://modelscope.github.io/twinkle-web/docs/">英文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/zh/docs/">中文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/">Twinkle 站点</a> &nbsp
+        <a href="https://arxiv.org/abs/2612.07153">论文</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/docs/">英文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/zh/docs/">中文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/">Twinkle 站点</a> &nbsp
 </p>
 
 ## 📖 目录
@@ -36,6 +36,7 @@ by <a href="https://modelscope.cn/home">ModelScope</a> & <a href="https://www.cm
 - [多租户](#%E5%A4%9A%E7%A7%9F%E6%88%B7)
 - [Twinkle 模块化生态系统](#%EF%B8%8F-twinkle-%E6%A8%A1%E5%9D%97%E5%8C%96%E7%94%9F%E6%80%81%E7%B3%BB%E7%BB%9F)
 - [许可证](#%E8%AE%B8%E5%8F%AF%E8%AF%81)
+- [引用](#-%E5%BC%95%E7%94%A8)
 
 ## ✨ Twinkle 是什么？
 
@@ -131,6 +132,7 @@ Twinkle✨支持相同的算法接口运行在单GPU、torchrun多机、Ray、Cl
   - **训练服务**：独占全参训练、按需训练、SentenceTransformer 训练、多租户可观测性与运维。
   - **评测**：基于 EvalScope 的 Agentic 评测器，支持多模态评测。
   - **硬件**：支持昇腾 Ascend NPU、昆仑芯 XPU、沐曦 MACA GPU。
+- 🎉2026-12-04 Twinkle 论文已发布在 arXiv，可点击[这里](https://arxiv.org/abs/2612.07153)阅读。
 - 🎉2026-08-12 ModelScope的训练服务部署为[Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B)。
 - 🎉2026-08-04 支持沙箱环境下的多轮RL训练：模型生成的代码可在隔离的 [AgentENV](https://github.com/kvcache-ai/AgentENV) Firecracker microVM 或 OpenEnv 服务中执行，两个后端共用同一份 `train.py`。参考 [cookbook](cookbook/rl/envs) 和[部署文档](docs/source_zh/使用指引/Agentic%20RL部署与训练.md)。
 - 🎉2026-05-20 支持DeepSeek-V4-Flash and DeepSeek-V4-Pro系列模型。
@@ -434,3 +436,17 @@ for epoch in range(3):
 ## 许可证
 
 Twinkle 采用 Apache 2.0 许可证。 [许可证原文](https://github.com/modelscope/twinkle/blob/main/LICENSE) 模型与数据集请参考其原始资源页面并遵循对应许可证。
+
+## 📎 引用
+
+```bibtex
+@misc{zhao2026twinklecomposabletrainingasaserviceinfrastructure,
+      title={Twinkle: A Composable Training-as-a-Service Infrastructure for Multi-Tenant Post-Training},
+      author={Yuze Zhao and Peixiang Tan and Yunlin Mao and Kaiwen Wei and Jinghan Hu and Jialin Li and Lingchen Cai and Yingda Chen and Meiqing Zhang},
+      year={2026},
+      eprint={2612.07153},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2612.07153},
+}
+```

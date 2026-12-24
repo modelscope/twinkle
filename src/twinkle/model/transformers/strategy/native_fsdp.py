@@ -12,7 +12,8 @@ from twinkle.model.state_dict_utils import collect_local_state, is_lora_state_ke
 from twinkle.utils import DeviceMesh, Platform, get_logger, torch_util
 from twinkle.utils.framework import Torch
 from twinkle.utils.torch_utils import clone_state_dict_to_cpu
-from .base import TransformerStrategyBase, fsdp_pretrained_load_context
+from .base import (TransformerStrategyBase, enable_moe_unused_param_sync, fsdp_pretrained_load_context,
+                   resolve_frozen_towers, settle_frozen_tower)
 from .mixed_precision import parse_mp_overrides
 
 if TYPE_CHECKING:
@@ -22,6 +23,31 @@ logger = get_logger()
 
 PEFT_BASE_PREFIX = 'base_model.model.'
 PEFT_BASE_LAYER_SEGMENT = 'base_layer'
+
+
+def _register_empty_experts_grad_hook(experts_mod: nn.Module) -> None:
+    """Ensure zero-token ranks still contribute zero grads to the EP-FSDP reduce-scatter.
+
+    A rank whose local experts receive no routed tokens has an empty experts input and
+    produces no gradients for its expert parameters. FSDP2 then skips the experts
+    reduce-scatter on that rank while its EP-FSDP peers issue it, deadlocking the
+    collective. This pre-forward hook runs after FSDP2's unshard hook and links the
+    trainable (unsharded) expert parameters into the autograd graph so their full-shape
+    zero gradients are emitted.
+    """
+    if getattr(experts_mod, '_twinkle_empty_experts_grad_hook', False):
+        return
+
+    def _pre_forward_hook(module, args, kwargs):
+        if args and isinstance(args[0], torch.Tensor) and args[0].numel() == 0:
+            from twinkle.kernel.ops import preserve_empty_experts_grad
+            wrapped = preserve_empty_experts_grad(args[0], module)
+            if wrapped is not args[0]:
+                args = (wrapped, ) + args[1:]
+        return args, kwargs
+
+    experts_mod.register_forward_pre_hook(_pre_forward_hook, with_kwargs=True)
+    experts_mod._twinkle_empty_experts_grad_hook = True
 
 
 def _shard_fp32_modules(model, *, mesh, reshard_after_forward):
@@ -169,9 +195,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             expert_params = _collect_expert_params(model) if self.enable_ep else None
             # Caller-declared frozen towers (swift passes the module paths) stay out of sharding, so a
             # text-only batch does not have to run them and no dummy media is injected for them.
-            frozen_tower_params = set()
-            for path in self.fsdp_config.get('ignored_modules') or ():
-                frozen_tower_params.update(model.get_submodule(path).parameters())
+            frozen_towers = resolve_frozen_towers(model, self.fsdp_config.get('ignored_modules'))
+            frozen_tower_params = {param for _, tower in frozen_towers for param in tower.parameters()}
             ignored = (expert_params or set()) | frozen_tower_params or None
 
             layers = _get_decoder_layers(model)
@@ -202,6 +227,7 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     )
                     if hasattr(experts_mod, 'set_gradient_divide_factor'):
                         experts_mod.set_gradient_divide_factor(world_size)
+                    _register_empty_experts_grad_hook(experts_mod)
                     layer_mod._fsdp_modules.append(experts_mod)
 
                 fully_shard(
@@ -220,6 +246,8 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 mp_policy=mp_policy,
                 ignored_params=ignored,
             )
+
+            enable_moe_unused_param_sync(model)
 
             if use_meta:
                 device_type = self.device_mesh.device_type or 'cuda'
@@ -244,18 +272,23 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                 _setup_manual_prefetch([lp[0] for lp in layer_pairs])
 
             # FSDP2 neither shards nor device-places ignored_params; place frozen towers on the local
-            # device explicitly, restoring their weights from the captured source under meta broadcast.
+            # device, restoring their weights from the captured source under meta broadcast.
             local_device = torch.device(Platform.get_local_device())
-            for path in self.fsdp_config.get('ignored_modules') or ():
-                tower = model.get_submodule(path)
+            for path, tower in frozen_towers:
                 if use_meta:
-                    tower_sd = {
-                        k[len(path) + 1:]: v
-                        for k, v in (original_sd or {}).items() if k.startswith(path + '.')
-                    }
+                    # original_sd is keyed like the wrapper's state dict (a PEFT wrapper prefixes
+                    # base_model.model.), so resolve tower keys through the shared candidates, not by path.
+                    tower_sd = {}
+                    for name in tower.state_dict():
+                        source_key = next(
+                            (c for c in _source_key_candidates(f'{path}.{name}') if c in (original_sd or {})), None)
+                        if source_key is not None:
+                            tower_sd[name] = original_sd[source_key]
                     if tower_sd:
                         tower.load_state_dict(tower_sd, strict=False, assign=True)
-                tower.to(local_device)
+                # Ignored params escape FSDP's mixed-precision cast; settle_frozen_tower aligns the
+                # tower with the compute dtype (minicpmo4_5 frozen vpm, Step3-VL).
+                settle_frozen_tower(tower, device=local_device, param_dtype=mp_policy.param_dtype)
 
             if ep_enabled:
                 _rebuild_ep_param_groups(model)

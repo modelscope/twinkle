@@ -35,10 +35,31 @@ concurrency:
 
 env:
   MODELSCOPE_ENVIRONMENT: ci
+  # The image's baked MODELSCOPE_CACHE lives inside the disposable container and shadows the
+  # warm-cache mount; point it at the mount so downloads outlive the job.
+  MODELSCOPE_CACHE: /root/.cache/modelscope
   MODELSCOPE_API_TOKEN: ${{ secrets.MODELSCOPE_API_TOKEN }}
   GPUS_PER_SLOT: 2
 
 jobs:
+  # The object-storage tests need s3fs + moto (a local mock S3), not a GPU. They run in a clean environment of
+  # their own, so installing them never touches the accelerator images (and never conflicts with their pins).
+  storage:
+    name: storage (mock S3, CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[test]'
+      - run: >-
+          python -m pytest -q tests/utils/test_object_storage.py tests/utils/test_object_storage_options.py
+          tests/utils/test_f17_storage_lease_cache.py tests/model/test_model_base.py
+          tests/transformers/test_remote_save_failures.py
   test:
     strategy:
       fail-fast: false
@@ -46,25 +67,18 @@ jobs:
         include:
           - accelerator: cuda
             runner: gpu
-            image: ${{ vars.CI_GPU_IMAGE }}
+            # A fork PR cannot read repository variables, so `vars.CI_GPU_IMAGE` alone resolves to
+            # the empty string: no container, and the job runs on the host's own python. The
+            # fallback keeps every PR in the same image the trunk uses.
+            image: ${{ vars.CI_GPU_IMAGE || 'modelscope-registry.us-west-1.cr.aliyuncs.com/modelscope-repo/modelscope:ubuntu22.04-cuda13.0.3-py312-torch2.14.0-vllm0.33.0-modelscope1.40.3-swift4.6.0' }}
             options: --gpus all --shm-size=16gb
-          - accelerator: npu
-            runner: linux-aarch64-a2-1
-            image: ascendai/cann:8.3.rc2-910b-ubuntu22.04-py3.11
-            options: >-
-              --privileged
-              --device=/dev/davinci0 --device=/dev/davinci1
-              --device=/dev/davinci2 --device=/dev/davinci3
-              --device=/dev/davinci_manager --device=/dev/devmm_svm --device=/dev/hisi_hdc
-              --volume=/usr/local/Ascend/driver:/usr/local/Ascend/driver:ro
-              --volume=/usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro
-              --volume=/etc/ascend_install.info:/etc/ascend_install.info:ro
+          # No npu leg: no ascend runner is registered, so it sat pending forever.
     name: test (${{ matrix.accelerator }})
     runs-on: [self-hosted, "${{ matrix.runner }}"]
     timeout-minutes: 240
     container:
       image: ${{ matrix.image }}
-      options: ${{ matrix.options }} --volume=${{ vars.CI_MODELSCOPE_CACHE }}:/root/.cache/modelscope
+      options: ${{ matrix.options }} --volume=${{ vars.CI_MODELSCOPE_CACHE || '/data/modelscope/model_scope_cache' }}:/root/.cache/modelscope
     steps:
       - uses: actions/checkout@v4
       - if: matrix.accelerator == 'cuda'
@@ -75,7 +89,11 @@ jobs:
       # dependency version installs it itself, inside the test.
       - run: |
           pip install --no-deps -e . -e ./twinkle_cs/client -e ./twinkle_cs/server
-          pip install hypothesis pytest pytest-asyncio pytest-xdist grimp jieba nltk rouge
+          # tinker is pinned to the version twinkle_cs/client and twinkle_cs/server declare: an
+          # unpinned install pulls a newer SDK that conflicts with both and changes the datum API
+          # the tests assert against. redis follows the server's own lower bound. ray[serve] adds the
+          # serve extras (grpc_reflection) the image's ray lacks; the extra keeps the image's ray version.
+          pip install hypothesis pytest pytest-asyncio pytest-xdist grimp jieba nltk rouge "tinker==0.16.1" "redis>=5.0" "ray[serve]"
       # `&&` binds tighter than `||`, so the parentheses are load-bearing: without them a PR
       # renders the literal `true` as pytest's argument.
       # ci_pytest.sh applies the legacy-GPU exclusions (.github/ci_legacy_ignore.txt) when the

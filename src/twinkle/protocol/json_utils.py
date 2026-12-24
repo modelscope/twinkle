@@ -6,11 +6,10 @@ import base64
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from io import BytesIO
-from numbers import Number
 from pydantic import BaseModel
 from typing import Any
 
-_PRIMITIVE_TYPES = (str, Number, bool, bytes, type(None))
+_PRIMITIVE_TYPES = (str, int, float, bool, bytes, type(None))
 
 
 def json_safe(obj: Any) -> Any:

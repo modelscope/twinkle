@@ -18,7 +18,8 @@ import numpy as np
 from twinkle_server.checkpoint import create_checkpoint_manager
 from twinkle_server.exceptions import EndpointUnavailableError, RequestRejectedError, ResourceNotFoundError
 from twinkle_server.lifecycle.envelope import envelope_from_record
-from twinkle_server.lifecycle.submit import backend_kwargs, resolve_twinkle_adapter_name, to_backend_inputs
+from twinkle_server.lifecycle.submit import (backend_kwargs, checked_template_kwargs, resolve_twinkle_adapter_name,
+                                             to_backend_inputs)
 from twinkle_server.sampler.submission import existing_sample, sample_submission
 from twinkle_server.sampler.weights import is_full_checkpoint, sample_with_checkpoint, sample_with_weights
 from twinkle_server.task_errors import task_error_payload
@@ -512,7 +513,9 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
         # is only reachable (and safe) when the deployment deliberately did not pin a template.
         with traced_operation('sampler.set_template'):
             await self.sampling_guard.run(
-                lambda: self.call_backend(self.sampler.set_template, body.template_cls, **backend_kwargs(body)),
+                lambda: self.call_backend(
+                    self.sampler.set_template, body.template_cls,
+                    **checked_template_kwargs(body.template_cls, backend_kwargs(body), sampler=True)),
                 exclusive=True)
         return sampler_types.SamplerSetTemplateResponse()
 

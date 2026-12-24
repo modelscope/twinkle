@@ -58,7 +58,7 @@ class SGLangSamplerTQ(SGLangSampler, GenerationSubmissionMixin):
             sampling_params.max_tokens = 1
             logprobs_only = True
 
-        image_data_list = [self._extract_image_data(feat) for feat in inputs_list]
+        image_data_list = [self._extract_media(feat) for feat in inputs_list]
         if is_trajectory:
             if self.template is None:
                 raise ValueError('Use set_template to add a template when trying to input Trajectory')
@@ -76,7 +76,7 @@ class SGLangSamplerTQ(SGLangSampler, GenerationSubmissionMixin):
         return await asyncio.gather(*(self._sample_single(
             feat,
             sampling_params,
-            image_data=image_data,
-            lora_name=lora_name,
+            image_data,
+            lora_name,
             logprobs_only=logprobs_only,
         ) for feat, image_data in zip(encoded_inputs, image_data_list)))

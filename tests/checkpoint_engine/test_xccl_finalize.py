@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""H02b T3: XCCLCheckpointEngine.finalize tears the channel down ONLY with the group.
+"""XCCLCheckpointEngine.finalize tears the channel down ONLY with the group.
 
 Under ``rebuild_group=False`` the channel stays alive for the next sync, so the socket, the ZMQ
 context and the communicator must all survive; with ``rebuild_group=True`` they are released.

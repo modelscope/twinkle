@@ -11,11 +11,23 @@ from typing import ClassVar, Optional
 from twinkle.processor.tasks import TASKS
 from twinkle.processor.tasks import TaskSpec as TaskRow
 
-__all__ = ['TaskSpec', 'get_task_spec_obj', 'TASK_SPECS', 'HEAD_MODULE_NAMES', 'head_state_prefixes']
+__all__ = [
+    'TaskSpec', 'get_task_spec_obj', 'TASK_SPECS', 'HEAD_MODULE_NAMES', 'NATIVE_HEAD_MODULE_NAMES',
+    'has_native_classification_head', 'head_state_prefixes'
+]
 
 #: Dual mount names for the shared head module (``task_head`` readout, ``scoring_head`` legacy);
 #: ``state_dict`` emits both, so stripping head keys must filter on this whole tuple.
 HEAD_MODULE_NAMES = ('task_head', 'scoring_head')
+
+#: Names a model's own classification head may carry. A seq_cls / reranker run rides that head
+#: (peft ``modules_to_save``) instead of an attached readout head.
+NATIVE_HEAD_MODULE_NAMES = ('score', 'classifier', 'output_layer')
+
+
+def has_native_classification_head(model) -> bool:
+    """Whether the model builds its own classification head, so no readout head is attached."""
+    return any(getattr(model, name, None) is not None for name in NATIVE_HEAD_MODULE_NAMES)
 
 
 def head_state_prefixes(model) -> tuple:

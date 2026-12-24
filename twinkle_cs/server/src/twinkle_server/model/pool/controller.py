@@ -191,6 +191,14 @@ class TrainingController:
             await self.store.save_instance(instance)
             self._report_instance_metrics()
 
+    async def mark_single_adapter(self, instance_id: str, epoch: str) -> None:
+        async with self._lock:
+            await self._assert_epoch()
+            instance = self.instances.get(instance_id)
+            if epoch != self.epoch or instance is None or instance.state != 'STARTING':
+                raise ResourceNotFoundError('Runtime is not starting')
+            instance.single_adapter = True
+
     async def mark_dirty(self, instance_id: str, epoch: str) -> None:
         async with self._lock:
             await self._assert_epoch()
@@ -268,10 +276,17 @@ class TrainingController:
                 })
 
     def _select(self, spec: TrainingModelConfig) -> InstanceRecord | None:
+        # Only the replica can resolve a custom model class and confirm adapter removal.
+        def capacity(instance):
+            if instance.single_adapter or (spec.config.model_cls and instance.state != 'READY'):
+                return 1
+            return spec.capacity
+
         candidates = [
             instance for instance in self.instances.values()
             if instance.instance_id not in self._failed_instances and (instance.base_model, instance.mode) == spec.key
-            and instance.state in ('READY', 'ALLOCATING', 'STARTING') and len(instance.training_ids) < spec.capacity
+            and instance.state in ('READY', 'ALLOCATING',
+                                   'STARTING') and len(instance.training_ids) < capacity(instance)
         ]
         return min(
             candidates,
@@ -556,7 +571,6 @@ class TrainingController:
         instance = self.instances[training.instance_id]
         claimed = False
         resetting = False
-        closing_full = False
         try:
             # Each training must have exactly one cleanup, including concurrent finish callbacks.
             async with self._lock:
@@ -566,18 +580,13 @@ class TrainingController:
                 self._cleaning.add(training.training_id)
                 claimed = True
                 resetting = instance.resident and instance.mode == 'full' and not instance.dirty
-                closing_full = instance.mode == 'full' and (not instance.resident or instance.dirty)
-                if resetting:
-                    updated_instance = instance.model_copy(update={'state': 'RESETTING'})
-                    await self.store.save_instance(updated_instance)
-                    instance.state = 'RESETTING'
-                if closing_full:
-                    updated_instance = instance.model_copy(update={'state': 'DRAINING'})
-                    await self.store.save_instance(updated_instance)
-                    instance.state = 'DRAINING'
-                if resetting or closing_full:
+                closing = instance.single_adapter or (instance.mode == 'full' and not resetting)
+                if resetting or closing:
+                    state = 'RESETTING' if resetting else 'DRAINING'
+                    await self.store.save_instance(instance.model_copy(update={'state': state}))
+                    instance.state = state
                     self._report_instance_metrics()
-            if closing_full:
+            if closing:
                 await self._close_instance(instance)
                 return
             try:
@@ -734,11 +743,14 @@ class TrainingController:
             self._failed_instances.pop(instance.instance_id, None)
             self._report_instance_metrics()
 
-    async def fail_instance(self, instance_id: str, failure: FutureFailureRecord) -> None:
+    async def fail_instance(self, instance_id: str, failure: FutureFailureRecord, *, from_health: bool = False) -> None:
         async with self._lock:
             instance = self.instances[instance_id]
             if instance.state == 'STOPPED':
                 self._failed_instances.pop(instance_id, None)
+                return
+            # A probe started before draining can observe workers stopped by normal release.
+            if from_health and instance.state not in ('READY', 'RESETTING'):
                 return
             # Record the retry intent without promoting unpersisted state; block new routing.
             self._failed_instances[instance_id] = failure

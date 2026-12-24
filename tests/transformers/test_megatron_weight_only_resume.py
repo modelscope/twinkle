@@ -152,6 +152,93 @@ def test_mcore_optimizer_save_uses_versioned_torch_dist_strategy(tmp_path, monke
     assert (tmp_path / 'latest_checkpointed_iteration.txt').read_text() == '1'
 
 
+def test_prune_frozen_sharded_entries_keeps_only_trainable_entries():
+    pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
+    from megatron.core.dist_checkpointing.mapping import ShardedObject, ShardedTensor
+
+    from twinkle.model.megatron.lora_export import prune_frozen_sharded_entries
+
+    trainable = torch.nn.Parameter(torch.ones(2), requires_grad=True)
+    frozen = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+
+    def sharded(key, tensor):
+        return ShardedTensor(
+            key=key,
+            data=tensor,
+            dtype=tensor.dtype,
+            local_shape=tuple(tensor.shape),
+            global_shape=tuple(tensor.shape),
+            global_offset=(0, ),
+            axis_fragmentations=(1, ),
+        )
+
+    state = {
+        'decoder.layers.0.linear.weight': sharded('frozen', frozen),
+        'decoder.layers.0.linear.lora_A.default.weight': sharded('trainable', trainable),
+        'decoder.layers.0._extra_state': ShardedObject('extra', {'x': 1}, (1, ), (0, )),
+        'empty_branch': {'only_frozen': sharded('frozen2', frozen)},
+    }
+    pruned = prune_frozen_sharded_entries(state)
+    assert 'decoder.layers.0.linear.weight' not in pruned
+    assert 'decoder.layers.0.linear.lora_A.default.weight' in pruned
+    assert pruned['decoder.layers.0.linear.lora_A.default.weight'].data is trainable
+    assert 'decoder.layers.0._extra_state' in pruned
+    assert 'empty_branch' not in pruned
+
+
+def test_prune_frozen_sharded_entries_handles_nested_factory_payload():
+    pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor, ShardedTensorFactory
+
+    from twinkle.model.megatron.lora_export import prune_frozen_sharded_entries
+
+    trainable = torch.nn.Parameter(torch.ones(2), requires_grad=True)
+    frozen = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+
+    def sharded(key, tensor):
+        return ShardedTensor(
+            key=key,
+            data=tensor,
+            dtype=tensor.dtype,
+            local_shape=tuple(tensor.shape),
+            global_shape=tuple(tensor.shape),
+            global_offset=(0, ),
+            axis_fragmentations=(1, ),
+        )
+
+    def factory(key, tensor):
+        return ShardedTensorFactory(key, tensor, lambda *args: {}, lambda *args: None)
+
+    state = {
+        'frozen_factory': factory('f', sharded('nested_frozen', frozen)),
+        'trainable_factory': factory('t', sharded('nested_trainable', trainable)),
+    }
+    pruned = prune_frozen_sharded_entries(state)
+    assert 'frozen_factory' not in pruned
+    assert 'trainable_factory' in pruned
+
+
+def test_generate_state_dict_rejects_all_pruned_trainable_only_state():
+    pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
+    from megatron.core.dist_checkpointing.mapping import ShardedTensor
+
+    frozen = torch.nn.Parameter(torch.ones(2), requires_grad=False)
+    sharded = ShardedTensor(
+        key='frozen',
+        data=frozen,
+        dtype=frozen.dtype,
+        local_shape=tuple(frozen.shape),
+        global_shape=tuple(frozen.shape),
+        global_offset=(0, ),
+        axis_fragmentations=(1, ),
+    )
+    model = SimpleNamespace(sharded_state_dict=lambda **kwargs: {'frozen': sharded})
+    wrapper = SimpleNamespace(strategy=SimpleNamespace(unwrap_model=lambda models: models))
+    with pytest.raises(RuntimeError, match='trainable_only'):
+        MegatronModel._generate_state_dict(
+            wrapper, [model], save_optim=False, save_rng=False, trainable_only=True)
+
+
 def test_mixed_precision_optimizer_checkpoint_uses_the_actual_main_param_order():
     pytest.importorskip('megatron.core', reason='requires the optional Megatron backend')
     from megatron.core.optimizer.distrib_optimizer import DistributedOptimizer
@@ -182,13 +269,22 @@ def test_mcore_persisted_classifier_config(monkeypatch):
     from twinkle.model.megatron.bridge.mcore import MCoreBridgeBackend
 
     bridge = SimpleNamespace(
-        ModelConfig=lambda **kwargs: kwargs,
-        hf_to_mcore_config=lambda config: {'untie_embeddings_and_output_weights': False},
+        hf_to_mcore_config=lambda config: {
+            'hf_model_type': 'qwen2', 'untie_embeddings_and_output_weights': False,
+        },
     )
     monkeypatch.setitem(sys.modules, 'mcore_bridge', bridge)
+    monkeypatch.setitem(
+        sys.modules, 'mcore_bridge.model',
+        SimpleNamespace(get_mcore_model_type=lambda model_type: model_type,
+                        get_model_meta=lambda model_type: SimpleNamespace(config_cls=lambda **kwargs: kwargs)))
     monkeypatch.setattr(Platform, 'get_platform', lambda: SimpleNamespace(
         configure_model_config=lambda config: None))
-    strategy = SimpleNamespace(params_type='float32', sequence_parallel=False, variable_seq_lengths=False)
+    strategy = SimpleNamespace(
+        params_type='float32',
+        sequence_parallel=False,
+        variable_seq_lengths=False,
+        mixed_precision='bf16')
     hf_config = SimpleNamespace(architectures=['Qwen2ForSequenceClassification'], num_labels=3)
 
     config = MCoreBridgeBackend().build_model_config(
@@ -201,3 +297,21 @@ def test_mcore_persisted_classifier_config(monkeypatch):
         MCoreBridgeBackend().build_model_config(hf_config, {}, strategy, task_type='causal_lm')
     with pytest.raises(ValueError, match='num_labels'):
         MCoreBridgeBackend().build_model_config(hf_config, {}, strategy, num_labels=2)
+
+
+def test_merged_weight_generator_does_not_reference_missing_export_kwargs(monkeypatch):
+    """The merged generator runs outside get_hf_state_dict and must not touch its locals."""
+    from contextlib import nullcontext
+
+    import twinkle.model.megatron.megatron as megatron_mod
+
+    model = object.__new__(MegatronModel)
+    model.strategy = SimpleNamespace(unwrap_model=lambda models: models)
+    model.model = []
+    model._get_default_group = lambda: 'default'
+    tensor = torch.ones(1)
+    model.get_hf_state_dict = lambda **kwargs: iter([('layer.weight', tensor)])
+    monkeypatch.setattr(megatron_mod, 'merged_lora_adapters', lambda models: nullcontext())
+    assert list(
+        model._get_weight_generator(adapter_name='default', base_sync_done=True, merge_and_sync=True)
+    ) == [('layer.weight', tensor)]

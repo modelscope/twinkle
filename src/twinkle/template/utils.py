@@ -3,6 +3,8 @@ import importlib
 import inspect
 from copy import copy, deepcopy
 from functools import lru_cache
+from itertools import compress, count
+from operator import ne
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from twinkle.data_format import Message, Trajectory
@@ -445,22 +447,51 @@ def _assistant_content_cut(original, render_kwargs, messages, index, start, end)
 
 
 class TokenizeByRound:
-    """Tokenize by encoding messages round-by-round, deriving boundaries from consecutive encode
-    results; assistant prefixes are excluded from labels via add_generation_prompt=True.
+    """Label assistant spans from full-render offsets, allowing repeated media placeholders
+    to expand without reprocessing media. Media tokens are excluded from supervision.
 
-    Boundaries are prefix-encode LENGTHS: the caller must hand in a normalized message list
-    (multiple system messages already collapsed), or full and prefix encodes disagree and labels shift.
+    If offsets cannot be aligned, compare round prefixes with the full encoding and use
+    ``tokenizer.decode`` for local boundary merges. System messages must already be collapsed.
     """
 
     @staticmethod
-    def tokenize_with_assistant_labels(tokenizer: 'PreTrainedTokenizer', encode_func: Callable, trajectory: Trajectory,
-                                       **kwargs) -> Tuple[List[int], List[int], Dict[str, Any]]:
+    def _expanded_offsets(ids, offsets, full_ids, media_ids):
+        if ids == full_ids:
+            return offsets
+        if not media_ids or len(ids) >= len(full_ids):
+            return None
+
+        aligned = []
+        for i, (token, offset) in enumerate(zip(ids, offsets)):
+            pos = len(aligned)
+            if pos == len(full_ids) or full_ids[pos] != token:
+                return None
+            aligned.append(offset)
+            # Reserve one match per adjacent placeholder before consuming extra copies.
+            if token in media_ids and (i + 1 == len(ids) or ids[i + 1] != token):
+                while len(aligned) < len(full_ids) and full_ids[len(aligned)] == token:
+                    aligned.append((0, 0))
+        return aligned if len(aligned) == len(full_ids) else None
+
+    @staticmethod
+    def tokenize_with_assistant_labels(
+            tokenizer: Optional['PreTrainedTokenizer'],
+            encode_func: Callable,
+            trajectory: Trajectory,
+            *,
+            media_ids=(),
+            processor_template=None,
+            **kwargs,
+    ) -> Tuple[List[int], List[int], Dict[str, Any]]:
         """Tokenize trajectory and generate labels for assistant turns.
 
         Args:
-            tokenizer: Fast tokenizer for full-render offsets, or None for verified round encoders.
+            tokenizer: Fast tokenizer for full-render offsets (and ``decode`` for BPE boundary
+                alignment in the round-by-round fallback), or None for exact-prefix round encoders.
             encode_func: Function to encode a trajectory. Must support add_generation_prompt.
             trajectory: The trajectory containing messages.
+            media_ids: Media placeholders the processor may repeat, excluding vision delimiters.
+            processor_template: Processor's rendering template when distinct from the tokenizer's.
 
         Returns:
             Tuple of (input_ids, labels, extra_encoded_fields).
@@ -481,7 +512,8 @@ class TokenizeByRound:
             return full_ids, labels, encoded
 
         spans = None
-        if getattr(tokenizer, 'is_fast', False) and getattr(tokenizer, 'chat_template', None):
+        template = kwargs.get('chat_template') or processor_template or getattr(tokenizer, 'chat_template', None)
+        if getattr(tokenizer, 'is_fast', False) and template:
             # Empty tools must be None exactly as in ``_apply_chat_template``: a []/None mismatch
             # makes this marker render differ from the real one and abandons the fast path.
             options = {
@@ -497,36 +529,83 @@ class TokenizeByRound:
             # Any template the marker pass cannot handle falls through to the round-by-round
             # encoder below, which is correct whenever the template is prefix-stable.
             try:
+                if isinstance(processor_template, str):
+                    options.setdefault('chat_template', processor_template)
                 text = tokenizer.apply_chat_template(messages, **options)
                 tokenized = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-                if tokenized['input_ids'] == full_ids:
+                offsets = TokenizeByRound._expanded_offsets(tokenized['input_ids'], tokenized['offset_mapping'],
+                                                            full_ids, media_ids)
+                if offsets is not None:
                     selected = {index for index, message in enumerate(messages) if message['role'] == 'assistant'}
                     spans = jinja_assistant_ranges(tokenizer, messages, selected, text, **options)
             except (TemplateError, TypeError, ValueError):
                 pass
         if spans is not None:
-            for index, (start, end) in enumerate(tokenized['offset_mapping']):
-                if end > start and any(left <= start and end <= right for left, right in spans):
+            for index, (start, end) in enumerate(offsets):
+                if end > start and full_ids[index] not in media_ids and any(left <= start and end <= right
+                                                                            for left, right in spans):
                     labels[index] = full_ids[index]
             return full_ids, labels, encoded
 
-        def render_length(prefix, add_generation_prompt=False):
+        @lru_cache(maxsize=1)
+        def decode_options():
+            params = inspect.signature(tokenizer.decode).parameters
+            accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            return {
+                k: False
+                for k in ('skip_special_tokens', 'clean_up_tokenization_spaces') if accepts_kwargs or k in params
+            }
+
+        def boundary(partial_ids):
+            mismatches = compress(count(), map(ne, partial_ids, full_ids))
+            common = next(mismatches, min(len(partial_ids), len(full_ids)))
+            if common == len(partial_ids):
+                return common, common
+            # Only repair local merges. A longer rewrite cannot safely establish ownership.
+            window = 16
+            if len(partial_ids) - common > window or common == len(full_ids) or not callable(
+                    getattr(tokenizer, 'decode', None)):
+                return None
+
+            options = decode_options()
+            anchor = max(0, common - 1)
+            # A byte-level token can start inside a four-byte UTF-8 character.
+            prefix = tokenizer.decode(partial_ids[anchor:], **options)
+            while anchor and common - anchor < 4 and prefix.startswith('\ufffd'):
+                anchor -= 1
+                prefix = tokenizer.decode(partial_ids[anchor:], **options)
+            context = tokenizer.decode(partial_ids[anchor:common], **options) if common else ''
+            # Replacement characters cannot distinguish literal text from incomplete byte sequences.
+            if not prefix or '\ufffd' in prefix or prefix == context:
+                return None
+            for end in range(common + 1, min(len(full_ids), common + window) + 1):
+                span = tokenizer.decode(full_ids[anchor:end], **options)
+                if span.startswith(prefix):
+                    return (end, end) if span == prefix else (end - 1, end)
+                if not prefix.startswith(span.removesuffix('\ufffd')):
+                    break
+            return None
+
+        def render_boundary(prefix, add_generation_prompt=False):
             partial_trajectory = copy(trajectory)
             partial_trajectory['messages'] = list(prefix)
             partial_ids = _coerce_ids_to_list(
                 encode_func(partial_trajectory, add_generation_prompt=add_generation_prompt, **kwargs)['input_ids'])
-            if full_ids[:len(partial_ids)] != partial_ids:
+            positions = boundary(partial_ids)
+            if positions is None:
                 raise ValueError('Chat template is not prefix-stable and cannot provide safe assistant boundaries')
-            return len(partial_ids)
+            return positions
 
         for i, msg in enumerate(messages):
             if msg['role'] != 'assistant':
                 continue
-            # start: after the assistant prefix, which the add_generation_prompt encode includes
-            start_pos = render_length(messages[:i], add_generation_prompt=True)
-            end_pos = render_length(messages[:i + 1])
+            # Exclude any token straddling the boundary (matches fast-path offset_mapping):
+            # start after a straddling opening token, end before a straddling closing token.
+            start_pos = render_boundary(messages[:i], add_generation_prompt=True)[1]
+            end_pos = render_boundary(messages[:i + 1])[0]
             for j in range(start_pos, min(end_pos, len(full_ids))):
-                labels[j] = full_ids[j]
+                if full_ids[j] not in media_ids:
+                    labels[j] = full_ids[j]
 
         return full_ids, labels, encoded
 

@@ -234,6 +234,9 @@ class _Strategy:
     def params_for_read(self, model, params):
         return nullcontext()
 
+    def read_chunk_bytes(self):
+        return None
+
 
 def test_full_sync_baseline_also_stages_cpu_offloaded_dtensor(monkeypatch):
     from twinkle.model.transformers.transformers import TransformersModel
@@ -258,10 +261,18 @@ def test_full_sync_baseline_also_stages_cpu_offloaded_dtensor(monkeypatch):
     assert calls == [('stage', 'cuda', True), ('full',)]
 
 
+def _renamed_model(weights):
+    """A model whose load renamed checkpoint keys: ``checkpoint.*`` on disk is ``internal.*`` in memory."""
+    from transformers.conversion_mapping import WeightRenaming
+
+    renaming = WeightRenaming(source_patterns='checkpoint', target_patterns='internal')
+    return SimpleNamespace(state_dict=lambda: weights, config=SimpleNamespace(), named_modules=lambda: [],
+                           _weight_conversions=[renaming], parameters=lambda: iter(weights.values()))
+
+
 def test_hf_key_conversion_matches_seed_and_steady_export():
     weights = {'internal.weight': torch.zeros(2)}
-    model = SimpleNamespace(state_dict=lambda: weights, _checkpoint_conversion_mapping={'checkpoint': 'internal'},
-                            parameters=lambda: iter(weights.values()))
+    model = _renamed_model(weights)
     owner = SimpleNamespace(_delta_device='cpu', model=model, strategy=_Strategy())
     exporter = make_delta_trainer(owner)
     full, _ = exporter.get_per_tensor_param()
@@ -276,9 +287,7 @@ def test_hf_key_conversion_matches_seed_and_steady_export():
 
 def test_full_sync_baseline_uses_same_hf_key_conversion():
     from twinkle.model.transformers.transformers import TransformersModel
-    model = SimpleNamespace(state_dict=lambda: {'internal.weight': torch.ones(1)},
-                            _checkpoint_conversion_mapping={'checkpoint': 'internal'},
-                            parameters=lambda: iter([torch.ones(1)]))
+    model = _renamed_model({'internal.weight': torch.ones(1)})
     owner = SimpleNamespace(model=model, strategy=_Strategy(), _prepare_model_for_training=lambda: None)
     weights = TransformersModel._get_weight_generator(owner, adapter_name='', merge_and_sync=True)
     assert [name for name, _ in weights] == ['checkpoint.weight']

@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-        <a href="https://modelscope.github.io/twinkle-web/docs/">English Documentation</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/zh/docs/">中文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/">Twinkle Web</a> &nbsp
+        <a href="https://arxiv.org/abs/2612.07153">Paper</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/docs/">English Documentation</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/zh/docs/">中文文档</a> &nbsp ｜ &nbsp <a href="https://modelscope.github.io/twinkle-web/">Twinkle Web</a> &nbsp
 </p>
 
 ## 📖 Table of Contents
@@ -35,6 +35,7 @@
 - [Multi-Tenancy](#multi-tenancy)
 - [Twinkle Modular Ecosystem](#%EF%B8%8F-twinkle-modular-ecosystem)
 - [License](#license)
+- [Citation](#-citation)
 
 ## ✨ What is Twinkle?
 
@@ -135,6 +136,7 @@ sh INSTALL_MEGATRON.sh
   - **Training service**: exclusive full-parameter training, on-demand training, SentenceTransformer training, and multi-tenant observability and operations.
   - **Evaluation**: an EvalScope-based Agentic Evaluator with multimodal evaluation.
   - **Hardware**: Ascend NPU, Kunlunxin XPU and Metax MACA GPU support.
+- 🎉2026-12-04 The Twinkle paper has been published on arXiv and can be read [here](https://arxiv.org/abs/2612.07153).
 - 🎉2026-08-12 The ModelScope training service has been deployed to [Qwen/Qwen3.8-27B](https://www.modelscope.cn/models/Qwen/Qwen3.8-27B).
 - 🎉2026-08-04 Sandboxed multi-turn RL is now supported: run model-generated code in isolated [AgentENV](https://github.com/kvcache-ai/AgentENV) Firecracker microVMs, or in an OpenEnv server, with the same `train.py`. See the [cookbook](cookbook/rl/envs) and the [deployment guide](docs/source_en/Usage%20Guide/Agentic-RL-Deployment-and-Training.md).
 - 🎉2026-05-20 Support DeepSeek-V4-Flash and DeepSeek-V4-Pro models.
@@ -455,3 +457,17 @@ open contributions via [issues](https://github.com/modelscope/twinkle/issues) an
 ## License
 
 Twinkle is available under the [Apache 2.0 license](https://github.com/modelscope/twinkle/blob/main/LICENSE). For models and datasets, consult the original resource pages and follow their respective licenses.
+
+## 📎 Citation
+
+```bibtex
+@misc{zhao2026twinklecomposabletrainingasaserviceinfrastructure,
+      title={Twinkle: A Composable Training-as-a-Service Infrastructure for Multi-Tenant Post-Training},
+      author={Yuze Zhao and Peixiang Tan and Yunlin Mao and Kaiwen Wei and Jinghan Hu and Jialin Li and Lingchen Cai and Yingda Chen and Meiqing Zhang},
+      year={2026},
+      eprint={2612.07153},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2612.07153},
+}
+```

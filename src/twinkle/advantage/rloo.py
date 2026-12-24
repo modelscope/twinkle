@@ -2,7 +2,7 @@
 from typing import TYPE_CHECKING, List, Literal, Union
 
 from twinkle import remote_class, remote_function
-from ._utils import apply_kl_in_reward, compute_gdpo_advantages, nanstd, reduce_rewards
+from ._utils import apply_kl_in_reward, compute_gdpo_advantages, nanstd, reduce_rewards, subtract_group_baseline
 from .base import Advantage
 
 if TYPE_CHECKING:
@@ -76,7 +76,7 @@ class RLOOAdvantage(Advantage):
         others_sum = group_sum - torch.nan_to_num(grouped, nan=0.0)
         others_count = (count - valid.to(count.dtype)).to(grouped.dtype)
         baselines = others_sum / others_count
-        advantages = grouped - baselines
+        advantages = subtract_group_baseline(grouped, baselines)
 
         if scale == 'group':
             group_std = nanstd(grouped, dim=1, keepdim=True)

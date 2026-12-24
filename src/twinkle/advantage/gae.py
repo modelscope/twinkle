@@ -26,16 +26,20 @@ class GAEAdvantage(Advantage):
         if teacher_out is not None or old_out is not None:
             raise ValueError('GAEAdvantage reads ref_out and value_out only; teacher_out / old_out are '
                              'the scalar-family lanes.')
-        if ref_out is None:
-            raise ValueError('GAEAdvantage requires ref_out: the reference forward lane for the token KL.')
+        if ref_out is None and self.kl_coef != 0.0:
+            raise ValueError('GAEAdvantage requires ref_out when kl_coef != 0: the reference forward lane for '
+                             'the token KL.')
         if value_out is None:
             raise ValueError("GAEAdvantage requires value_out: the pre-update critic forward (task='value').")
         # old_logps is fixed to the sampler's lane (no scalar-family pre-update policy forward);
         # old_values is the pre-update critic snapshot the value loss replays against.
         old_logps = rollout_logps
-        ref_logps = self._lane('ref_out', ref_out, 'logps', trajs)
         old_values = self._lane('value_out', value_out, 'values', trajs)
-        kl_rows = self._kl(old_logps, ref_logps, kind=self.kl_kind, reduce='none')
+        if ref_out is None:
+            kl_rows = [[0.0] * len(traj['response_token_ids']) for traj in trajs]
+        else:
+            ref_logps = self._lane('ref_out', ref_out, 'logps', trajs)
+            kl_rows = self._kl(old_logps, ref_logps, kind=self.kl_kind, reduce='none')
         # Env-family rewards (rewards.env / rewards.check on the trajectories) fold into the same
         # per-row outcome scalar at env_reward_weight.
         env_keys, env_rows = self._env_family_rows(trajs)

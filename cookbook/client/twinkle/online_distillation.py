@@ -164,8 +164,7 @@ def train(method, steps, eval_size, seed, model_name, student_path=None, teacher
             features = [training_feature(seq.new_input_feature, seq.tokens) for seq in sequences]
             signal = distillation_signal(method, model, teacher, batch, sequences, features, gkd_top_k=gkd_top_k)
             model.forward_backward(inputs=features, **signal)
-            model.clip_grad_and_step()
-            metrics = model.calculate_metric(is_training=True).result
+            metrics = model.clip_grad_and_step(return_metrics=True).result
             policy = model.save(f'{run}-policy-{step}', save_optimizer=False).twinkle_path
             print(json.dumps({'method': method, 'step': step, 'policy': policy, 'metrics': metrics}), flush=True)
         evaluate(sampler, tokenizer, evaluation, policy, 'after', seed)

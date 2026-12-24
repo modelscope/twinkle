@@ -10,6 +10,7 @@ import torch
 from twinkle.sampler.vllm_sampler.quant_sync.manager import (_owning_module, is_fp8_weight,
                                                            load_quanted_weights)
 from twinkle.sampler.vllm_sampler.vllm_worker_extension import TwinkleWorkerExtension
+from twinkle.utils.framework import Torch
 
 
 def _fp8_linear():
@@ -112,6 +113,8 @@ def test_load_drafter_weights_delegates_through_the_resolved_drafter():
     drafter = _RecordingModel(events, 'drafter')
     worker = object.__new__(TwinkleWorkerExtension)
     worker.model_runner = SimpleNamespace(drafter=SimpleNamespace(model=drafter))
+    # Mirror the worker's own device binding: torch 2.14 cuda.synchronize rejects a cpu device.
+    worker.device = torch.device(Torch.get_device(0))
     weights = [('draft.fc.weight', torch.zeros(2, 2))]
     worker._load_drafter_weights(weights)
     assert events == ['drafter.load', 'drafter.pack']

@@ -1,13 +1,236 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import importlib
 import re
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
 
+from .logger import get_logger
 from .utils import deep_getattr
 
 if TYPE_CHECKING:
     import torch
     import torch.nn as nn
+
+logger = get_logger()
+
+_MISSING = object()
+
+#: The spellings model authors use for the routed-expert count on an HF config.
+EXPERT_COUNT_NAMES = ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')
+
+
+def routed_expert_count(config) -> Optional[int]:
+    """The routed-expert count declared anywhere in a (possibly nested) HF config, else ``None``.
+
+    The count lives under several spellings, and VL/omni models keep it on a nested text sub-config
+    (``text_config`` / ``thinker_config.text_config``) rather than at the top level. A list value
+    counts its first entry.
+    """
+    seen = set()
+
+    def walk(cfg) -> Optional[int]:
+        if id(cfg) in seen:
+            return None
+        seen.add(id(cfg))
+        if isinstance(cfg, dict):
+            items = list(cfg.items())
+        elif hasattr(cfg, '__dict__'):
+            items = list(vars(cfg).items())
+        else:
+            return None
+        for key, value in items:
+            if key in EXPERT_COUNT_NAMES:
+                if isinstance(value, list):
+                    value = value[0] if value else 0
+                if isinstance(value, int) and value > 0:
+                    return value
+        for _, value in items:
+            found = walk(value)
+            if found:
+                return found
+        return None
+
+    return walk(config)
+
+
+#: The prefix a ``PeftModel`` puts in front of every wrapped-model parameter name.
+_PEFT_NAME_PREFIX = 'base_model.model.'
+
+
+def _revert_input(model, state_dict: 'Dict[str, torch.Tensor]') -> 'Dict[str, torch.Tensor]':
+    """The dict transformers' revert matches on: a PEFT wrapper's ``.base_layer.`` segment is dropped."""
+    from peft import PeftModel
+    if isinstance(model, PeftModel):
+        return {name.replace('.base_layer.', '.'): tensor for name, tensor in state_dict.items()}
+    return state_dict
+
+
+def _detach_peft_prefix(model, state_dict: 'Dict[str, torch.Tensor]') -> 'tuple':
+    """Take PEFT's ``base_model.model.`` prefix off the names the reversion matches on.
+
+    transformers' reverse renaming replaces the first ``model.`` occurrence in a name, and with the
+    wrapper prefix attached that occurrence is the one inside ``base_model.``: the wrapper gets renamed
+    instead of the weight (``base_model.model.lm_head.weight`` -> ``base_backbone.model.lm_head.weight``,
+    which no engine can load). Returns ``(names, prefix)``; the prefix is ``''`` unless every name
+    carries it, so a mixed dict keeps today's behaviour.
+    """
+    from peft import PeftModel
+    if not isinstance(model, PeftModel) or not state_dict:
+        return state_dict, ''
+    if not all(name.startswith(_PEFT_NAME_PREFIX) for name in state_dict):
+        return state_dict, ''
+    return {name[len(_PEFT_NAME_PREFIX):]: tensor for name, tensor in state_dict.items()}, _PEFT_NAME_PREFIX
+
+
+def _was_applied(conversion) -> bool:
+    """Whether a load-time conversion matched at least one checkpoint weight."""
+    was_used = getattr(conversion, 'was_used', None)
+    return True if was_used is None else bool(was_used())
+
+
+def _applied_conversions(model) -> list:
+    """The model's load-time conversions that matched at least one checkpoint weight.
+
+    ``from_pretrained`` attaches ``[c for c in weight_mapping if c.was_used()]`` while the DeepSpeed
+    zero3 loader attaches the whole mapping; reversing one that never matched renames weights into a
+    layout this checkpoint never used.
+    """
+    return [c for c in (getattr(model, '_weight_conversions', None) or []) if _was_applied(c)]
+
+
+@contextmanager
+def _applied_weight_conversions(model):
+    """Expose only the conversions that matched at load, for the duration of one reversion."""
+    conversions = getattr(model, '_weight_conversions', None)
+    if not conversions:
+        yield
+        return
+    applied = _applied_conversions(model)
+    if len(applied) == len(conversions):
+        yield
+        return
+    own = model.__dict__.get('_weight_conversions', _MISSING)
+    model._weight_conversions = applied
+    try:
+        yield
+    finally:
+        if own is _MISSING:
+            delattr(model, '_weight_conversions')
+        else:
+            model._weight_conversions = own
+
+
+def convert_weight_keys(state_dict: 'Dict[str, torch.Tensor]', model) -> 'Dict[str, torch.Tensor]':
+    """Map transformers 5 runtime parameter names back to checkpoint keys.
+
+    transformers 5.x keeps some weights in memory under names and layouts that differ from
+    the checkpoint (MoE experts are fused into ``experts.gate_up_proj``, some modules are
+    renamed) and only undoes that in ``save_pretrained``. A sampler's ``load_weights`` reads
+    checkpoint keys, so every sender of a full model has to apply the same reversion.
+    Models without conversion rules get their input back unchanged.
+
+    A PEFT wrapper inserts a ``.base_layer.`` segment into every LoRA-wrapped module (dropped so
+    key-anchored rules still match) and prefixes every name with ``base_model.model.``; that prefix
+    is taken off before the reversion and put back afterwards, because a prefix renaming rule would
+    otherwise match the ``model.`` inside ``base_model.``. Callers strip the wrapper prefix
+    afterwards with ``normalize_param_name``.
+    """
+    try:
+        from transformers.core_model_loading import revert_weight_conversion
+    except ImportError:
+        # transformers 4.x keeps runtime names equal to the checkpoint's: nothing to revert.
+        revert_weight_conversion = None
+
+    # A model without modules (a test double, a plain tensor bag) has no conversion rules to revert.
+    if not hasattr(model, 'named_modules'):
+        return state_dict
+    state_dict = _revert_input(model, state_dict)
+    state_dict, peft_prefix = _detach_peft_prefix(model, state_dict)
+    if revert_weight_conversion is None:
+        converted = dict(state_dict)
+    else:
+        with _applied_weight_conversions(model):
+            converted = revert_weight_conversion(model, state_dict)
+    if peft_prefix:
+        converted = {peft_prefix + name: tensor for name, tensor in converted.items()}
+    # Publication walks these keys one collective at a time; transformers' reversion does not
+    # promise a rank-invariant order, so fix it here for every sender.
+    return dict(sorted(converted.items()))
+
+
+def revert_weight_chunks(model, state_dict: 'Dict[str, torch.Tensor]', max_bytes: int) -> 'List[Dict[str, Any]]':
+    """Split ``state_dict`` into chunks ``convert_weight_keys`` can revert one at a time.
+
+    transformers reverts a whole dict in one call, so reverting a publication in one go holds every
+    converted tensor until the stream ends -- and the fused-expert re-split copies its input, so that
+    is a model-sized buffer. Keys one reverse converter consumes together must stay in one chunk, so
+    the grouping comes from the model's own reverse conversions; when they cannot be read the dict
+    comes back as a single chunk, which is what an unchunked publication does today.
+    """
+    source = _revert_input(model, state_dict)
+    group_of = _revert_group_ids(model, list(source))
+    if group_of is None:
+        return [source]
+    groups: Dict[str, List[str]] = {}
+    for name in sorted(source):
+        groups.setdefault(group_of[name], []).append(name)
+    chunks, chunk, size = [], {}, 0
+    for names in groups.values():
+        group_bytes = sum(_tensor_bytes(source[name]) for name in names)
+        if chunk and size + group_bytes > max_bytes:
+            chunks.append(chunk)
+            chunk, size = {}, 0
+        chunk.update({name: source[name] for name in names})
+        size += group_bytes
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def _revert_group_ids(model, keys: List[str]) -> Optional[Dict[str, str]]:
+    """``key`` -> the group ``revert_weight_conversion`` converts it with; None when it cannot be derived.
+
+    Mirrors how that function builds its reverse conversions, so keys one converter consumes together
+    (a fused tensor re-assembled from several runtime ones) land in one group.
+    """
+    try:
+        from transformers.core_model_loading import WeightConverter, WeightRenaming, apply_converters, apply_renamings
+    except ImportError:
+        return None
+    conversions = _applied_conversions(model)
+    if not conversions:
+        return None
+    try:
+        reversed_conversions = [conversion.reverse_transform() for conversion in conversions[::-1]]
+    except Exception:
+        # revert_weight_conversion builds the same list and fails there too; keep its failure.
+        return None
+    converters = [c for c in reversed_conversions if isinstance(c, WeightConverter)]
+    renamings = [c for c in reversed_conversions if isinstance(c, WeightRenaming)]
+    prefixed = bool(keys) and all(key.startswith(_PEFT_NAME_PREFIX) for key in keys)
+    group_of = {}
+    for key in keys:
+        probe = key[len(_PEFT_NAME_PREFIX):] if prefixed else key
+        renamed, pattern = apply_converters(probe, converters) if converters else (probe, None)
+        group_of[key] = renamed if pattern is not None else apply_renamings(probe, renamings)
+    return group_of
+
+
+def _tensor_bytes(tensor) -> int:
+    """Bytes a tensor occupies once gathered: ZeRO-3 keeps the real shape in ``ds_shape``."""
+    size = tensor.element_size()
+    for dim in _full_param_shape(tensor):
+        size *= dim
+    return size
+
+
+def is_flash_linear_attention_available() -> bool:
+    """transformers' flash-linear-attention gate; False on transformers 4.x, which predates it."""
+    try:
+        from transformers.utils.import_utils import is_flash_linear_attention_available as available
+    except ImportError:
+        return False
+    return available()
 
 
 def is_flash_attention_implementation(attn_implementation: Any) -> bool:
@@ -288,3 +511,114 @@ def get_llm_model(model, *, model_meta=None, inner_backbone: bool = True):
         elif hasattr(llm_model, 'model'):
             llm_model = llm_model.model
     return llm_model
+
+
+def _full_param_shape(param) -> tuple:
+    """The unpartitioned shape of a parameter.
+
+    DeepSpeed ZeRO-3 leaves an empty 1-D placeholder in a partitioned parameter and keeps the real
+    shape in ``ds_shape``, so ``param.shape`` there reports the placeholder, not the tensor.
+    """
+    ds_shape = getattr(param, 'ds_shape', None)
+    if ds_shape is not None:
+        return tuple(ds_shape)
+    return tuple(param.shape)
+
+
+def _is_zero3_partitioned(param) -> bool:
+    """True for a parameter ``deepspeed.zero.Init`` partitioned at load time (ZeRO-3 / ZeRO-3 offload)."""
+    return hasattr(param, 'ds_id') and hasattr(param, 'ds_shape')
+
+
+def ensure_input_embedding_vocab(model, tokenizer) -> None:
+    """Widen a checkpoint's embedding to the tokenizer vocab, input plus vocab head.
+
+    Shared by the training model and the sampler engine: both must cover the tokenizer,
+    or special tokens the template emits index past the embedding rows.
+    """
+    emb = model.get_input_embeddings()
+    if emb is None:
+        return
+    if getattr(emb, 'weight', None) is None:
+        # Custom embeddings (e.g. Molmo2Embedding stores ``embedding``/``new_embedding``, not ``weight``) need
+        # model-specific widening; leave the checkpoint embedding untouched rather than crash the build.
+        logger.warning(f'{type(emb).__name__} exposes no .weight; cannot widen it to the tokenizer vocab '
+                       f'{len(tokenizer)}. A token id past the embedding rows fails at the first forward.')
+        return
+    new_vocab = len(tokenizer)
+    emb_shape = _full_param_shape(emb.weight)
+    if len(emb_shape) == 2 and new_vocab <= emb_shape[0]:
+        return
+    if _is_zero3_partitioned(emb.weight):
+        # Widening replaces the parameter, and a partitioned parameter cannot be replaced from here:
+        # the replacement would have to be partitioned again, which needs the DeepSpeed config.
+        raise RuntimeError(
+            f'cannot widen the input embedding from {emb_shape[0] if emb_shape else None} to the tokenizer vocab '
+            f'{new_vocab}: the embedding weight is a DeepSpeed ZeRO-3 partitioned parameter (placeholder shape '
+            f'{tuple(emb.weight.shape)}, real shape {emb_shape}). Widen the checkpoint embedding before ZeRO-3 '
+            'partitions it, or run without ZeRO-3 (zero3 / zero3_offload).')
+    if len(emb_shape) != 2:
+        raise RuntimeError(f'cannot widen the input embedding to the tokenizer vocab {new_vocab}: '
+                           f'{type(emb).__name__}.weight has shape {tuple(emb.weight.shape)}, '
+                           'which is not a 2-D vocabulary matrix.')
+    old_vocab = emb_shape[0]
+    import torch
+    from torch import nn
+    head = model.get_output_embeddings()
+    head_weight = getattr(head, 'weight', None)
+    # A vocab head has one row per id; a score head (reward v_head / seq_cls) has num_labels.
+    head_is_vocab = head_weight is not None and head_weight.shape[0] == old_vocab
+    head_tied = head_is_vocab and head_weight is emb.weight
+    new_emb = nn.Embedding(new_vocab, emb.weight.shape[1], dtype=emb.weight.dtype, device=emb.weight.device)
+    if emb.weight.device.type != 'meta':
+        with torch.no_grad():
+            new_emb.weight[:old_vocab] = emb.weight
+            # New rows take the mean of the existing embeddings (matching resize_token_embeddings);
+            # a fresh N(0,1) row on tokens present in every input overflows the forward to NaN.
+            new_emb.weight[old_vocab:] = emb.weight.mean(dim=0, keepdim=True)
+    try:
+        model.set_input_embeddings(new_emb)
+    except NotImplementedError:
+        # Some remote-code models (e.g. Qwen3-TTS) expose get_input_embeddings but decline set_input_embeddings;
+        # leave the embedding untouched, since widening only the head would desynchronize them.
+        logger.warning(f'{type(model).__name__} does not implement set_input_embeddings; cannot widen the '
+                       f'embedding from {old_vocab} to the tokenizer vocab {new_vocab}. Special tokens the '
+                       'template emits past the embedding rows fail at the first forward.')
+        return
+    if head_tied:
+        model.tie_weights()
+        # tie_weights follows config.tie_word_embeddings; a head that shares the embedding through
+        # the checkpoint's own code is rebound here so it follows the widened embedding either way.
+        if getattr(head, 'weight', None) is not new_emb.weight:
+            head.weight = new_emb.weight
+    elif head_is_vocab:
+        # A narrow head cannot represent the template's special tokens (internlm2's tokenizer adds ids past
+        # vocab_size), which the fused triton CE turns into a silent NaN loss. Only the parameters are widened.
+        new_weight = nn.Parameter(
+            torch.empty(new_vocab, head_weight.shape[1], dtype=head_weight.dtype, device=head_weight.device),
+            requires_grad=head_weight.requires_grad)
+        if head_weight.device.type != 'meta':
+            with torch.no_grad():
+                new_weight[:old_vocab] = head_weight
+                new_weight[old_vocab:] = head_weight.mean(dim=0, keepdim=True)
+        head.weight = new_weight
+    if head_is_vocab and getattr(head, 'bias', None) is not None and head.bias.shape[0] == old_vocab:
+        # A vocab head's bias has one row per id, like its weight.
+        new_bias = nn.Parameter(
+            torch.zeros(new_vocab, dtype=head.bias.dtype, device=head.bias.device),
+            requires_grad=head.bias.requires_grad)
+        if head.bias.device.type != 'meta':
+            with torch.no_grad():
+                new_bias[:old_vocab] = head.bias
+        head.bias = new_bias
+    if head_is_vocab:
+        # Remote code reshapes logits by model.vocab_size and reload sizes the head from config.vocab_size, so
+        # both must follow the widened head or the checkpoint round-trips into a shape mismatch.
+        model.vocab_size = new_vocab
+        config = getattr(model, 'config', None)
+        if config is not None:
+            config.vocab_size = new_vocab
+    logger.info_once(
+        '[TransformersModel] widened input embedding %d -> %d to cover the tokenizer vocab '
+        '(output head: %s).', old_vocab, new_vocab, 'tied' if head_tied else
+        ('widened' if head_is_vocab else 'score head, keeps its width'))

@@ -2,36 +2,27 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from tinker.types import RequestFailedResponse
 
+from tests.server.state.fake_backend import future_state
 from twinkle_server.gateway.tinker_handlers import _register_gateway_tinker_routes
-
-
-class _State:
-
-    async def assert_future_owner(self, request_id, token):
-        return None
-
-    async def get_future(self, request_id: str):
-        return {
-            'status': 'failed',
-            'failure': {
-                'reason_code': 'execution_timeout',
-                'message': 'backend timed out',
-                'attribution': 'server',
-            },
-        }
-
-
-class _Gateway:
-    state = _State()
 
 
 def test_retrieve_future_returns_parseable_error_payload():
     app = FastAPI()
-    _register_gateway_tinker_routes(app, lambda: _Gateway())
+    state = future_state({
+        'status': 'failed',
+        'failure': {
+            'reason_code': 'execution_timeout',
+            'message': 'backend timed out',
+            'attribution': 'server',
+        },
+    })
+    _register_gateway_tinker_routes(app, lambda: SimpleNamespace(state=state))
 
     response = TestClient(app).post('/retrieve_future', json={'request_id': 'req-1'})
 

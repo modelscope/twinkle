@@ -44,7 +44,7 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
 
     # EP-aware path: separate reduce for expert / non-expert params.
     if ep_param_groups is not None:
-        return _ep_aware_clip_grad_norm(
+        grad_norm = _ep_aware_clip_grad_norm(
             ep_param_groups=ep_param_groups,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,
@@ -52,9 +52,27 @@ def normalize_and_clip_grad_norm(parameters: Iterable[torch.nn.Parameter],
             ep_group=ep_group,
             ep_fsdp_group=ep_fsdp_group,
         )
+        clipped = [*ep_param_groups.get('ep', []), *ep_param_groups.get('non_ep', [])]
+    else:
+        # Standard path: handles pure DTensor, pure local, and mixed cases.
+        grad_norm = _standard_clip_grad_norm(parameters, grads, max_grad_norm, norm_type, group)
+        clipped = parameters
 
-    # Standard path: handles pure DTensor, pure local, and mixed cases.
-    return _standard_clip_grad_norm(parameters, grads, max_grad_norm, norm_type, group)
+    _drop_update_on_nan_norm(clipped, grad_norm)
+    return grad_norm
+
+
+def _drop_update_on_nan_norm(params, grad_norm: float) -> None:
+    """Drop this step's gradients when the norm is NaN.
+
+    Clipping leaves NaN gradients unscaled, so the optimizer would turn every trainable parameter into
+    NaN from this step on; dropping the gradients skips the update and keeps the parameters intact.
+    """
+    import math
+    if not math.isnan(grad_norm):
+        return
+    for param in params:
+        param.grad = None
 
 
 # Gradient normalization
@@ -76,6 +94,40 @@ def _normalize_grads(parameters: list[torch.nn.Parameter], num_tokens: int) -> l
 # Standard (non-EP) clip path
 
 
+def _all_sharded(grads: list[torch.Tensor]) -> bool:
+    """True when every DTensor grad is purely Shard-placed (disjoint local shards).
+
+    Replicate/Partial placements would be double-counted by a SUM-reduce of local norms, so those
+    topologies keep the built-in mesh-aware reduce.
+    """
+    from torch.distributed.tensor import Shard
+    for grad in grads:
+        placements = getattr(grad, 'placements', None)
+        if placements is None or not all(isinstance(p, Shard) for p in placements):
+            return False
+    return True
+
+
+def _shards_span_exactly(grads: list[torch.Tensor], group) -> bool:
+    """True when ``group`` holds every rank whose shard the DTensor grads span.
+
+    The fast path sums local norms over ``group``; that is the global norm only when the shards
+    cover no rank outside it. FSDP shards over the flattened mesh (every axis), while the dp
+    group is only the dp/fsdp axes, so a tp/cp axis leaves shards the reduce would miss.
+    """
+    import torch.distributed as dist
+
+    try:
+        group_ranks = set(dist.get_process_group_ranks(group))
+    except (RuntimeError, ValueError):
+        return False
+    for grad in grads:
+        mesh = getattr(getattr(grad, 'device_mesh', None), 'mesh', None)
+        if mesh is None or {int(rank) for rank in mesh.flatten().tolist()} != group_ranks:
+            return False
+    return True
+
+
 def _standard_clip_grad_norm(
     parameters: list[torch.nn.Parameter],
     grads: list[torch.Tensor],
@@ -94,9 +146,19 @@ def _standard_clip_grad_norm(
     if can_use_builtin:
         # PyTorch built-in handles DTensor reduce via mesh ops and works for
         # single-rank / DDP (grads pre-synced in backward).
-        grad_norm = torch.nn.utils.clip_grad_norm_(parameters, max_grad_norm, norm_type=norm_type)
-        grad_norm = torch_util.to_local_tensor(grad_norm)
-        return float(grad_norm.item())
+        if topology.all_local or not _all_sharded(grads) or not _shards_span_exactly(grads, group):
+            grad_norm = torch.nn.utils.clip_grad_norm_(parameters, max_grad_norm, norm_type=norm_type)
+            grad_norm = torch_util.to_local_tensor(grad_norm)
+            return float(grad_norm.item())
+        # The built-in _foreach_norm re-propagates sharding per child and scales superlinearly on ~16k expert
+        # tensors; disjoint FSDP shards make local foreach norm plus one all-reduce the same global norm.
+        stat = _local_norm_stat(parameters, norm_type)
+        _reduce_norm_stat(stat, norm_type, group)
+        total_norm = stat if norm_type == float('inf') else stat**(1.0 / float(norm_type))
+        # The clip is a scalar mul that preserves sharding; apply it to local shards so it does not re-enter
+        # the per-child DTensor dispatch, which stays superlinear even after the norm is computed locally.
+        _apply_clip(grads, max_grad_norm, total_norm)
+        return float(total_norm.item())
 
     # Manual path for mixed DTensor+local or mixed-mesh topology.
     norm_type = float(norm_type)
@@ -210,7 +272,10 @@ def _apply_clip(grads: list[torch.Tensor], max_grad_norm: float, total_norm: flo
     clip_coef = max_grad_norm / (total_norm + 1e-6)
     if clip_coef < 1.0:
         for grad in grads:
-            grad.mul_(clip_coef)
+            # A scalar mul preserves any sharding, so scale the local shard directly: mul_ on the DTensor
+            # itself re-enters the per-child sharding-propagation dispatch (superlinear on many experts).
+            local = grad.to_local() if hasattr(grad, 'to_local') else grad
+            local.mul_(clip_coef)
 
 
 # EP-aware clip path

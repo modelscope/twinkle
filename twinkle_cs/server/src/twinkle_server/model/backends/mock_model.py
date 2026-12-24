@@ -113,7 +113,9 @@ class TwinkleCompatMockModel(CheckpointIOMixin):
         return 0.0
 
     @remote_function()
-    def clip_grad_and_step(self, *args: Any, **kwargs: Any) -> None:
+    def clip_grad_and_step(self, *args: Any, return_metrics: bool = False, **kwargs: Any):
+        if return_metrics:
+            return {'loss': 0.5, 'grad_norm': 0.1}
         return None
 
     @remote_function()

@@ -15,8 +15,8 @@ from twinkle import get_logger
 from .fp8_kernel import scaled_fp8_blockwise, scaled_fp8_per_tensor
 from .mxfp4_kernel import quantize_mxfp4_e2m1
 from .vllm_fp8 import build_fp8_method_patchers, process_fp8_weights_after_loading, stage_fp8_params_for_loading
-from .vllm_mxfp4 import (has_mxfp4_experts, is_deepseek_v4_model, process_mxfp4_moe_weights_after_loading,
-                         stage_mxfp4_moe_params_for_loading)
+from .vllm_mxfp4 import (has_mxfp4_experts, is_deepseek_v4_model, is_deepseek_v41_model, model_family_type,
+                         process_mxfp4_moe_weights_after_loading, stage_mxfp4_moe_params_for_loading)
 
 logger = get_logger()
 
@@ -56,9 +56,18 @@ def _online_fp8_weight_keys(quant_config):
                     yield getattr(spec, 'weight', None)
 
 
+def _declares_quantization(config) -> bool:
+    if config is None:
+        return False
+    if getattr(config, 'quantization_config', None) is not None:
+        return True
+    text_config = getattr(config, 'text_config', None)
+    return text_config is not None and getattr(text_config, 'quantization_config', None) is not None
+
+
 def is_quantized_sync_model(vllm_config) -> bool:
     """Whether weight sync into this engine has to go through quantization: a block-FP8 quant config,
-    an online FP8 config, or a DeepSeek-V4 model."""
+    an online FP8 config, a DeepSeek-V4 model, or a quantized DeepSeek-V4.1 checkpoint."""
     if vllm_config is None:
         return False
 
@@ -84,8 +93,16 @@ def is_quantized_sync_model(vllm_config) -> bool:
 
     model_config = getattr(vllm_config, 'model_config', None)
     hf_config = getattr(model_config, 'hf_config', None)
-    if hf_config is not None and getattr(hf_config, 'model_type', None) == 'deepseek_v4':
+    model_types = {model_family_type(model_config)}
+    if hf_config is not None:
+        model_types.add(getattr(hf_config, 'model_type', None))
+        text_config = getattr(hf_config, 'text_config', None)
+        if text_config is not None:
+            model_types.add(getattr(text_config, 'model_type', None))
+    if model_types & {'deepseek_v4', 'deepseek_v4_text'}:
         return True
+    if model_types & {'deepseek_v41', 'deepseek_v41_text'}:
+        return _declares_quantization(hf_config) or _declares_quantization(model_config)
 
     return False
 
@@ -484,8 +501,11 @@ def _quant_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]],
     # Only ``expert_dtype=fp4`` builds MXFP4 experts; block-FP8 experts requantize through the
     # sibling-scale path like any other dense weight.
     experts_are_mxfp4 = has_mxfp4_experts(model)
-    checkpoint_scales = load_checkpoint_scales(model_dir) if model_dir else {}
-    if not checkpoint_scales:
+    is_v41 = is_deepseek_v41_model(model)
+    # DeepSeek-V4.1 exports already use the official quantized layout, so the stream passes
+    # through without re-quantization or building the full checkpoint scale table.
+    checkpoint_scales = load_checkpoint_scales(model_dir) if (model_dir and not is_v41) else {}
+    if not is_v41 and not checkpoint_scales:
         logger.warning_once(
             'No checkpoint block scales are available, so no DeepSeek-V4 weight can be quantized on the way to the '
             'rollout engine. The engine would keep serving its initial weights while training moved on. Pass the '
@@ -507,10 +527,15 @@ def _quant_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]],
         if (is_routed_expert and experts_are_mxfp4 and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)):
             source_scale = checkpoint_scales.get(name)
             if source_scale is None:
-                raise RuntimeError(
-                    f'No checkpoint scale for routed expert {name!r}, so its MXFP4 block geometry is unknown. '
-                    'Guessing it would silently corrupt the expert; pass the model directory through to the '
-                    'weight sync so the scales can be read.')
+                if is_v41:
+                    if model_dir:
+                        checkpoint_scales = load_checkpoint_scales(model_dir)
+                    source_scale = checkpoint_scales.get(name)
+                if source_scale is None:
+                    raise RuntimeError(
+                        f'No checkpoint scale for routed expert {name!r}, so its MXFP4 block geometry is unknown. '
+                        'Guessing it would silently corrupt the expert; pass the model directory through to the '
+                        'weight sync so the scales can be read.')
             packed, expert_scale = quantize_mxfp4_e2m1(weight, source_scale.to(weight.device), name=name)
             carried_experts += 1
             # vLLM's DeepSeek-V4 fp4 mapper rewrites ``experts.N.wX.scale`` to
@@ -518,6 +543,12 @@ def _quant_deepseek_v4_weights(weights: Iterable[Tuple[str, torch.Tensor]],
             yield (name, packed)
             yield (name[:-len('.weight')] + '.scale', expert_scale)
             del weight, packed, expert_scale
+            continue
+
+        if is_v41:
+            # Dense quantized weights/scales and ordinary BF16 weights all pass through:
+            # the vLLM mapper translates ``.scale`` to the MXFP8 linear scale name.
+            yield (name, weight)
             continue
 
         source_scale = checkpoint_scales.get(name)
@@ -613,9 +644,6 @@ def prepare_quanted_weights_for_loading(model) -> Dict[str, Any]:
     """Restore quantized params to the layout their ``weight_loader`` expects.
 
     Must run once before the first bucket; pairs with ``process_quanted_weights_after_loading``.
-    Safe for any quantization scheme (backends return empty results when they own nothing); the
-    returned value is opaque reload state. MXFP4 experts are staged only when the engine serves
-    them (``has_mxfp4_experts``): staging clones the live parameter and is not free.
     """
     stage_experts = has_mxfp4_experts(model)
     return {
@@ -692,9 +720,22 @@ def vllm_version_ge(min_version: str) -> bool:
     return version.parse(version_str) >= version.parse(min_version)
 
 
-def apply_vllm_quant_patches() -> None:
+def _apply_unpinned_sleep_backup_patch() -> None:
+    """Use exact-size pageable host backups; pinned allocations round up to powers of two."""
+    try:
+        from vllm.device_allocator import cumem  # lazy: optional vLLM allocator patch
+    except Exception:
+        return
+    if getattr(cumem, 'PIN_MEMORY', False):
+        cumem.PIN_MEMORY = False
+        logger.info('Disabled pinned host memory for sleep-mode weight backups (exact-size copies).')
+
+
+def apply_vllm_quant_patches(vllm_config=None) -> None:
     """Install the vLLM patches the refit path depends on. Must run pre-engine, in the vLLM worker
     subprocess: the patched post-load hooks record each layer's checkpoint layout during initial load."""
+    if vllm_config is None or is_quantized_sync_model(vllm_config):
+        _apply_unpinned_sleep_backup_patch()
     if _quant_state.vllm_patches:
         logger.debug('vLLM quantization patches are already applied.')
         return

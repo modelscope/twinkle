@@ -13,6 +13,7 @@ from twinkle.data_format.sampling import (PoolingParams, PoolingResponse, Sample
 from twinkle.sampler.base_engine import BaseSamplerEngine
 from twinkle.utils import Platform
 from twinkle.utils.framework import Torch
+from .vllm_engine_compat import normalize_engine_hf_config
 
 logger = get_logger()
 
@@ -21,6 +22,22 @@ _FINISH_REASON_MAP: dict[str, StopReason] = {
     'abort': 'abort',
     'error': 'error',
 }
+
+
+def vllm_engine_arg_names() -> Optional[set]:
+    """Names of the engine arguments the installed vLLM ``AsyncEngineArgs`` accepts, or ``None`` only
+    when vLLM is not importable; a probe erroring for any other reason must raise, not disable
+    downstream checks."""
+    try:
+        from vllm.engine.arg_utils import AsyncEngineArgs
+    except ImportError:
+        return None
+    accepted = set(getattr(AsyncEngineArgs, '__annotations__', {}) or {})
+    try:
+        accepted |= set(inspect.signature(AsyncEngineArgs).parameters)
+    except (TypeError, ValueError):
+        pass
+    return accepted or None
 
 
 def _map_finish_reason(reason: str | None) -> StopReason:
@@ -282,6 +299,10 @@ class VLLMEngine(BaseSamplerEngine):
         # The sender owns the reusable bucket and IPC handle across updates.
         self._weight_sender = None
 
+        # cumem tags whose physical pages are asleep, so a weight-sync resume waits for wake_up to make
+        # them resident before scheduling (else generate runs against unmapped KV-cache VA).
+        self._sleeping_tags: set = set()
+
         # A parent-death pipe ties every EngineCore subprocess to this process: the kernel closes
         # the write end when this process dies (even SIGKILL) and the child exits on EOF.
         from .engine_core_reaper import install_engine_core_parent_watch
@@ -348,6 +369,10 @@ class VLLMEngine(BaseSamplerEngine):
             'twinkle.sampler.vllm_sampler.vllm_worker_extension.TwinkleWorkerExtension')
 
         engine_config.update(self.engine_kwargs)
+        if self.enable_lora:
+            # vLLM loads fused (3D) MoE LoRA only through its mixed format, and twinkle publishes packed
+            # per-expert MoE LoRA that relies on that path. Default it on; an explicit caller value wins.
+            engine_config.setdefault('enable_mixed_moe_lora_format', True)
         weight_transfer = engine_config.get('weight_transfer_config')
         backend = (
             weight_transfer.get('backend') if isinstance(weight_transfer, dict) else getattr(
@@ -386,6 +411,7 @@ class VLLMEngine(BaseSamplerEngine):
         # Create engine using vLLM v1 API
         engine_args = AsyncEngineArgs(**filtered_engine_config)
         vllm_config = engine_args.create_engine_config(usage_context=UsageContext.OPENAI_API_SERVER)
+        normalize_engine_hf_config(vllm_config)
 
         engine = AsyncLLM.from_vllm_config(
             vllm_config=vllm_config,
@@ -644,10 +670,21 @@ class VLLMEngine(BaseSamplerEngine):
         # Some reward architectures build a token_classify pooler and reject task='classify': map
         # onto token_classify for those and read the reward off the last prompt token's row below.
         backend_task = None
-        if pooling_params.task == 'classify':
+        trim_last_row = False
+        if pooling_params.task == 'decision':
+            # Native decision heads: d3 serves a plain classify read (the raw answer-code logits),
+            # the clef pooler a token_classify read whose joint_schema the sampler attached. Both
+            # return their final per-option logits, so neither takes the last-row trim below.
+            if pooling_params.use_activation or pooling_params.normalize:
+                raise ValueError("task 'decision' returns the raw per-option logits; use_activation and "
+                                 'normalize have no meaning on this route and would silently double-normalise '
+                                 'the caller-side softmax.')
+            backend_task = 'token_classify' if pooling_params.decision_family == 'clef' else 'classify'
+        elif pooling_params.task == 'classify':
             supported = await self._supported_pooling_tasks()
             if supported is not None and 'classify' not in supported and 'token_classify' in supported:
                 backend_task = 'token_classify'
+                trim_last_row = True
         vllm_pooling = pooling_params.to_vllm(task=backend_task, **kwargs)
 
         if request_id is None:
@@ -685,7 +722,7 @@ class VLLMEngine(BaseSamplerEngine):
             raise RuntimeError('Pooling encode did not produce a result')
 
         raw = result.outputs.data
-        if backend_task == 'token_classify':
+        if trim_last_row:
             # token_classify returns one row per prompt token ([T, C]); the classify/reward readout
             # is the LAST prompt token's row -- the position a sequence-classification head scores.
             raw = raw[-1]
@@ -880,9 +917,18 @@ class VLLMEngine(BaseSamplerEngine):
         if not self.enable_sleep_mode:
             logger.warning('sleep_mode not enabled, skipping sleep')
             return
+        if self._sleeping_tags >= {'weights', 'kv_cache'}:
+            # Both tags are already released; re-offloading would touch unmapped cumem handles.
+            return
 
         await self.engine.sleep(level=level)
+        self._sleeping_tags = {'weights', 'kv_cache'}
         logger.debug(f'Engine sleeping at level {level}')
+
+    @property
+    def is_sleeping(self) -> bool:
+        """Whether any cumem tag is still asleep (physical pages not resident)."""
+        return bool(self._sleeping_tags)
 
     async def wake_up(self, tags: Optional[List[str]] = None) -> None:
         """Resume weights and/or KV cache to GPU memory (colocated mode, before inference).
@@ -898,6 +944,7 @@ class VLLMEngine(BaseSamplerEngine):
             tags = ['weights', 'kv_cache']
 
         await self.engine.wake_up(tags=tags)
+        self._sleeping_tags -= set(tags)
 
         logger.debug(f'Engine waking up with tags: {tags}')
 

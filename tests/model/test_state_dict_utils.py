@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import pytest
 import torch
 import torch.nn as nn
 
@@ -329,3 +330,43 @@ class TestTransformOptimizerStateTensors:
         step_before = sd['state'][0]['step']
         transform_optimizer_state_tensors(sd, self._save_transform)
         assert sd['state'][0]['step'] is step_before
+
+
+class _FakePeftModel(torch.nn.Module):
+
+    def __init__(self, calls):
+        super().__init__()
+        self.calls = calls
+
+    def merge_adapter(self):
+        self.calls.append('merge')
+
+    def unmerge_adapter(self):
+        self.calls.append('unmerge')
+
+
+def test_merged_lora_adapters_unmerges_on_error(monkeypatch):
+    from twinkle.model import state_dict_utils
+
+    monkeypatch.setattr(state_dict_utils, 'PeftModel', _FakePeftModel)
+    calls = []
+    model = _FakePeftModel(calls)
+    with pytest.raises(RuntimeError, match='boom'):
+        with state_dict_utils.merged_lora_adapters([model]):
+            assert calls == ['merge']
+            raise RuntimeError('boom')
+    assert calls == ['merge', 'unmerge']
+
+
+def test_lora_state_key_matches_dora_magnitude_scope():
+    from twinkle.checkpoint_engine.weight_keys import is_lora_key
+    from twinkle.model.state_dict_utils import is_lora_state_key
+
+    for name in (
+            'layer.lora_A.weight',
+            'layer.lora_B.weight',
+            'layer.lora_embedding.weight',
+            'layer.lora_magnitude_vector',
+            'layer.base_layer.weight',
+    ):
+        assert is_lora_state_key(name) == is_lora_key(name)

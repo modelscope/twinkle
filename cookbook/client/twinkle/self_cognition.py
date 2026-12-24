@@ -114,7 +114,7 @@ def train():
             model.forward_backward(inputs=batch)
 
             # Step
-            model.clip_grad_and_step()
+            metric = model.clip_grad_and_step(return_metrics=cur_step % 2 == 0)
             # Equal to the following steps:
             # # Clip gradients to prevent exploding gradients (max norm = 1.0)
             # model.clip_grad_norm(1.0)
@@ -128,9 +128,7 @@ def train():
             global_step += 1
 
             # Log the loss every 2 steps (aligned with gradient accumulation)
-            if cur_step % 2 == 0:
-                # Print metric
-                metric = model.calculate_metric(is_training=True)
+            if metric is not None:
                 logger.info(f'Current is step {cur_step} of {len(dataloader)}, metric: {metric.result}')
 
             # Stop after max_steps

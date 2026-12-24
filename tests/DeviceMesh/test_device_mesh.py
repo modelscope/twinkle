@@ -212,7 +212,7 @@ class TestDeviceMeshRanks:
 
 
 class TestFromSizesTileGuard:
-    """defect81 gate: declared axes must tile world_size, checked BEFORE the reshape.
+    """Declared axes must tile world_size, checked before the reshape.
 
     PLAN (case | input | expected | failure it kills):
     1 under-declared no residual | fsdp2, world4 | ValueError 'does not tile' | bare numpy

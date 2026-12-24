@@ -5,6 +5,39 @@ import torch
 from twinkle.advantage import GRPOAdvantage, RLOOAdvantage
 
 
+@pytest.mark.parametrize('estimator, size, reward', [(GRPOAdvantage, 8, 0.7), (RLOOAdvantage, 4, 0.9)])
+@pytest.mark.parametrize('scale', ['group', 'batch', 'none'])
+@pytest.mark.parametrize('unscored', [False, True])
+def test_equal_scored_rewards_have_zero_advantage(estimator, size, reward, scale, unscored):
+    # A leading unscored row must not affect the baseline for the remaining rows.
+    group = [reward] * size
+    if unscored:
+        group.insert(0, float('nan'))
+    other = [0.0] + [1.0] * (len(group) - 1)
+    advantages = estimator()._per_sequence(group + other, num_generations=len(group), scale=scale)
+    assert torch.count_nonzero(advantages[:len(group)]) == 0
+    assert advantages[len(group)] < 0 < advantages[-1]
+
+
+@pytest.mark.parametrize('estimator', [GRPOAdvantage, RLOOAdvantage])
+def test_close_or_kl_adjusted_rewards_keep_their_signal(estimator):
+    rewards = torch.full((4,), 0.5)
+    close = rewards.clone()
+    close[0] = torch.nextafter(close[0], torch.tensor(1.0))
+    assert estimator()._per_sequence(close, num_generations=4)[0] > 0
+
+    adjusted = estimator()._per_sequence(
+        rewards, num_generations=4, kl_in_reward=True, beta=0.5, kl_values=[1.0, 0.0, 0.0, 0.0])
+    assert adjusted[0] < 0 < adjusted[1]
+
+
+@pytest.mark.parametrize('estimator', [GRPOAdvantage, RLOOAdvantage])
+def test_gdpo_constant_reward_columns(estimator):
+    rewards = torch.tensor([[0.7]] * 8 + [[0.5]] * 8)
+    advantages = estimator()._per_sequence(rewards, num_generations=8, scale='gdpo')
+    assert torch.count_nonzero(advantages) == 0
+
+
 class TestGRPOAdvantage:
 
     def setup_method(self):

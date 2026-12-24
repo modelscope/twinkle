@@ -113,3 +113,33 @@ def test_reverse_doubled_lr_moves_the_update(monkeypatch):
     ds_opt.zero_grad()
     assert any(not torch.allclose(a.detach(), b.detach(), atol=1e-6)
                for a, b in zip(ref.parameters(), ds.parameters()))
+
+
+@pytest.mark.parametrize('stage, flag, partitioned', [(2, None, False), (3, None, True), (3, 'false', False)])
+def test_pretrained_partition_timing(monkeypatch, stage, flag, partitioned):
+    from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
+    from twinkle.model.transformers.strategy.deepspeed import DeepSpeedStrategy
+
+    _dist_env(monkeypatch)
+    if flag is None:
+        monkeypatch.delenv('ACCELERATE_DEEPSPEED_ZERO3_INIT', raising=False)
+    else:
+        monkeypatch.setenv('ACCELERATE_DEEPSPEED_ZERO3_INIT', flag)
+    strategy = DeepSpeedStrategy(mixed_precision='no', deepspeed_config={
+        'zero_optimization': {'stage': stage}, 'train_micro_batch_size_per_gpu': 2,
+        'gradient_accumulation_steps': 1})
+    with strategy.pretrained_load_context():
+        assert is_deepspeed_zero3_enabled() == partitioned
+        model = _model()
+    assert all(hasattr(p, 'ds_id') == partitioned for p in model.parameters())
+
+    if flag == 'false':
+        with pytest.raises(ValueError, match='load failed'):
+            with strategy.pretrained_load_context():
+                raise ValueError('load failed')
+        assert is_deepspeed_zero3_enabled()
+        expected = _model()
+        strategy.wrap_model(model, torch.optim.AdamW(model.parameters()))
+        for param, ref in zip(model.parameters(), expected.parameters()):
+            assert param.numel() == 0
+            torch.testing.assert_close(param.ds_tensor, ref.detach().flatten())

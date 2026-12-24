@@ -16,19 +16,21 @@ from twinkle.data_format.sampling import SamplingParams
 from twinkle.sampler.base import _GenerationGate
 from twinkle.sampler.transformers_sampler.transformers_engine import TransformersEngine
 
+SAMPLER_DIR = Path(twinkle.__file__).parent / 'sampler'
+# vLLM and SGLang samplers share the generation and sleep/wake_up entries of ``_EngineSampler``.
 SAMPLER_FILES = {
-    'sglang': Path(twinkle.__file__).parent / 'sampler' / 'sglang_sampler' / 'sglang_sampler.py',
-    'vllm': Path(twinkle.__file__).parent / 'sampler' / 'vllm_sampler' / 'vllm_sampler.py',
-    'transformers': Path(twinkle.__file__).parent / 'sampler' / 'transformers_sampler' / 'transformers_sampler.py',
+    'sglang': (SAMPLER_DIR / 'base.py', '_EngineSampler'),
+    'vllm': (SAMPLER_DIR / 'base.py', '_EngineSampler'),
+    'transformers': (SAMPLER_DIR / 'transformers_sampler' / 'transformers_sampler.py', None),
 }
 GENERATION_ENTRIES = ('sample', 'encode', 'sample_stream')
 
 
-def _methods(source, names):
+def _methods(path, class_name, names):
     """``(name, FunctionDef)`` for every top-level method called ``names`` in the parsed source."""
-    tree = ast.parse(source)
+    tree = ast.parse(path.read_text())
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef):
+        if isinstance(node, ast.ClassDef) and class_name in (None, node.name):
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in names:
                     yield item.name, item
@@ -38,7 +40,7 @@ def _methods(source, names):
 @pytest.mark.parametrize('method', ['sleep', 'wake_up'])
 def test_sleep_and_wake_up_collect_eagerly(backend, method):
     """sleep/wake_up must collect eagerly (lazy_collect=False) so ray worker exceptions are not lost."""
-    found = dict(_methods(SAMPLER_FILES[backend].read_text(), (method, )))
+    found = dict(_methods(*SAMPLER_FILES[backend], (method, )))
     assert method in found, f'{backend}: no {method} method'
     decorators = [d for d in found[method].decorator_list if isinstance(d, ast.Call)]
     eager = [
@@ -53,7 +55,7 @@ def test_every_generation_entry_holds_the_generation_gate(backend):
     """Every engine call of a generation entry must sit INSIDE the with self._gate().read() block,
     not merely have such a block somewhere in the method."""
     checked = []
-    for name, method in _methods(SAMPLER_FILES[backend].read_text(), GENERATION_ENTRIES):
+    for name, method in _methods(*SAMPLER_FILES[backend], GENERATION_ENTRIES):
         outside = _engine_calls_outside_the_gate(method)
         assert outside == [], f'{backend}.{name} reaches the engine outside the gate: {outside}'
         assert any(_is_gate(node) for node in ast.walk(method)), \
@@ -128,6 +130,10 @@ class _FailingGenerate(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.emb = torch.nn.Embedding(16, 4)
+
+    # TransformersEngine.__init__ widens the vocab through the HF embedding interface.
+    def get_input_embeddings(self):
+        return self.emb
 
     def generate(self, *args, **kwargs):
         raise RuntimeError('boom')

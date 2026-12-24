@@ -17,6 +17,7 @@ from twinkle_server.telemetry.correlation import SESSION_ID, TENANT_FINGERPRINT
 from twinkle_server.telemetry.tracing import traced_operation
 
 import twinkle.protocol.types as types
+from twinkle.protocol.json_utils import json_safe
 from twinkle.protocol.serialize import deserialize_object
 from twinkle.utils.logger import get_logger
 
@@ -149,7 +150,7 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                 # (ObjectRef / LazyCollect) here, at the serialization boundary.
                 from twinkle.infra._ray import RayHelper
                 (result, ), _ = RayHelper.do_get_and_collect([result], {})
-                return False, result
+                return False, json_safe(result)
             except StopIteration:
                 return True, None
 

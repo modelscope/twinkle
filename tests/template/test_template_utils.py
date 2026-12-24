@@ -294,3 +294,161 @@ class TestTokenizeByRoundLabels:
         full_ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(
             None, _round_encode_func, trajectory, add_generation_prompt=True)
         assert full_ids == _round_encode_func(trajectory)['input_ids']
+
+
+    @staticmethod
+    def _encode_round(tokenizer, partial, full, end=None):
+        messages = [{'role': 'user'}, {'role': 'assistant'}]
+        if end is not None:
+            messages.append({'role': 'user'})
+
+        def encode(trajectory, add_generation_prompt=False):
+            if add_generation_prompt:
+                return {'input_ids': partial}
+            if end is not None and len(trajectory['messages']) == 2:
+                return {'input_ids': end}
+            return {'input_ids': full}
+
+        ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(tokenizer, encode, {'messages': messages})
+        assert ids == full
+        return labels
+
+    @pytest.mark.parametrize('partial, full, expected', [
+        (['e4', 'b8', 'ad'], ['e4', 'b8', 'ae21'], None),
+        (['f0', '9f', '98', '80'], ['f0', '9f', '98', '81'], None),
+        (['61', 'efbfbd'], ['61', 'c3', 'a9'], None),
+        (['c3a9f09f9880'], ['c3', 'a9f0', '9f', '98', '80'], 5),
+        (['c3', 'a9'], ['c3', 'a921'], 2),
+        (['e4', 'b8', 'ad', 'e4', 'b8', 'ad'], ['e4', 'b8', 'ad', 'e4', 'b8', 'ad21'], 6),
+        (['e4', 'b8', 'ad', 'f0', '9f', '98', '80'], ['e4', 'b8', 'ad', 'f0', '9f', '98', '8021'], 7),
+        (['c3', 'a9', 'f0', '9f', '98', '80'], ['c3', 'a9', 'f0', '9f', '98', '8021'], 6),
+        (['e4b8ad'], ['e4', 'b8', 'ad'], 3),
+        (['61', '62'], ['6162'], 1),
+        (['61', '62', '63'], ['61', '62'], None),
+        (['0a'], ['0a0a'], 1),
+        (['61' * 10], ['61'] * 9 + ['6121'], 10),
+    ])
+    def test_byte_level_boundaries(self, partial, full, expected):
+        from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+        from transformers import PreTrainedTokenizerFast
+
+        # ByteLevel maps each UTF-8 byte to one vocabulary character, including continuation bytes.
+        split = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+        vocab = {}
+
+        def ids(parts):
+            text = bytes.fromhex(''.join(parts)).decode()
+            pieces = split.pre_tokenize_str(text)[0][0]
+            result = []
+            for part in parts:
+                size = len(part) // 2
+                result.append(vocab.setdefault(pieces[:size], len(vocab)))
+                pieces = pieces[size:]
+            return result
+
+        prefix, sequence = ids(partial), ids(full + ['5a'])
+        backend = Tokenizer(models.WordLevel(vocab))
+        backend.decoder = decoders.ByteLevel()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        assert tokenizer.decode(prefix).encode() == bytes.fromhex(''.join(partial))
+        assert tokenizer.decode(sequence).encode() == bytes.fromhex(''.join(full) + '5a')
+        if expected is None:
+            with pytest.raises(ValueError, match='not prefix-stable'):
+                self._encode_round(tokenizer, prefix, sequence)
+        else:
+            assert self._encode_round(tokenizer, prefix, sequence) == [-100] * expected + [sequence[-1]]
+
+    @pytest.mark.parametrize('end, expected', [([1, 2], [-100] * 3), ([1, 3, 2], [-100, 3, -100, -100])])
+    def test_straddling_end_and_empty_turn(self, end, expected):
+        tokenizer = SimpleNamespace(decode=lambda ids: ''.join({1: 'U', 2: '\n', 3: 'A', 4: '\n\n'}[i] for i in ids))
+        assert self._encode_round(tokenizer, [1] if len(end) > 2 else end,
+                                  end[:-1] + [4, 1], end) == expected
+
+    def test_decode_preserves_metaspace_before_punctuation(self):
+        from tokenizers import Tokenizer, decoders, models
+        from transformers import PreTrainedTokenizerFast
+
+        backend = Tokenizer(models.WordLevel({'▁hello': 0, '▁': 1, '▁.': 2, '▁world': 3}))
+        backend.decoder = decoders.Metaspace()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, clean_up_tokenization_spaces=True)
+        assert self._encode_round(tokenizer, [0, 1], [0, 2, 3]) == [-100, -100, 3]
+
+    def test_incompatible_prefix(self):
+        def decode(ids, **kwargs):
+            return ''.join('PQA'[i] for i in ids if i or not kwargs.get('skip_special_tokens', True))
+
+        for tokenizer in (None, SimpleNamespace(decode=decode)):
+            with pytest.raises(ValueError, match='not prefix-stable'):
+                self._encode_round(tokenizer, [0, 0, 1], [0, 0, 0, 0, 1, 2])
+
+    def test_decode_work_is_bounded(self):
+        from unittest.mock import Mock
+
+        decode = Mock(side_effect=lambda ids, **kwargs: ''.join('a' if i else 'a' * 4096 for i in ids))
+        with pytest.raises(ValueError, match='not prefix-stable'):
+            self._encode_round(SimpleNamespace(decode=decode), [0], [1] * 4096)
+        assert 0 < decode.call_count <= 20
+        decode.reset_mock()
+        decode.side_effect = lambda ids, **kwargs: ''.join('\ufffd' if i else 'a' for i in ids)
+        with pytest.raises(ValueError, match='not prefix-stable'):
+            self._encode_round(SimpleNamespace(decode=decode), [0], [1] * 4096)
+        assert 0 < decode.call_count <= 5
+
+    def test_multiturn_fallback_masks_only_merged_newlines(self):
+        pieces = {198: '\n', 271: '\n\n', 248068: '<think>', 248069: '</think>'}
+        tokenizer = SimpleNamespace(decode=lambda ids: ''.join(pieces[i] for i in ids))
+        prompt = [1, 1, 248068]
+        answer = [248069, 271, 42]
+        turn = prompt + [271] + answer
+
+        def encode(trajectory, add_generation_prompt=False):
+            completed = len(trajectory['messages']) // 2
+            return {'input_ids': turn * completed + (prompt + [198] if add_generation_prompt else [])}
+
+        ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(
+            tokenizer, encode, self._trajectory(['Q', 'A', 'Q', 'A']))
+        assert ids == turn * 2
+        assert labels == ([-100] * 4 + answer) * 2
+
+    def test_round_fallback_masks_media_inside_assistant(self):
+        trajectory = self._trajectory(['Q', 'IA'])
+        ids, labels, _ = TokenizeByRound.tokenize_with_assistant_labels(
+            None, _round_encode_func, trajectory, media_ids=(ord('I'),))
+        assert labels == [-100] * (len(ids) - 2) + [ord('A'), 12]
+
+    @pytest.mark.parametrize('source, vision, valid', [
+        ('[I]', '[III]', True),
+        ('[I]', '[[III]', False),
+        ('[I]', '[VVV]', False),
+        ('[I]', '[III]x', False),
+        ('II', 'IIIII', True),
+        ('IIV', 'IVVV', False),
+        ('I', 'I', True),
+    ])
+    def test_only_media_tokens_can_expand(self, source, vision, valid):
+        from tokenizers import Tokenizer, decoders, models
+        from transformers import PreTrainedTokenizerFast
+
+        backend = Tokenizer(models.BPE({c: ord(c) - 32 for c in map(chr, range(32, 127))}, []))
+        backend.decoder = decoders.Fuse()
+        tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
+        template = ("{{ messages|length }}{% for m in messages %}{{ m.content }}{% endfor %}")
+        trajectory = self._trajectory([source, 'A'] if source.startswith('[') else ['Q', source + 'A'])
+        calls = []
+
+        def encode(traj, add_generation_prompt=False):
+            calls.append(add_generation_prompt)
+            text = tokenizer.apply_chat_template(traj['messages'], chat_template=template, tokenize=False)
+            return {'input_ids': tokenizer.encode(text.replace(source, vision))}
+
+        def run():
+            return TokenizeByRound.tokenize_with_assistant_labels(
+                tokenizer, encode, trajectory, media_ids=(ord('I') - 32, ord('V') - 32), processor_template=template)
+
+        if not valid:
+            with pytest.raises(ValueError, match='not prefix-stable'):
+                run()
+        else:
+            ids, labels, _ = run()
+            assert labels == [-100] * (len(ids) - 1) + [ord('A') - 32]
+            assert calls == [False]

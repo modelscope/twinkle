@@ -156,11 +156,10 @@ for epoch in range(3):
         model.forward_backward(inputs=batch)
 
         # Gradient clipping + optimizer update (equivalent to calling clip_grad_norm / step / zero_grad / lr_step in turn)
-        model.clip_grad_and_step()
+        metric = model.clip_grad_and_step(return_metrics=cur_step % 2 == 0)
 
         # Print the metric every 2 steps (aligned with gradient_accumulation_steps)
-        if cur_step % 2 == 0:
-            metric = model.calculate_metric(is_training=True)
+        if metric is not None:
             logger.info(f'Current is step {cur_step} of {len(dataloader)}, metric: {metric.result}')
 
     # Step 7: Save a checkpoint
@@ -181,6 +180,8 @@ for epoch in range(3):
 # )
 # logger.info(f'Uploaded {upload.repo_id} at {upload.revision}')
 ```
+
+By default, `clip_grad_and_step()` returns `None` and leaves training metrics available for a separate call. Upgrade the server, SDK and `twinkle-kit` together before opting in. With `return_metrics=True`, the server updates the model and collects training metrics in the same task. You get the same response as `calculate_metric(is_training=True)` and save one request each time you log metrics. If metric collection fails, the update may already have run. Do not submit another step to retry metric collection.
 
 You can pass an `on_progress` callback to show the transferred bytes, the total size, the committed bytes, and the commit status in your own UI. ModelScope updates the progress after a file finishes transferring or a batch is committed. When the Hub deduplicates, the transferred bytes may be smaller than the committed bytes. The server gets the upload dependencies through the `server` install option.
 

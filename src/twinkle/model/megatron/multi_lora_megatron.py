@@ -718,6 +718,8 @@ class MultiLoraMegatronModel(MegatronModel):
         # Not expanded on this host: the tenant's request is its config as it stands.
         config_or_dir._requested_target_modules = config_or_dir.target_modules
         self.optimizer_group[adapter_name].gradient_accumulation_steps = kwargs.get('gradient_accumulation_steps', 1)
+        # New tenant adapters may be created in training mode; invalidate the frozen-actor shortcut.
+        self._eval_mode = False
         self._default_tokenizer = self.optimizer_group[adapter_name].template.processor
         try:
             self.multi_adapter.acquire_lora(tenant_adapter_name=adapter_name, config=config_or_dir)

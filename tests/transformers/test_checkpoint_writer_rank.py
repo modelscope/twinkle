@@ -72,6 +72,8 @@ class CheckpointWriterRankTest(unittest.TestCase):
                 with self.subTest(async_save=async_save, rank=rank):
                     wrapper = object.__new__(TransformersModel)
                     model = Mock()
+                    # A plain (non transformers-distributed) config has no distributed_config.
+                    model.config.distributed_config = None
                     wrapper.__dict__['model'] = model
                     state = {'weight': object()}
                     wrapper.strategy = Mock()
@@ -125,6 +127,7 @@ class CheckpointWriterRankTest(unittest.TestCase):
         module = 'twinkle.model.transformers.transformers'
         wrapper = object.__new__(TransformersModel)
         model = Mock()
+        model.config.distributed_config = None
         wrapper.__dict__['model'] = model
         wrapper.strategy = Mock()
         wrapper.strategy.unwrap_model.return_value = model

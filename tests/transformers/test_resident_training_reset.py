@@ -48,6 +48,7 @@ def test_blank_model_still_resets_training_state():
     wrapper = object.__new__(TransformersModel)
     wrapper.model_id = ''
     wrapper._model_wrapped = False
+    wrapper._model_prepared = False
     previous = SimpleNamespace(template=None, _handler=None, optimizer=object())
     fresh = SimpleNamespace(template=None, _handler=None, optimizer=None)
     wrapper.optimizer_group = {'': previous}
@@ -125,7 +126,13 @@ def test_megatron_reload_resets_optimizer_state_only_when_requested(reload_kwarg
         assert fresh.adapter_name == '' and fresh.optimizer is None and fresh.cur_step == 0
 
 
-def _megatron_dpo_loss_callback(*, forward_only, disable_lora, kwargs=None, ref_logps=None, return_logits=False):
+def _megatron_dpo_loss_callback(*,
+                                forward_only,
+                                disable_lora,
+                                kwargs=None,
+                                ref_logps=None,
+                                return_logits=False,
+                                micro_batch_scales=None):
     from twinkle.loss import DPOLoss
 
     path = Path(__file__).resolve().parents[2] / 'src/twinkle/model/megatron/megatron.py'
@@ -142,6 +149,7 @@ def _megatron_dpo_loss_callback(*, forward_only, disable_lora, kwargs=None, ref_
         'Platform': SimpleNamespace(get_local_device=lambda: 'cpu'),
         'forward_only': forward_only, 'disable_lora': disable_lora, 'kwargs': dict(kwargs or {}),
         '_mb_counter': [0], 'return_logits': return_logits, 'loss_instance': DPOLoss(),
+        'micro_batch_scales': micro_batch_scales,
         'loss_extra_kwargs_per_mb': [{} if ref_logps is None else {'ref_logps': ref_logps}],
         'self': SimpleNamespace(strategy=SimpleNamespace(
             reduce_loss=lambda loss, count, logits, logps: [loss, count, {'logits': logits, 'logps': logps}])),
@@ -200,9 +208,12 @@ def test_megatron_empty_logits_are_omitted_before_dp_collection():
                        if isinstance(node, ast.ClassDef) and node.name == 'MegatronModel')
     method = next(node for node in model_class.body
                   if isinstance(node, ast.FunctionDef) and node.name == 'forward_backward')
-    normalizer = next(node for node in reversed(method.body) if isinstance(node, ast.If)
+    # The normalizer sits inside forward_backward's ExitStack scope, so search the whole subtree and
+    # take the last match by source order rather than only the method's top-level statements.
+    normalizer = max((node for node in ast.walk(method) if isinstance(node, ast.If)
                       and any(isinstance(child, ast.Name) and child.id == 'return_logits'
-                              for child in ast.walk(node.test)))
+                              for child in ast.walk(node.test))),
+                     key=lambda node: node.lineno)
     namespace = {'logits': [], 'return_logits': True, 'torch': torch}
     exec(compile(ast.Module(body=[normalizer], type_ignores=[]), str(path), 'exec'), namespace)
     assert namespace['logits'] is None
