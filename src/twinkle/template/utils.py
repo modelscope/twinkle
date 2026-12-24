@@ -3,6 +3,8 @@ import importlib
 import inspect
 from copy import copy, deepcopy
 from functools import lru_cache
+from itertools import compress, count
+from operator import ne
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from twinkle.data_format import Message, Trajectory
@@ -455,99 +457,35 @@ class TokenizeByRound:
     """
 
     @staticmethod
-    def _build_decode_kwargs(tokenizer: 'PreTrainedTokenizer') -> Dict[str, Any]:
-        params = inspect.signature(tokenizer.decode).parameters
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
-        decode_kwargs: Dict[str, Any] = {}
-        if has_var_kw or 'skip_special_tokens' in params:
-            decode_kwargs['skip_special_tokens'] = False
-        if has_var_kw or 'clean_up_tokenization_spaces' in params:
-            decode_kwargs['clean_up_tokenization_spaces'] = False
-        return decode_kwargs
-
-    @staticmethod
-    def _resolve_prefix_boundary(
-        tokenizer: Optional['PreTrainedTokenizer'],
-        full_ids: List[int],
-        partial_ids: List[int],
-    ) -> Optional[Tuple[int, int]]:
-        """Return ``(before_straddle, after_straddle)`` in ``full_ids`` for ``partial_ids``.
-
-        Returns ``(len(partial_ids), len(partial_ids))`` on an exact token prefix match. When
-        tokenization merges across the boundary (e.g. ``<think>\\n`` + ``\\n</think>`` merging
-        ``\\n`` into ``\\n\\n``), verifies decoded text-prefix equivalence from the divergence
-        point and returns ``(end - 1, end)`` when the boundary token straddles both sides or
-        ``(end, end)`` on an exact text match. Returns ``None`` when ``partial_ids`` is not a
-        prefix of ``full_ids`` even in decoded text.
-        """
-        if full_ids[:len(partial_ids)] == partial_ids:
-            length = len(partial_ids)
-            return length, length
-        if tokenizer is None or not callable(getattr(tokenizer, 'decode', None)):
-            return None
-        lcp = 0
-        limit = min(len(full_ids), len(partial_ids))
-        while lcp < limit and full_ids[lcp] == partial_ids[lcp]:
-            lcp += 1
-        if lcp == len(full_ids):
-            return None
-        decode_kwargs = TokenizeByRound._build_decode_kwargs(tokenizer)
-
-        def decode(ids: List[int]) -> str:
-            return tokenizer.decode(ids, **decode_kwargs)
-
-        # Anchor with one preceding token so stateful decoders (e.g. SentencePiece) keep identical
-        # whitespace handling on both slices.
-        anchor = max(0, lcp - 1)
-        anchor_text = decode(partial_ids[anchor:lcp]) if anchor < lcp else ''
-        partial_tail = decode(partial_ids[anchor:])
-        if not partial_tail or partial_tail == anchor_text:
+    def _expanded_offsets(ids, offsets, full_ids, media_ids):
+        if ids == full_ids:
+            return offsets
+        if not media_ids or len(ids) >= len(full_ids):
             return None
 
-        # Exponentially probe for an upper bound covering partial_tail, then binary-search
-        # for the minimal end index (1 decode for common single-token merges, O(D log D) worst case).
-        lo = lcp
-        step = 1
-        replacement_steps = 0
-        hi = None
-        hi_span = ''
-        while lo < len(full_ids):
-            probe = min(len(full_ids), lo + step)
-            full_span = decode(full_ids[anchor:probe])
-            if full_span.startswith(partial_tail):
-                hi = probe
-                hi_span = full_span
-                break
-            if partial_tail.startswith(full_span):
-                lo = probe
-                step *= 2
-                replacement_steps = 0
-            elif (full_span.endswith('\ufffd') and replacement_steps < 3
-                  and partial_tail.startswith(full_span.rstrip('\ufffd'))):
-                # Multi-byte UTF-8 sequence (at most 3 continuation bytes): step one token at a time.
-                lo = probe
-                step = 1
-                replacement_steps += 1
-            else:
+        aligned = []
+        for token, offset in zip(ids, offsets):
+            pos = len(aligned)
+            if pos == len(full_ids) or full_ids[pos] != token:
                 return None
-        if hi is None:
-            return None
-
-        left, right = lo + 1, hi
-        while left < right:
-            mid = (left + right) // 2
-            if decode(full_ids[anchor:mid]).startswith(partial_tail):
-                right = mid
+            if token in media_ids:
+                while pos < len(full_ids) and full_ids[pos] == token:
+                    aligned.append((0, 0))
+                    pos += 1
             else:
-                left = mid + 1
-        full_span = hi_span if left == hi else decode(full_ids[anchor:left])
-        if len(full_span) > len(partial_tail):
-            return left - 1, left
-        return left, left
+                aligned.append(offset)
+        return aligned if len(aligned) == len(full_ids) else None
 
     @staticmethod
-    def tokenize_with_assistant_labels(tokenizer: 'PreTrainedTokenizer', encode_func: Callable, trajectory: Trajectory,
-                                       **kwargs) -> Tuple[List[int], List[int], Dict[str, Any]]:
+    def tokenize_with_assistant_labels(
+            tokenizer: Optional['PreTrainedTokenizer'],
+            encode_func: Callable,
+            trajectory: Trajectory,
+            *,
+            media_ids=(),
+            processor_template=None,
+            **kwargs,
+    ) -> Tuple[List[int], List[int], Dict[str, Any]]:
         """Tokenize trajectory and generate labels for assistant turns.
 
         Args:
@@ -555,6 +493,8 @@ class TokenizeByRound:
                 alignment in the round-by-round fallback), or None for exact-prefix round encoders.
             encode_func: Function to encode a trajectory. Must support add_generation_prompt.
             trajectory: The trajectory containing messages.
+            media_ids: Media placeholders the processor may repeat, excluding vision delimiters.
+            processor_template: Processor's rendering template when distinct from the tokenizer's.
 
         Returns:
             Tuple of (input_ids, labels, extra_encoded_fields).
@@ -575,7 +515,8 @@ class TokenizeByRound:
             return full_ids, labels, encoded
 
         spans = None
-        if getattr(tokenizer, 'is_fast', False) and getattr(tokenizer, 'chat_template', None):
+        template = kwargs.get('chat_template') or processor_template or getattr(tokenizer, 'chat_template', None)
+        if getattr(tokenizer, 'is_fast', False) and template:
             # Empty tools must be None exactly as in ``_apply_chat_template``: a []/None mismatch
             # makes this marker render differ from the real one and abandons the fast path.
             options = {
@@ -591,28 +532,71 @@ class TokenizeByRound:
             # Any template the marker pass cannot handle falls through to the round-by-round
             # encoder below, which is correct whenever the template is prefix-stable.
             try:
+                if isinstance(processor_template, str):
+                    options.setdefault('chat_template', processor_template)
                 text = tokenizer.apply_chat_template(messages, **options)
                 tokenized = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
-                if tokenized['input_ids'] == full_ids:
+                offsets = TokenizeByRound._expanded_offsets(tokenized['input_ids'], tokenized['offset_mapping'],
+                                                            full_ids, media_ids)
+                if offsets is not None:
                     selected = {index for index, message in enumerate(messages) if message['role'] == 'assistant'}
                     spans = jinja_assistant_ranges(tokenizer, messages, selected, text, **options)
             except (TemplateError, TypeError, ValueError):
                 pass
         if spans is not None:
-            for index, (start, end) in enumerate(tokenized['offset_mapping']):
+            for index, (start, end) in enumerate(offsets):
                 if end > start and any(left <= start and end <= right for left, right in spans):
                     labels[index] = full_ids[index]
             return full_ids, labels, encoded
+
+        @lru_cache(maxsize=1)
+        def decode_options():
+            params = inspect.signature(tokenizer.decode).parameters
+            accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            return {
+                k: False
+                for k in ('skip_special_tokens', 'clean_up_tokenization_spaces') if accepts_kwargs or k in params
+            }
+
+        def boundary(partial_ids):
+            mismatches = compress(count(), map(ne, partial_ids, full_ids))
+            common = next(mismatches, min(len(partial_ids), len(full_ids)))
+            if common == len(partial_ids):
+                return common, common
+            # Only repair local merges. A longer rewrite cannot safely establish ownership.
+            window = 16
+            if len(partial_ids) - common > window or common == len(full_ids) or not callable(
+                    getattr(tokenizer, 'decode', None)):
+                return None
+
+            options = decode_options()
+            anchor = max(0, common - 1)
+            # A byte-level token can start inside a four-byte UTF-8 character.
+            context = tokenizer.decode(partial_ids[anchor:common], **options) if common else ''
+            while anchor and common - anchor < 4 and context.startswith('\ufffd'):
+                anchor -= 1
+                context = tokenizer.decode(partial_ids[anchor:common], **options)
+            prefix = tokenizer.decode(partial_ids[anchor:], **options)
+            # Replacement characters cannot distinguish literal text from incomplete byte sequences.
+            if not prefix or '\ufffd' in prefix or prefix == context:
+                return None
+            for end in range(common + 1, min(len(full_ids), common + window) + 1):
+                span = tokenizer.decode(full_ids[anchor:end], **options)
+                if span.startswith(prefix):
+                    return (end, end) if span == prefix else (end - 1, end)
+                if not prefix.startswith(span.removesuffix('\ufffd')):
+                    break
+            return None
 
         def render_boundary(prefix, add_generation_prompt=False):
             partial_trajectory = copy(trajectory)
             partial_trajectory['messages'] = list(prefix)
             partial_ids = _coerce_ids_to_list(
                 encode_func(partial_trajectory, add_generation_prompt=add_generation_prompt, **kwargs)['input_ids'])
-            boundary = TokenizeByRound._resolve_prefix_boundary(tokenizer, full_ids, partial_ids)
-            if boundary is None:
+            positions = boundary(partial_ids)
+            if positions is None:
                 raise ValueError('Chat template is not prefix-stable and cannot provide safe assistant boundaries')
-            return boundary
+            return positions
 
         for i, msg in enumerate(messages):
             if msg['role'] != 'assistant':
