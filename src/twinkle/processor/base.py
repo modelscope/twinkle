@@ -13,7 +13,7 @@ from twinkle import DeviceMesh, Platform, remote_class, remote_function, torch_u
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.perf import timed
 from twinkle.protocol.routed_experts import decode_routed_experts
-from twinkle.utils.torch_utils import to_device
+from twinkle.utils.torch_utils import split_cp_inputs as _split_cp_inputs, to_device
 from twinkle.utils.transformers_utils import is_flash_attention_implementation
 from .precollate import _move_packed_seq_params, _strip_precollated_metadata, is_precollated, make_precollated_batch
 from .tasks import get_task_spec
@@ -639,32 +639,7 @@ class InputProcessor:
             def split_cp_inputs(inputs: torch.Tensor, cu_seqlens: torch.Tensor | None, dim: int):
                 if inputs is None:
                     return inputs
-                if dim < 0:
-                    dim = (dim + inputs.ndim) % inputs.ndim
-                new_inputs = []
-                for i in range(1 if cu_seqlens is None else (cu_seqlens.shape[0] - 1)):
-                    if cu_seqlens is None:
-                        val = inputs
-                    else:
-                        slices = [slice(None)] * inputs.ndim
-                        slices[dim] = slice(cu_seqlens[i], cu_seqlens[i + 1])
-                        val = inputs[tuple(slices)]
-                    view_shape = (
-                        *inputs.shape[:dim],
-                        2 * cp_size,
-                        val.shape[dim] // (2 * cp_size),
-                        *inputs.shape[dim + 1:],
-                    )
-                    val = val.view(view_shape)
-                    index = torch.tensor(
-                        [cp_rank, (2 * cp_size - cp_rank - 1)],
-                        device=inputs.device,
-                        dtype=torch.long,
-                    )
-                    val = val.index_select(dim, index)
-                    view_shape = (*inputs.shape[:dim], -1, *inputs.shape[dim + 1:])
-                    new_inputs.append(val.view(view_shape))
-                return torch.cat(new_inputs, dim=dim)
+                return _split_cp_inputs(inputs, cu_seqlens, dim, cp_size=cp_size, cp_rank=cp_rank)
 
             if cp_size > 1:
                 input_ids = split_cp_inputs(input_ids, cu_seqlens_q, dim=1)
@@ -807,10 +782,9 @@ class InputProcessor:
         if Platform.get_platform().packs_padded_cu_seqlens():
             packed.cu_seqlens_q_padded = cu_seqlens
             packed.cu_seqlens_kv_padded = cu_seqlens
-        if position_ids.device.type == 'cpu':
-            # Reuse the already-computed boundaries when unpacking later, avoiding a device->host
-            # readback from position_ids during the training step.
-            packed._twinkle_boundaries = cu_seqlens.tolist()
+        # Host copy of the boundaries: every later split (unpack, CP gather) reads them instead of
+        # re-deriving document starts from position_ids, which a CP shard does not carry.
+        packed._twinkle_boundaries = cu_seqlens.tolist()
 
         return packed
 
@@ -886,6 +860,35 @@ class InputProcessor:
             results.append(out)
         return results
 
+    def _gather_cp_shard(self, inputs: InputFeature, position_ids: torch.Tensor) -> InputFeature:
+        """All-gather the CP zigzag shard of a packed row before the per-sequence split.
+
+        Under context parallelism ``labels`` / ``position_ids`` arrive as this rank's shard. Its
+        position ids hold a document start only on CP rank 0 (the other ranks own the middle
+        chunks), so ``_unpack_by_position_ids`` cannot find the sequences in it. No-op without
+        CP or for a row that is already whole (the last-stage path gathered it before the loss).
+        """
+        cp_size = self.device_mesh.cp_world_size if self.device_mesh is not None else 1
+        packed = inputs.get('packed_seq_params')
+        if cp_size <= 1 or packed is None:
+            return inputs
+        boundaries = getattr(packed, '_twinkle_boundaries', None)
+        if boundaries is None or len(boundaries) < 2:
+            return inputs
+        seq_len = position_ids.shape[-1]
+        if boundaries[-1] != seq_len * cp_size:
+            return inputs
+        inputs = copy(inputs)
+        for key in ('position_ids', 'labels', 'loss_scale', 'completion_mask'):
+            value = inputs.get(key)
+            if not isinstance(value, torch.Tensor) or value.dim() < 2 or value.shape[-1] != seq_len:
+                continue
+            if value.dim() == 3:
+                # mrope [axes, 1, T]: the split reads axis 0 only, same as the last-stage gather.
+                value = value[0]
+            inputs[key] = self.postprocess_tensor_cp(value, cu_seqlens=packed.cu_seqlens_q)
+        return inputs
+
     def unpack_packed_sequences(
         self,
         inputs: dict[str, Any],
@@ -919,6 +922,12 @@ class InputProcessor:
                 return inputs, outputs
             if not self._is_packed_position_ids(position_ids):
                 return inputs, outputs
+
+        # The token columns are this rank's CP shard here; rebuild the full row so the split below
+        # sees the real document starts (the last-stage path gathered its labels the same way).
+        inputs = self._gather_cp_shard(inputs, position_ids)
+        labels = inputs.get('labels')
+        position_ids = inputs.get('position_ids')
 
         # ``loss_scale``/``completion_mask`` share the labels' index space and must unpack with
         # them; ``channel`` stays sample-level metadata.

@@ -811,14 +811,25 @@ def gather_cp_load_balanced(
     return output
 
 
-def split_cp_inputs(inputs: 'torch.Tensor', cu_seqlens: Optional['torch.Tensor'], dim: int):
+def split_cp_inputs(
+    inputs: 'torch.Tensor',
+    cu_seqlens: Optional['torch.Tensor'],
+    dim: int,
+    cp_size: Optional[int] = None,
+    cp_rank: Optional[int] = None,
+):
+    """This rank's zigzag shard of a (packed) token column; the one split the data pipeline and
+    the model-side re-splits share. ``cp_size``/``cp_rank`` default to the megatron groups; the
+    data pipeline, which runs before mpu is initialised, passes its device mesh values.
+    """
     import torch
-    from megatron.core import mpu
     if dim < 0:
         dim = (dim + inputs.ndim) % inputs.ndim
     new_inputs = []
-    cp_size = mpu.get_context_parallel_world_size()
-    cp_rank = mpu.get_context_parallel_rank()
+    if cp_size is None or cp_rank is None:
+        from megatron.core import mpu
+        cp_size = mpu.get_context_parallel_world_size() if cp_size is None else cp_size
+        cp_rank = mpu.get_context_parallel_rank() if cp_rank is None else cp_rank
     for i in range(1 if cu_seqlens is None else (cu_seqlens.shape[0] - 1)):
         if cu_seqlens is None:
             val = inputs

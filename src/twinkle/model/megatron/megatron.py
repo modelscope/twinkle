@@ -293,7 +293,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         import mcore_bridge  # noqa: F401
         finalize_megatron_npu_patches()
         # Route batched pipeline P2P through the WORLD group to avoid subgroup-P2P PP hangs.
-        from twinkle.patch.megatron_p2p import MegatronBatchedP2PGroupPatch
+        # Forward-first op order first: the WORLD patch wraps _batched_p2p_ops and must wrap that order.
+        from twinkle.patch.megatron_p2p import MegatronBatchedP2PGroupPatch, MegatronP2PForwardFirstPatch
+        apply_patch(None, MegatronP2PForwardFirstPatch())
         apply_patch(None, MegatronBatchedP2PGroupPatch())
         # Parallelize torch DCP checkpoint reads (mcore optimizer/RNG resume) for faster loading.
         from twinkle.patch.torch_dcp_reader import TorchDCPParallelReaderPatch
