@@ -255,8 +255,6 @@ def test_vllm_lora_weight_patches_are_idempotent(monkeypatch):
 
     import twinkle.patch.vllm_lora_weights as lora
 
-    monkeypatch.setattr('twinkle.patch.vllm_moe_loader.patch_qwen35_moe_is_3d_moe_weight_false', lambda: None)
-
     class _TokenizerGroup:
 
         def get_lora_tokenizer(self, lora_request):
@@ -273,3 +271,18 @@ def test_vllm_lora_weight_patches_are_idempotent(monkeypatch):
     assert _TokenizerGroup.get_lora_tokenizer is first
     assert _TokenizerGroup._old_get_lora_tokenizer is original
     assert _TokenizerGroup().get_lora_tokenizer(None) == 'base'
+
+
+@pytest.mark.parametrize('mixed', [True, False])
+def test_qwen35_layout_patch_only_for_legacy_workers(monkeypatch, mixed):
+    from unittest.mock import Mock
+    from twinkle.patch import vllm_lora_weights, vllm_moe_loader
+    from twinkle.sampler.vllm_sampler import vllm_worker_extension as worker
+
+    patch_layout = Mock()
+    monkeypatch.setattr(worker, 'set_death_signal', lambda: None)
+    monkeypatch.setattr(vllm_lora_weights, 'VLLMLoraWeights', Mock())
+    monkeypatch.setattr(vllm_moe_loader, 'patch_qwen35_moe_is_3d_moe_weight_false', patch_layout)
+    config = SimpleNamespace(lora_config=SimpleNamespace(enable_mixed_moe_lora_format=mixed))
+    worker.TwinkleWorkerExtension(vllm_config=config)
+    assert patch_layout.called is not mixed

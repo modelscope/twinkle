@@ -28,6 +28,7 @@ def fake_npu_platform(monkeypatch):
         'GPU': type(
             'GPU', (), {
                 'checkpoint_engine': staticmethod(lambda: (NCCLCheckpointEngine, {})),
+                'device_prefix': staticmethod(lambda: 'cuda'),
                 'ensure_vllm_patch': staticmethod(lambda: None),
             }),
     }
@@ -380,7 +381,8 @@ def engine_env(monkeypatch):
 
     captured = {}
 
-    def args_cls(model=None, enable_sleep_mode=False, weight_transfer_config=None, **_):
+    def args_cls(model=None, enable_sleep_mode=False, weight_transfer_config=None, additional_config=None, **_):
+        captured['additional_config'] = additional_config
         captured['args'] = dict(enable_sleep_mode=enable_sleep_mode, weight_transfer_config=weight_transfer_config)
         return SimpleNamespace(create_engine_config=lambda usage_context: 'vllm-config')
 
@@ -410,7 +412,24 @@ def _bare_vllm_engine(**engine_kwargs):
     return engine
 
 
-def test_vllm_engine_hccl_backend_registers_engine_without_forcing_sleep_mode(engine_env):
+@pytest.mark.parametrize('device,sleep,override,expected', [
+    ('npu', True, {}, {'weight_nz_mode': 0}),
+    ('npu', True, {'weight_nz_mode': 2}, {'weight_nz_mode': 2}),
+    ('npu', False, {}, {}),
+    ('cuda', True, {}, {}),
+])
+def test_sleep_weight_layout(engine_env, monkeypatch, device, sleep, override, expected):
+    monkeypatch.setattr(Platform, 'device_prefix', lambda: device)
+    user = {'enable_kv_nz': False, **override}
+    engine = _bare_vllm_engine(additional_config=user)
+    engine.enable_sleep_mode = sleep
+    engine._create_engine()
+    assert user == {'enable_kv_nz': False, **override}
+    assert engine_env.captured['additional_config'] == {'enable_kv_nz': False, **expected}
+
+
+def test_vllm_engine_hccl_backend_registers_engine_without_forcing_sleep_mode(engine_env, monkeypatch):
+    monkeypatch.setattr(Platform, 'device_prefix', lambda: 'npu')
     engine = _bare_vllm_engine(weight_transfer_config={'backend': 'twinkle_delta_hccl'})
     assert engine._create_engine() == 'engine'
     engine_env.adapter.require_vllm_delta_support.assert_called_once()
@@ -418,6 +437,7 @@ def test_vllm_engine_hccl_backend_registers_engine_without_forcing_sleep_mode(en
     engine_env.adapter.register_twinkle_delta_weight_transfer_engine.assert_not_called()
     assert engine.enable_sleep_mode is False and engine_env.captured['args']['enable_sleep_mode'] is False
     assert engine_env.captured['args']['weight_transfer_config'] == {'backend': 'twinkle_delta_hccl'}
+    assert engine_env.captured['additional_config'] == {'weight_nz_mode': 0}
 
 
 def test_vllm_engine_ipc_backend_still_enables_sleep_mode(engine_env):
