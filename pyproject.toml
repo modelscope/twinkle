@@ -43,7 +43,8 @@ test = [
   "rouge",
   "grimp>=3.0",
   # object-storage tests: s3fs is the s3:// filesystem, moto serves a local mock S3
-  "s3fs",
+  # a floor: unbounded, pip backtracks to the 2019 s3fs 0.4.2 (no async API) to fit the newest boto3
+  "s3fs>=2023.1.0",
   "moto[server]>=5",
 ]
 docs = [
