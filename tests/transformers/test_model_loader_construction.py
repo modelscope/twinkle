@@ -3,6 +3,26 @@ import pytest
 import torch
 
 
+@pytest.mark.parametrize('options', [{}, {'use_kernels': None}, {'use_kernels': False}])
+def test_pretrained_loading_without_hub_kernels(tmp_path, monkeypatch, options):
+    from transformers import AutoModelForCausalLM, Qwen2Config, Qwen2ForCausalLM
+
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    monkeypatch.delenv('USE_HUB_KERNELS', raising=False)
+    monkeypatch.setenv('ACCELERATE_USE_CPU', 'true')
+    config = Qwen2Config(vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
+                         num_attention_heads=2, num_key_value_heads=2, pad_token_id=0)
+    original = Qwen2ForCausalLM(config)
+    original.save_pretrained(tmp_path)
+    wrapper = TransformersModel(model_id=str(tmp_path), model_cls=AutoModelForCausalLM, config=config,
+                                mixed_precision='no', gradient_checkpointing=False, **options)
+    assert not wrapper.model.use_kernels
+    torch.testing.assert_close(wrapper.model.lm_head.weight, original.lm_head.weight)
+    empty = wrapper._init_empty_model_from_config(AutoModelForCausalLM, **options)
+    assert all(p.is_meta for p in empty.parameters())
+
+
 @pytest.mark.parametrize('multi', [False, True])
 def test_loader_builds_architecture_outside_transformers(tmp_path, monkeypatch, multi):
     from tokenizers import Tokenizer
