@@ -43,14 +43,6 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 The script downloads or reuses conda and creates a virtual environment named `twinkle-client`. This environment can be used for remote training directly.
 
-## Megatron dependency installation
-
-If you need to install the Megatron-related dependencies, use the following script:
-
-```shell
-sh INSTALL_MEGATRON.sh
-```
-
 ## Supported hardware
 
 | Hardware | Notes |
