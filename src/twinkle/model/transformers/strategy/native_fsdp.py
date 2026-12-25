@@ -78,7 +78,26 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if not (enable_ep and self.use_rank0_pretrained_broadcast()):
             return
         is_source_rank = self.is_pretrained_loading_source()
-        self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {})
+        if is_source_rank:
+            from twinkle.model.host_embedding import HostEmbedding
+
+            ple_keys = HostEmbedding.ple_parameter_names(model)
+            if ple_keys:
+                captured = {}
+                for key, value in model.state_dict().items():
+                    if key in ple_keys and torch.is_tensor(value) and value.device.type == 'cpu':
+                        # EP only slices MoE experts; avoid duplicating a ~38 GiB CPU PLE table
+                        # before wrap_model() pins and drops it.
+                        captured[key] = value.detach()
+                    elif torch.is_tensor(value):
+                        captured[key] = value.detach().cpu().clone()
+                    else:
+                        captured[key] = value
+                self.set_rank0_pre_ep_full_state_dict(captured)
+            else:
+                self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()))
+        else:
+            self.set_rank0_pre_ep_full_state_dict({})
         self._pre_ep_state_captured = True
 
     def set_rank0_pre_ep_full_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
@@ -118,6 +137,11 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             return (model, *optimizers)
         fsdp_mesh = _build_fsdp_mesh(self.device_mesh)
         if fsdp_mesh is None:
+            # Pin frozen host-resident tables (e.g. Qwen4 20B PLE n-gram table) on CPU
+            # before moving the rest of the model to the local accelerator.
+            from twinkle.model.host_embedding import HostEmbedding
+
+            HostEmbedding.pin_frozen_ple_embeddings(model)
             # FSDP has nothing to shard with a single rank, but callers still expect the model
             # placed on the worker's local device before CUDA inputs reach it.
             model = model.to(torch.device(Platform.get_local_device()))
@@ -130,6 +154,23 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     _unbind_optimizer_params(optimizer)
 
             use_meta = self.use_rank0_pretrained_broadcast()
+            from twinkle.model.host_embedding import HostEmbedding
+
+            if use_meta:
+                if HostEmbedding.has_ple_embeddings_to_pin(model):
+                    _, _, local_source_rank, local_ranks = _get_local_rank_info()
+                    HostEmbedding.pin_frozen_ple_embeddings_distributed(
+                        model,
+                        local_source_rank=local_source_rank,
+                        local_ranks=local_ranks,
+                        source_state_dict=self._rank0_pre_ep_full_state_dict,
+                    )
+                    if self._rank0_pre_ep_full_state_dict:
+                        for host_param_name in HostEmbedding.host_parameter_names(model):
+                            for candidate in _source_key_candidates(host_param_name):
+                                self._rank0_pre_ep_full_state_dict.pop(candidate, None)
+            else:
+                HostEmbedding.pin_frozen_ple_embeddings(model)
 
             original_sd = None
             saved_buffers = None
@@ -256,6 +297,9 @@ class NativeFSDPStrategy(TransformerStrategyBase):
                     if tower_sd:
                         tower.load_state_dict(tower_sd, strict=False, assign=True)
                 tower.to(local_device)
+
+            if use_meta:
+                self._rank0_pre_ep_full_state_dict = None
 
             if ep_enabled:
                 _rebuild_ep_param_groups(model)
@@ -857,7 +901,10 @@ def _rebind_optimizer(optimizer: torch.optim.Optimizer, model: nn.Module) -> tor
     if optimizer.state:
         raise RuntimeError('Optimizer already has state. Create the optimizer after FSDP wrapping, '
                            'or reinitialize it before training.')
+    from twinkle.model.host_embedding import HostEmbedding
+
     name_to_param = dict(model.named_parameters())
+    host_param_names = HostEmbedding.host_parameter_names(model)
     ep_patched = any(getattr(module, '_ep_patched', False) for module in model.modules())
     if len(optimizer.param_groups) != 1 or 'param_names' in optimizer.param_groups[0]:
         for group in optimizer.param_groups:
@@ -865,14 +912,19 @@ def _rebind_optimizer(optimizer: torch.optim.Optimizer, model: nn.Module) -> tor
                 raise RuntimeError('NativeFSDPStrategy cannot rebind optimizer param_groups without param_names. '
                                    'Create the optimizer after wrapping, or include param_names in each group.')
             new_params = []
+            new_param_names = []
             for name in group['param_names']:
                 if name not in name_to_param:
+                    if name in host_param_names:
+                        continue
                     if ep_patched and '.experts.' in name:
                         continue
                     raise RuntimeError(
                         f"NativeFSDPStrategy could not find parameter '{name}' when rebinding optimizer.")
                 new_params.append(name_to_param[name])
+                new_param_names.append(name)
             group['params'] = new_params
+            group['param_names'] = new_param_names
         return optimizer
     optimizer.param_groups[0]['params'] = list(model.parameters())
     return optimizer

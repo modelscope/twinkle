@@ -23,6 +23,8 @@ _MOE_LEAF_MAP: Dict[str, Tuple[str, str]] = {
     'qwen3_next': ('transformers.models.qwen3_next.modeling_qwen3_next', 'Qwen3NextSparseMoeBlock'),
     'olmoe': ('transformers.models.olmoe.modeling_olmoe', 'OlomoeSparseMoeBlock'),
     'qwen3_5_moe': ('transformers.models.qwen3_5_moe.modeling_qwen3_5_moe', 'Qwen3_5MoeSparseMoeBlock'),
+    'qwen4_exp': ('transformers.models.qwen4_exp.modeling_qwen4_exp', 'Qwen4ExpTextSparseMoeBlock'),
+    'qwen4_moe': ('transformers.models.qwen4_moe.modeling_qwen4_moe', 'Qwen4MoeTextSparseMoeBlock'),
     'glm_moe_dsa': ('transformers.models.glm_moe_dsa.modeling_glm_moe_dsa', 'GlmMoeDsaMoE'),
 }
 
