@@ -1,17 +1,34 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """rms_norm / gated_rms_norm op registration.
 
-Liger's RMSNorm is parameterized per family (casting_mode / offset, see the
-adapter classes in liger.py), so the liger load factory dispatches variants
-by mapping target: gemma4 -> Gemma4Replacement; gemma* -> GemmaReplacement;
-qwen3_5* -> Qwen35Replacement (residual parameterization — llama-cast would
-produce NaN); everything else -> the default llama-cast Replacement.
+Both NPU and Liger RMSNorm backends dispatch family-specific adapters by mapping
+target: gemma4 -> offset=0.0 (with optional ``with_scale=False``); gemma* /
+qwen3_5* / qwen4_moe* -> zero-centered residual parameterization (``1 + weight``);
+everything else -> the standard RMSNorm replacement.
 """
+
 from __future__ import annotations
 
 from typing import Any
 
 from ...registry import KernelImpl, is_liger_available, is_npu_available, lazy_import, register_op
+
+
+def _npu_rms_norm_load(target: Any):
+    if target is None:
+        name = ''
+    elif isinstance(target, str):
+        name = target
+    else:
+        name = f'{target.__module__}.{target.__qualname__}'
+    if 'gemma4' in name:
+        from .npu import NpuRMSNormGemma4 as cls
+    elif ('gemma' in name or ('qwen4_moe' in name and 'Vision' not in name)
+          or ('qwen3_5' in name and 'Vision' not in name)):
+        from .npu import NpuRMSNormZeroCentered as cls
+    else:
+        from .npu import NpuRMSNorm as cls
+    return cls
 
 
 def _liger_rms_norm_load(target: Any):
@@ -31,7 +48,7 @@ register_op(
     'rms_norm',
     implementations={
         'npu': KernelImpl(
-            load=lazy_import('twinkle.kernel.ops.rms_norm.npu:NpuRMSNorm'),
+            load=_npu_rms_norm_load,
             available=is_npu_available,
         ),
         'liger': KernelImpl(
@@ -41,7 +58,7 @@ register_op(
     },
 )
 
-# Gated RMSNorm (qwen3_5 family, forward-level replacement); no liger impl
+# Gated RMSNorm (qwen3_5 / qwen4_moe families, forward-level replacement); no liger impl
 register_op(
     'gated_rms_norm',
     implementations={
