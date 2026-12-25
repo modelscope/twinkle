@@ -1049,7 +1049,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                      return_logits,
                                      loss_instance,
                                      replay=None,
-                                     output_fields=frozenset()):
+                                     output_fields=frozenset(),
+                                     prefix_scoring=None):
         """Shared forward/forward_only tail: derive logps/entropy/values, then reclaim logits memory.
 
         ``replay`` is the ``(loss_mask, masked_labels, metadata)`` tuple from ``_prepare_sampling_replay``
@@ -1074,6 +1075,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     temperature=temperature,
                     metadata=replay_metadata,
                 )
+            elif prefix_scoring is not None:
+                prefix_batch, projection = prefix_scoring
+                logits = outputs['logits']
+                if temperature != 1.0:
+                    logits.div_(temperature)
+                if projection is None:
+                    outputs['logps'] = prefix_batch.selected_logps(logits, labels.masked_fill(labels == -100, 0))
+                else:
+                    outputs['logps'] = projection.logps(logits, labels)
             else:
                 loss_mask = (labels != -100).bool()
                 masked_labels = labels.masked_fill(~loss_mask, 0)
@@ -1312,6 +1322,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     embeddings/routed_experts), same contract as forward_only: derivation
                     follows the request instead of the loss's require_* flags, and a field
                     this forward cannot produce fails loudly.
+                share_prefix: Reuse an eligible common prefix within the local training batch.
         Returns:
             The output of the model forward.
         """
@@ -1325,6 +1336,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         output_fields = frozenset(kwargs.pop('output_fields', None) or ())
         task = kwargs.pop('task', 'causal_lm')
         loss_key = kwargs.pop('loss_key', None)
+        share_prefix = kwargs.pop('share_prefix', False)
         optimizer_config = self.optimizer_group[adapter_name]
         self._fill_deepspeed_auto(kwargs)
         self._lazy_wrap_model()
@@ -1395,6 +1407,63 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Per-forward task patches probe attributes DDP-wrapped models do not forward -- resolve on
         # the unwrapped module; hooks registered there still fire through the wrapper's forward.
         unwrapped_model = self.strategy.unwrap_model(self.model)
+        prefix_batch = None
+        varlen = False
+        shared_gdn = False
+        mesh = self.device_mesh
+        if (share_prefix and task == 'causal_lm' and not processor.padding_free
+                and not getattr(self, '_enable_sp', False) and self.sp_strategy is None
+                and not getattr(loss_instance, 'fused_lm_head', False) and router_replay_mode in (None, 'disabled')
+                and routed_experts is None and replay_mask is None
+                and (mesh is None or max(mesh.cp_world_size, mesh.tp_world_size, mesh.pp_world_size) <= 1) and not any(
+                    isinstance(module, torch.nn.Dropout) and module.training and module.p
+                    for module in unwrapped_model.modules())):
+            from .prefix_sharing import pack_shared_prefix
+
+            text = self.hf_config.get_text_config()
+            varlen = (
+                text._attn_implementation == 'flash_attention_2' and torch.is_tensor(inputs.get('input_ids'))
+                and inputs['input_ids'].device.type == 'npu' and self.mixed_precision == 'bf16')
+            hybrid = self.hf_config.model_type in {'qwen3_5', 'qwen3_5_text'}
+            if hybrid and self._gdn_padding_free_enabled:
+                if varlen:
+                    from twinkle.kernel.ops.fla.npu import load_npu_fla_ops
+                    shared_gdn = load_npu_fla_ops() is not None
+                elif self.mixed_precision == 'no' and (mesh is None or mesh.world_size == 1):
+                    from twinkle.patch.gdn_shared_prefix import supports_shared_gdn
+                    shared_gdn = supports_shared_gdn(unwrapped_model)
+            # Varlen removes padding. Do not alias a supervised padding label to the first token.
+            mask = inputs.get('attention_mask')
+            if not (varlen and labels is not None and mask is not None and labels.shape == mask.shape and
+                    (labels.ne(-100) & ~mask.bool()).any().item()):
+                prefix_batch = pack_shared_prefix(inputs, self.hf_config, shared_gdn=shared_gdn, varlen=varlen)
+            if varlen and prefix_batch is not None:
+                from .prefix_varlen import install_prefix_attention
+                install_prefix_attention()
+
+        model_inputs = inputs
+        if prefix_batch is not None:
+            model_inputs = dict(prefix_batch.inputs)
+            # The strategy supplies use_cache=False when calling the model.
+            model_inputs.pop('use_cache', None)
+        prefix_scoring = None
+        if (prefix_batch is not None and labels is not None and get_task_spec(task).requires_logps
+                and (getattr(loss_instance, 'require_logps', True) or 'logps' in output_fields)
+                and not (return_logits or enable_sampling_replay or {'logits', 'entropies', 'values'} & output_fields
+                         or any(
+                             getattr(loss_instance, requirement, False)
+                             for requirement in ('require_logits', 'require_entropy', 'require_values')))):
+            projection = None
+            if labels.ndim == 2 and 'logps' not in output_fields:
+                from twinkle.loss import GRPOLoss
+                from .prefix_sharing import plan_supervised_logits
+
+                if type(loss_instance) in (CrossEntropyLoss, GRPOLoss) and loss_instance.ignore_index == -100:
+                    projection = plan_supervised_logits(labels, prefix_batch)
+                    if projection is not None:
+                        model_inputs = dict(model_inputs, logits_to_keep=projection.positions)
+            prefix_scoring = (prefix_batch, projection)
+
         # The per-group multimodal pre-forward hook fires on every group's forward; the context tells
         # it which group this call selected (otherwise it falls back to the default group's template).
         with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
@@ -1406,7 +1475,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
                 # Without gradient checkpointing use_cache stays True, and Transformers skips
                 # detecting padding-free packed sequences whenever a KV cache exists.
-                outputs = self._forward_with_task_readout(unwrapped_model, task, inputs, adapter_name)
+                outputs = self._forward_with_task_readout(unwrapped_model, task, model_inputs, adapter_name)
+
+        if prefix_batch is not None and varlen:
+            prefix_batch.inputs['twinkle_shared_prefix_layout'].verify(text)
+        if prefix_batch is not None and prefix_scoring is None:
+            outputs = dict(outputs)
+            outputs['logits'] = prefix_batch.restore_logits(outputs['logits'])
 
         recorded_routing = rr.finish()
 
@@ -1423,6 +1498,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             loss_instance=loss_instance,
             replay=(replay_loss_mask, replay_masked_labels, replay_metadata) if enable_sampling_replay else None,
             output_fields=output_fields,
+            prefix_scoring=prefix_scoring,
         )
         return self._finalize_forward_outputs(
             inputs,
@@ -1937,7 +2013,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             rr.finish()
         optimizer_config.train_status.loss_value = None
 
-    def _build_micro_batch_plan(self, inputs, config, optimizer_config):
+    def _build_micro_batch_plan(self, inputs, config, optimizer_config, *, share_prefix=False):
         """Plan the local micro-batches; under data parallelism every rank agrees on the count.
 
         Dynamic plans can differ across ranks; ``agree_micro_batch_count`` raises their minimum
@@ -1948,11 +2024,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if is_precollated(inputs):
             return [[index] for index in range(len(inputs))]
         optimizer_config._ensure_dp_group()
+        planner = plan_micro_batches
+        if share_prefix:
+            from twinkle.model.micro_batch import plan_prefix_batches
+            planner = plan_prefix_batches
         dp_group = optimizer_config._dp_group
         if dp_group is None:
-            return plan_micro_batches(inputs, config, padding_free=processor.padding_free)
+            return planner(inputs, config, padding_free=processor.padding_free)
         return agree_micro_batch_count(
-            lambda min_micro_batches: plan_micro_batches(
+            lambda min_micro_batches: planner(
                 inputs, config, padding_free=processor.padding_free, min_micro_batches=min_micro_batches),
             config=config,
             dp_group=dp_group,
@@ -1977,8 +2057,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         sync_gradients,
         increment_step,
         defer_scalar=False,
+        share_prefix=False,
         **kwargs,
     ):
+        prefix_kwargs = {'share_prefix': True} if share_prefix else {}
         # DDP must see no_sync during the forward as well as the backward.
         no_sync = (
             contextlib.nullcontext() if self.strategy.owns_update_step() else _no_sync_context(
@@ -1988,6 +2070,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 inputs=inputs,
                 loss_key=loss_key,
                 router_replay_manual_cleanup=True,
+                **prefix_kwargs,
                 **kwargs,
             )
             previous_normalizer = optimizer_config.train_status.num_tokens
@@ -2021,9 +2104,13 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         sync_gradients,
         increment_step,
         defer_scalar=False,
+        share_prefix=False,
         **kwargs,
     ):
-        plan = self._build_micro_batch_plan(inputs, config, optimizer_config)
+        plan = self._build_micro_batch_plan(inputs, config, optimizer_config,
+                                            **({
+                                                'share_prefix': True
+                                            } if share_prefix else {}))
         loss_instance = optimizer_config.get_loss(loss_key)
         optimizer_config._ensure_dp_group()
         micro_batch_scales = sample_mean_micro_batch_scales(inputs, loss_instance, plan, optimizer_config._dp_group)
@@ -2049,6 +2136,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 sync_gradients=sync_gradients if is_last_micro_batch else False,
                 increment_step=increment_step and is_last_micro_batch,
                 defer_scalar=defer_scalar,
+                share_prefix=share_prefix,
                 **micro_kwargs,
             )
             micro_loss = outputs.get('loss', 0.0)
@@ -2130,7 +2218,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         finalize_gradients: bool = True,
         **kwargs,
     ):
-        """Run one homogeneous loss RPC and optionally finalize a two-RPC backward transaction."""
+        """Run one homogeneous loss RPC and optionally finalize a two-RPC backward transaction.
+
+        Pass `share_prefix=True` to reuse a common prefix within eligible local micro-batches.
+        """
         return_outputs = kwargs.pop('return_outputs', True)
         _, output_fields, _ = self.resolve_output_frame_request(kwargs)
         if output_fields is not None:

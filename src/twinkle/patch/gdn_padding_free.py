@@ -173,7 +173,11 @@ class GatedDeltaNetPaddingFreePatch(Patch):
                     **extra_kwargs,
                 ):
                     layer_type = getattr(layer, 'layer_type', None) or getattr(layer, 'block_type', None)
-                    if layer_type != 'linear_attention' or extra_kwargs.get('cu_seq_lens_q') is None:
+                    shared_layout = extra_kwargs.pop('twinkle_shared_prefix_layout', None)
+                    if layer_type != 'linear_attention' or (shared_layout is None
+                                                            and extra_kwargs.get('cu_seq_lens_q') is None):
+                        if shared_layout is not None and not isinstance(shared_layout, tuple):
+                            extra_kwargs['twinkle_shared_prefix_layout'] = shared_layout
                         call_kwargs = {
                             'hidden_states': hidden_states,
                             'position_embeddings': position_embeddings,
@@ -203,6 +207,8 @@ class GatedDeltaNetPaddingFreePatch(Patch):
                         attn_kwargs['cache_params'] = past_key_values
                     if cache_position is not None:
                         attn_kwargs['cache_position'] = cache_position
+                    if shared_layout is not None:
+                        attn_kwargs['twinkle_shared_prefix_layout'] = shared_layout
                     hidden_states = layer.linear_attn(**attn_kwargs)
                     hidden_states = residual + hidden_states
 
@@ -229,6 +235,13 @@ class GatedDeltaNetPaddingFreePatch(Patch):
                     _origin_forward=origin_forward,
                     **extra_kwargs,
                 ):
+                    shared_layout = extra_kwargs.pop('twinkle_shared_prefix_layout', None)
+                    if shared_layout is not None:
+                        from .gdn_shared_prefix import shared_gdn_forward, varlen_gdn_forward
+                        if not isinstance(shared_layout, tuple):
+                            return varlen_gdn_forward(mod, hidden_states, shared_layout)
+
+                        return shared_gdn_forward(mod, hidden_states, shared_layout)
                     if cu_seq_lens_q is not None and getattr(type(mod), '_twinkle_sp_linear_patched', False):
                         from twinkle.model.transformers.strategy.sequence_parallel import _attention_context
                         from twinkle.model.transformers.strategy.sequence_parallel.linear_attention_sp import \
