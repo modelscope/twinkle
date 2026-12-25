@@ -27,6 +27,7 @@ from twinkle_agentic.tools.tool_manager import ToolManager
 from twinkle_agentic.verifier.result_check import CheckContext, checks_from_dicts, run_checks
 from .endpoint import ENDPOINTS, EndpointRequest, PolicyEndpoint, assistant_message
 from .ledger import MessageLedger, TurnLedger
+from .observation_policy import ObservationBudgetPolicy
 
 logger = get_logger()
 
@@ -705,6 +706,9 @@ class MultiTurnRollout(_AgentProgramMixin):
         max_malformed_retries: replies with unparsable tool markup told so and retried.
         adapter_path / use_base_model: which weights every generation uses.
         concurrency: threads ``__call__`` runs episodes on; None is one per trajectory.
+        observation_policy: optional :class:`ObservationBudgetPolicy` that budgets tool observation
+            slots with a smooth turn-dependent schedule before ledger insertion. ``None`` (default)
+            leaves observations unchanged.
     """
 
     #: Seconds an episode may go without a step before another step releases it (a driver that
@@ -732,6 +736,7 @@ class MultiTurnRollout(_AgentProgramMixin):
         concurrency: int | None = None,
         segment_policy: str = 'drop',
         seed: int | None = None,
+        observation_policy: Optional[ObservationBudgetPolicy] = None,
     ):
         if sampler is None and response_callback is None:
             raise ValueError('MultiTurnRollout requires a sampler or a response_callback.')
@@ -801,6 +806,10 @@ class MultiTurnRollout(_AgentProgramMixin):
         self.adapter_path = adapter_path
         self.concurrency = concurrency
         self.segment_policy = segment_policy
+        if observation_policy is not None and not isinstance(observation_policy, ObservationBudgetPolicy):
+            raise TypeError(f'observation_policy must be an ObservationBudgetPolicy or None, '
+                            f'got {type(observation_policy).__name__}')
+        self.observation_policy = observation_policy
         self._base_seed = seed
         self._template_backend = getattr(type(sampler), 'template_backend', 'vllm') if sampler is not None else 'vllm'
         self.sampling_params = self._params(sampling_params or SamplingParams())
@@ -1335,6 +1344,7 @@ class MultiTurnRollout(_AgentProgramMixin):
         if ep.tool_manager is None:
             raise ValueError('the model emitted tool_calls but this rollout has no tools (tool_manager= or env=).')
         observations = self._run_tools(ep.tool_manager, tool_calls)
+        observations = self._prepare_tool_observations(ep, ledger, observations, params, tool_calls)
         if self.stop_after_stuck_turns:
             keys = [_call_key(tc) for tc in tool_calls]
             all_repeats = bool(keys) and all(k in ep.seen_calls for k in keys)
@@ -1357,6 +1367,37 @@ class MultiTurnRollout(_AgentProgramMixin):
         if overflowed:
             return self._finish_tool_episode(ep)
         return self._next_turn(ep)
+
+    def _prepare_tool_observations(self, ep: _Episode, ledger: Any, observations: list[str], params: Any,
+                                   tool_calls: list[dict[str, Any]]) -> list[str]:
+        """Apply the optional slot-budget observation policy before ledger insertion."""
+        policy = self.observation_policy
+        if policy is None or not observations or self.template is None:
+            return observations
+        limits = [x for x in (ledger.max_tokens, getattr(self.template, 'max_length', None)) if x is not None]
+        max_tokens = min(limits) if limits else None
+        tokenizer = getattr(self.template, 'tokenizer', None)
+        if tokenizer is None:
+            return observations
+        current_tokens = len(ledger.input_feature.get('input_ids') or ())
+        turn_budget = getattr(params, 'max_tokens',
+                              None) or (params.get('max_tokens') if isinstance(params, dict) else 1024) or 1024
+        try:
+            context_hint = (str(tool_calls) + ' ' + _final_answer({'messages': ledger.messages}))[:4000]
+            return policy.prepare_observations(
+                observations,
+                tokenizer=tokenizer,
+                current_tokens=current_tokens,
+                max_tokens=max_tokens,
+                turns_completed=int(ledger.turns or 0),
+                max_turns=self.max_turns,
+                turn_budget=int(turn_budget),
+                context_hint=context_hint,
+            )
+        except Exception as exc:  # noqa: BLE001 - observation shaping must never crash training
+            logger.warning_once(
+                f'ObservationBudgetPolicy failed ({type(exc).__name__}: {exc}); passing raw observations.')
+            return observations
 
     def _next_turn(self, ep: _Episode) -> tuple[list, RolloutStatus]:
         """Another generation is due -- unless the budget is spent, which ends the episode here."""
