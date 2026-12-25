@@ -17,7 +17,7 @@ There are only five public symbols:
 **Keys (targets) come in two forms**, and combine freely with values:
 
 - A `type[nn.Module]` subclass: replaces **all** instances of that exact type in the model (`m.__class__ = impl_class`, **not including** subclasses)
-- A `str` dotted path: `'pkg.mod.ClassName'` (resolved to an `nn.Module` subclass → equivalent to class replacement), `'pkg.mod.ClassName.forward'` (class method → `setattr`), `'pkg.mod.attr'` (module function → `setattr`). When a `transformers.*` family is not installed, it is silently skipped at DEBUG (a missing family is the normal case)
+- A `str` dotted path: `'pkg.mod.ClassName'` (resolved to an `nn.Module` subclass → equivalent to class replacement), `'pkg.mod.ClassName.forward'` (bind the replacement to exact-type instances in this model only), `'pkg.mod.attr'` (module function → process-wide `setattr`). When a `transformers.*` family is not installed, it is silently skipped at DEBUG (a missing family is the normal case)
 
 **Values come in three forms**:
 
@@ -175,6 +175,29 @@ Only two are kept:
 
 - `TWINKLE_NPU_FLA`: Qwen3.5 FLA switch (on by default; set to `0`/`false` to turn off)
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`: force Gated RMSNorm to compute in FP32 (off by default)
+
+## Worker installation
+
+`TransformersModel(kernels=...)` accepts a list of op names or a serializable target dictionary. A list selects entries from the default table. A dictionary alone installs only the listed targets. With `use_liger_kernel=True`, the worker merges explicit targets into the defaults filtered by `liger_kernel_config` before installation and optimizer creation. Make custom modules importable on every worker. Hub references require the `kernels` package and either revision or version. Only load trusted code.
+
+For a layer or `forward` in the default table, use the matching `op`. Select `rotary` and `multimodal_rotary` by name in a list. With a custom output layer or output `forward`, fused losses use full logits to preserve the custom computation. This may increase memory usage.
+
+Custom targets must be `nn.Module` classes or their instance methods. Explicit entries override defaults. Do not specify both a class and its methods. To protect other models and packed sequence boundaries, mappings reject module-level functions and Twinkle-managed GatedDeltaNet classes and forwards. Select logical ops with `kernels=['sdpa_attention', 'fla']`. Built-in ops can still affect process-wide state.
+
+A module class implementation replaces the whole layer, even for a `forward` target. Other methods require functions. The worker rejects explicit class or `forward` overrides for decoders wrapped for packed GDN sequences. Expert parallelism and router replay both protect MoE blocks. Only expert parallelism also protects tensor experts.
+
+When a matching MoE layer is present, router replay and expert parallelism reject explicit `moe_block` selection. Expert parallelism also rejects conflicting `moe_experts` selection. Use `forward` for custom calls. Special methods such as `__call__` and chained class replacements are unsupported.
+
+Lists preserve the original order. If Liger is enabled, filtered defaults are installed first, followed by the named ops. Multi-LoRA accepts lists only.
+
+```python
+kernels = {
+    'transformers.models.qwen3.modeling_qwen3.Qwen3RMSNorm': {'op': 'rms_norm', 'backends': ['liger', 'npu']},
+    'transformers.models.qwen3.modeling_qwen3.Qwen3MLP.forward': 'my_kernels:mlp_forward',
+    # 'package.Layer': {'hub': 'org/repo:Layer', 'version': 1},
+}
+model = TransformersModel(model_id=model_id, kernels=kernels)
+```
 
 `TransformersModel` and `MultiLoraTransformersModel` take a `kernels` argument
 listing `DEFAULT_KERNEL_CONFIG` op names to install, e.g. `kernels=['fla']`

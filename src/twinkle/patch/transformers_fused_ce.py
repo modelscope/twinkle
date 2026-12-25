@@ -39,6 +39,13 @@ class TransformersFusedCEPatch(Patch):
                 break
         assert head is not None, 'Cannot find the proper lm_head name'
 
+        # A weight-only projection would bypass a custom head, including one inside a wrapper.
+        # Leave logits intact so the loss uses its ordinary materialized-logits path.
+        for layer in head.modules():
+            attrs = vars(layer)
+            if attrs.get('_twinkle_kernel_class_replaced') or 'forward' in attrs.get('_twinkle_kernel_methods', {}):
+                return module
+
         # Save originals BEFORE mutation so unpatch can restore them verbatim.
         self._head = head
         self._origin_forward = head.forward

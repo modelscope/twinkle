@@ -27,6 +27,8 @@ logger = get_logger()
 
 @remote_class()
 class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
+    supports_kernels_dict = False
+
     # Class-level defaults so a subclass overriding __init__ wholesale (no super()) still reads
     # as a slot-less host instead of hitting AttributeError on the head-slot machinery.
 
@@ -58,6 +60,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             model_arch: Optional[Dict[str, Any]] = None,
             kernels: Optional[List[str]] = None,
             **kwargs):
+        if kernels is not None and not isinstance(kernels, list):
+            raise ValueError('Multi-LoRA only supports a list of op names for kernels.')
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
             # Tenants share one frozen base tokenizer/embedding, so the vocab cannot be grown here;
