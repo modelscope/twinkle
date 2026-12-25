@@ -17,7 +17,7 @@
 **key（target）两种形态**，与 value 自由组合：
 
 - `type[nn.Module]` 子类：替换模型里**所有**该精确类型的实例（`m.__class__ = impl_class`，**不包含**子类）
-- `str` 点路径：`'pkg.mod.ClassName'`（解析为 `nn.Module` 子类 → 等价类替换）、`'pkg.mod.ClassName.forward'`（类方法 → `setattr`）、`'pkg.mod.attr'`（模块函数 → `setattr`）。`transformers.*` 家族未安装时 DEBUG 静默跳过（家族缺失 = 常态）
+- `str` 点路径：`'pkg.mod.ClassName'`（解析为 `nn.Module` 子类 → 等价类替换）、`'pkg.mod.ClassName.forward'`（仅绑定到当前模型中类型完全匹配的层实例）、`'pkg.mod.attr'`（模块函数 → 进程全局 `setattr`）。`transformers.*` 家族未安装时 DEBUG 静默跳过（家族缺失 = 常态）
 
 **value 三种形式**：
 
@@ -175,6 +175,29 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 
 - `TWINKLE_NPU_FLA`：Qwen3.5 FLA 开关（默认开，设为 `0`/`false` 关闭）
 - `TWINKLE_NPU_GATED_RMSNorm_FP32`：将 Gated RMSNorm 强制升到 FP32 计算（默认关）
+
+## Worker 端安装
+
+`TransformersModel(kernels=...)` 接受算子名列表或可序列化的目标字典。列表按默认表选算子。字典单独使用时只安装列出的目标。与 `use_liger_kernel=True` 合用时，worker 先根据 `liger_kernel_config` 过滤默认表，再合并字典中的显式目标，并在创建优化器前安装。所有 worker 均须能导入自定义模块。Hub 引用需要安装 `kernels` 并指定 revision 或 version。只加载可信代码。
+
+默认表中已有的层和 `forward` 必须使用匹配的 `op`。请用列表选择 `rotary` 和 `multimodal_rotary`。自定义输出层或其 `forward` 时，融合损失会保留完整 logits，以确保自定义实现生效，显存占用可能增加。
+
+自定义目标只支持 `nn.Module` 类或其实例方法。显式配置优先。同一个类不能同时配置类替换和方法替换。为保护同进程的其他模型和打包序列边界，不允许通过映射替换模块级函数或 Twinkle 管理的 GatedDeltaNet 类及其 `forward`。逻辑算子请用 `kernels=['sdpa_attention', 'fla']`。内置算子仍可能修改进程共享状态。
+
+类实现只能用于层或其 `forward`，两者都会替换整层。其他方法只能使用函数。worker 在安装前会拒绝与 GDN 打包处理冲突的 Decoder 类或 `forward`。启用专家并行或路由回放时，worker 还会保护 MoE 块。只有专家并行会同时保护张量形式的专家模块。
+
+启用路由回放或专家并行时，点名选择与实际 MoE 层冲突的 `moe_block` 会报错。专家并行也会拒绝冲突的 `moe_experts`。自定义映射不能绑定 `__call__` 等特殊方法，请改用 `forward`。替换后的类不能再作为另一条替换的目标。
+
+列表形式保留原调用顺序。开启 Liger 时先安装过滤后的默认项，再安装列表中的算子。Multi-LoRA 仅支持列表。
+
+```python
+kernels = {
+    'transformers.models.qwen3.modeling_qwen3.Qwen3RMSNorm': {'op': 'rms_norm', 'backends': ['liger', 'npu']},
+    'transformers.models.qwen3.modeling_qwen3.Qwen3MLP.forward': 'my_kernels:mlp_forward',
+    # 'package.Layer': {'hub': 'org/repo:Layer', 'version': 1},
+}
+model = TransformersModel(model_id=model_id, kernels=kernels)
+```
 
 `TransformersModel` 与 `MultiLoraTransformersModel` 支持 `kernels` 参数，按 `DEFAULT_KERNEL_CONFIG` 中的 op 名选择要安装的 kernel，例如 `kernels=['fla']`（server 的 model 部署中写作 `kernels: [fla]`），条目由 `twinkle.kernel.select_kernel_ops` 选出。是否生效由各 op 自己的可用性检查决定，当前设备不支持的 op 保留原实现。开启 `kernels: [fla]` 后，Qwen3.5、Qwen3.5-MoE 与 Qwen4Exp 的 GatedDeltaNet 会在昇腾上使用 FLA（无论是否开启 Ulysses 序列并行）。安装与当前 TorchNPU 及 Triton Ascend 环境配套的 `flash-linear-attention` 与 `fla-core` 后，**非 packed 与 packed 路径都会使用昇腾 FLA 算子**；仅在未安装该依赖或启动 worker 前设置了 `TWINKLE_NPU_FLA=0` 时，非 packed 路径会自动告警并回退到原生 PyTorch 实现，而 `padding_free` / packed GatedDeltaNet 没有 PyTorch 回退路径，必须依赖昇腾 FLA 算子。
 

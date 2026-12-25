@@ -124,7 +124,6 @@ class LigerFusedLinearCrossEntropyLoss(Loss):
     def _materialise_ce(self, inputs, outputs, lm_head, hidden, **kwargs):
         """Materialise logits from the stashed lm_head weight (NOT its forward,
         which is identity under the patch) and run standard cross-entropy."""
-        from .cross_entropy import CrossEntropyLoss
         with contextlib.ExitStack() as stack:
             weight = stack.enter_context(_readable_weight(lm_head.weight))
             bias = getattr(lm_head, 'bias', None)
@@ -132,11 +131,18 @@ class LigerFusedLinearCrossEntropyLoss(Loss):
                 bias = stack.enter_context(_readable_weight(bias))
             hidden_flat = _align_hidden_dtype(hidden.reshape(-1, hidden.shape[-1]), weight)
             logits = F.linear(hidden_flat, weight, bias=bias)
-            if self.softcap is not None:
-                logits = self.softcap * torch.tanh(logits / self.softcap)
-            out = dict(outputs)
-            out['logits'] = logits.view(*hidden.shape[:-1], -1)
-            return CrossEntropyLoss(ignore_index=self.ignore_index, reduction=self.reduction)(inputs, out, **kwargs)
+            return self._logits_ce(inputs, outputs, logits.view(*hidden.shape[:-1], -1), **kwargs)
+
+    def _logits_ce(self, inputs, outputs, logits, **kwargs):
+        """Both fallback paths must use the same loss settings as the fused projection."""
+        from .cross_entropy import CrossEntropyLoss
+        if self.softcap is not None:
+            logits = self.softcap * torch.tanh(logits / self.softcap)
+        # Any separately requested logps predate softcapping and cannot represent smoothed targets.
+        out = dict(outputs, logits=logits, logps=None)
+        ce = CrossEntropyLoss(
+            ignore_index=self.ignore_index, reduction=self.reduction, label_smoothing=self.label_smoothing)
+        return ce(inputs, out, **kwargs)
 
     def __call__(self, inputs, outputs: ModelOutput, **kwargs):
         labels = inputs['labels']
@@ -178,6 +184,4 @@ class LigerFusedLinearCrossEntropyLoss(Loss):
             return self._materialise_ce(inputs, outputs, lm_head, outputs['logits'], **kwargs)
 
         # ── Fallback: standard CE from materialised logits (forward without the patch) ──
-        # No 'lm_head' means the forward ran unpatched; label_smoothing is fused-only, the fallback uses hard labels.
-        from .cross_entropy import CrossEntropyLoss
-        return CrossEntropyLoss(ignore_index=self.ignore_index, reduction=self.reduction)(inputs, outputs, **kwargs)
+        return self._logits_ce(inputs, outputs, outputs['logits'], **kwargs)
