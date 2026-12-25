@@ -3270,7 +3270,14 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     # lazy_collect=False + sync=True: the driver consumes the returned training-state dict immediately
     # (loop.resume() subscripts state['cur_step']); a lazy handle would return an un-collected callable.
-    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
+    # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable:
+    # a 132 GiB DeepSpeed checkpoint over NFS needs ~75 min (check_ckpt_list reads it once, load again).
+    @remote_function(
+        dispatch='all',
+        collect='first',
+        sync=True,
+        lazy_collect=False,
+        timeout=int(os.environ.get('TWINKLE_RESUME_TIMEOUT_S', 3600)))
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.get('adapter_name', '')

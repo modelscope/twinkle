@@ -1967,7 +1967,14 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
     # lazy_collect=False: the driver consumes the returned training-state dict immediately
     # (loop.resume subscripts state['cur_step']); a lazy callable default would break it.
-    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
+    # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable
+    # (TWINKLE_RESUME_TIMEOUT_S); a large checkpoint over NFS legitimately outlasts a fixed hour.
+    @remote_function(
+        dispatch='all',
+        collect='first',
+        sync=True,
+        lazy_collect=False,
+        timeout=int(os.environ.get('TWINKLE_RESUME_TIMEOUT_S', 3600)))
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
@@ -2435,14 +2442,15 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             supports_missing_weights = False
         if supports_missing_weights:
             save_kwargs['save_missing_weights'] = True
-        save_weights(model, output_dir, **save_kwargs)
+        saved_keys = save_weights(model, output_dir, **save_kwargs)
 
         def _write_configs() -> None:
             self._export_hf_config().save_pretrained(output_dir)
             # Only write adapter_config for a real PEFT adapter: merge_lora saves merged weights with
             # adapter_name='' while still PeftModel-wrapped; peft_config[''] would raise KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
+                self._adapter_config_for_save(model[0].peft_config[adapter_name],
+                                              saved_keys).save_pretrained(output_dir)
 
         # Rank 0 alone writes the configs (avoid concurrent writers); its failure goes to the lease's seal,
         # which raises it on every rank.
@@ -2450,17 +2458,42 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             lease.run(_write_configs)
 
     @staticmethod
-    def _adapter_config_for_save(config: PeftConfig) -> PeftConfig:
+    def _adapter_config_for_save(config: PeftConfig, saved_keys=None) -> PeftConfig:
         """The adapter config a checkpoint records, carrying the LoRA scope its reload can act on.
 
         The config in use holds this host's expansion of the caller's target spec (per chunk, with
-        backend-specific module names), which means nothing where the adapter is reloaded. The
-        caller's request, kept on the config as ``_requested_target_modules``, is recorded instead;
-        an adapter added from a directory carries none and keeps the widest keyword.
+        backend-specific module names), which means nothing where the adapter is reloaded. With
+        ``saved_keys`` (the keys of the adapter file) the config names exactly what the file holds:
+        the module of every LoRA pair, and for stacked experts the parameter each fused pair adapts.
+        PEFT then injects nothing the file does not carry -- a keyword such as ``all-linear`` would
+        also wrap the layers that were not trained. Without keys (a bridge that reports none, a
+        Megatron-format checkpoint) the caller's request, kept on the config as
+        ``_requested_target_modules``, is recorded instead; an adapter added from a directory carries
+        none and keeps the widest keyword.
         """
         from dataclasses import replace
+        from mcore_bridge.utils.moe_lora_layout import fused_expert_lora_parameters
 
-        return replace(config, target_modules=getattr(config, '_requested_target_modules', None) or 'all-linear')
+        changes = {}
+        if saved_keys:
+            modules, parameters = set(), set()
+            for key, parameter in fused_expert_lora_parameters(saved_keys).items():
+                parameters.add(parameter.replace('base_model.model.', '', 1))
+            for key in saved_keys:
+                match = re.match(r'^(?P<module>.+)\.lora(?:_embedding)?_A\.weight$', key)
+                if match:
+                    modules.add(match['module'].replace('base_model.model.', '', 1))
+            if modules or parameters:
+                changes['target_modules'] = sorted(modules)
+                if parameters:
+                    if 'target_parameters' not in config.__dataclass_fields__:
+                        raise ValueError('This adapter adapts the stacked experts of a layer, which the installed peft '
+                                         'loads through LoraConfig.target_parameters; upgrade peft to load or merge '
+                                         'it.')
+                    changes['target_parameters'] = sorted(parameters)
+        if 'target_modules' not in changes:
+            changes['target_modules'] = getattr(config, '_requested_target_modules', None) or 'all-linear'
+        return replace(config, **changes)
 
     def _save_megatron_format(self, output_dir: str, adapter_name: str, lora_converter=None):
         """Save in Megatron checkpoint format."""

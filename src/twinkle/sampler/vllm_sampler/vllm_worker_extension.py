@@ -615,8 +615,10 @@ class TwinkleWorkerExtension:
                 'vllm_worker', 'recv', _seq, _name, _tensor, tag=f'rank{getattr(self, "local_rank", 0)}')
 
         if peft_config and base_sync_done:
+            from mcore_bridge.utils.moe_lora_layout import (fuse_packed_expert_lora, has_fused_expert_lora,
+                                                            has_packed_expert_lora)
+
             from twinkle.patch.vllm_lora_weights import make_tensor_lora_request
-            from .moe_lora_layout import fuse_packed_expert_lora, has_fused_expert_lora, has_packed_expert_lora
 
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}
             is_3d_lora_weight = False

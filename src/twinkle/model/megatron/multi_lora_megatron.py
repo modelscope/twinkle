@@ -551,9 +551,11 @@ class MultiLoraMegatronModel(MegatronModel):
             name = f'checkpoint-step-{optimizer_config.cur_step}'
         if output_dir is None:
             output_dir = 'output'
-        checkpoint_dir = os.path.join(output_dir, name)
+        # The lease carries the config writes and seals the save on every rank.
+        lease = self._open_checkpoint(output_dir, name)
+        checkpoint_dir = lease.path
 
-        with self.multi_adapter.save_context(adapter_name) as real_adapter_name:
+        with lease, self.multi_adapter.save_context(adapter_name) as real_adapter_name:
             save_format = kwargs.pop('save_format', 'hf')  # 'hf' or 'megatron'
             # Use partial to bind adapter_name to save_lora_converter
             lora_converter = partial(self.multi_adapter.save_lora_converter, adapter_name=real_adapter_name)
@@ -561,7 +563,7 @@ class MultiLoraMegatronModel(MegatronModel):
             # avoiding Megatron-vs-HF key format mismatch in save_lora_converter.
             with self.multi_adapter.hf_lora_key_context(real_adapter_name):
                 if save_format == 'hf':
-                    self._save_hf_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
+                    self._save_hf_format(checkpoint_dir, real_adapter_name, lease, lora_converter=lora_converter)
                 else:
                     self._save_megatron_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
             self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
@@ -633,7 +635,14 @@ class MultiLoraMegatronModel(MegatronModel):
 
     # lazy_collect=False: the driver consumes the returned dict immediately (loop.resume
     # subscripts state['cur_step']); a lazy callable default would break it.
-    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
+    # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable
+    # (TWINKLE_RESUME_TIMEOUT_S); a large checkpoint over NFS legitimately outlasts a fixed hour.
+    @remote_function(
+        dispatch='all',
+        collect='first',
+        sync=True,
+        lazy_collect=False,
+        timeout=int(os.environ.get('TWINKLE_RESUME_TIMEOUT_S', 3600)))
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', None)
         self._check_adapter_valid(adapter_name)
