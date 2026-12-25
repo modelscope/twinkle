@@ -12,6 +12,7 @@ from twinkle.template.utils import (
     _convert_to_vlm_format,
     _is_vlm_processor,
     construct_template,
+    jinja_assistant_ranges,
     transfer_to_standard_message,
 )
 
@@ -245,6 +246,20 @@ class TestTokenizeByPlaceHolderLabels:
         with pytest.raises(ValueError, match='exactly one text item'):
             TokenizeByPlaceHolder.tokenize_with_assistant_labels(
                 _FakeTokenizer(), _placeholder_encode_func, trajectory)
+
+
+def test_jinja_assistant_ranges_ignore_preprocessing_loop():
+    template = (
+        '{% set ns = namespace(rows=[]) %}'
+        '{% macro prepare(messages) %}{% for m in messages %}'
+        '{% set ns.rows = ns.rows + [m] %}{% endfor %}{% endmacro %}'
+        '{% set _ = prepare(messages) %}'
+        '{% for m in ns.rows %}{{ m.role }}:{{ m.content }};{% endfor %}'
+        '{% if add_generation_prompt %}assistant:{% endif %}')
+    tokenizer = SimpleNamespace(get_chat_template=lambda *args, **kwargs: template, special_tokens_map={})
+    messages = [{'role': 'user', 'content': 'ask'}, {'role': 'assistant', 'content': 'reply'}]
+    text = 'user:ask;assistant:reply;'
+    assert jinja_assistant_ranges(tokenizer, messages, {1}, text) == [(text.index('reply'), len(text))]
 
 
 def _round_encode_func(trajectory, add_generation_prompt=False, **kwargs):

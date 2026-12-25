@@ -276,6 +276,9 @@ def _compile_assistant_template(chat_template):
             return nodes.If(selected, [nodes.Output([marker])], [], [])
 
         def visit_For(self, node, *args, **kwargs):
+            # A preprocessing loop in a discarded macro would count markers that never reach the render.
+            if not any(node.find_all((nodes.Output, nodes.CallBlock, nodes.FilterBlock, nodes.Include, nodes.Block))):
+                return node
             target = node.target.name if isinstance(node.target, nodes.Name) else None
             self.targets.append(target)
             node = self.generic_visit(node, *args, **kwargs)
