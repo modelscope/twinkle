@@ -12,13 +12,14 @@ the keyed HMAC helpers the checkpoint engines use). Needs a single-host run to v
 deliberately not changed here.
 """
 
-import logging
 import os
 import torch
 import zmq
 from multiprocessing import shared_memory
 from torch.multiprocessing.reductions import reduce_tensor
 from typing import Callable, TypedDict
+
+from twinkle.utils import get_logger
 
 
 def get_device_id():
@@ -37,8 +38,9 @@ def is_support_ipc():
     return True
 
 
-logger = logging.getLogger(__file__)
-logger.setLevel(os.getenv('VERL_LOGGING_LEVEL', 'INFO'))
+# The level follows twinkle's LOG_LEVEL; the verl-era VERL_LOGGING_LEVEL knob is retired with the
+# stdlib logger it configured.
+logger = get_logger()
 
 
 class TensorMetadata(TypedDict):

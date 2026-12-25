@@ -1,6 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """Advantage estimation base; each concrete subclass must carry ``@remote_class`` itself."""
-import logging
 import math
 import torch
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -8,13 +7,13 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from twinkle.data_format import ModelOutput, Trajectory, turn_token_spans, validate_trajectory
 from twinkle.metric import RolloutCorrection
 from twinkle.reward import RewardShape
-from twinkle.utils import KLEstimator
+from twinkle.utils import KLEstimator, get_logger
 from .probe import record_probe
 from .teacher_signal import TeacherReweight
 
-# stdlib logger: twinkle's get_logger() is master-only by default, and this module also runs inside
-# the ray reward / advantage actors, where its warnings would be dropped.
-logger = logging.getLogger(__name__)
+# Also runs inside the ray reward / advantage actors; the ray worker launcher pins LOCAL_RANK=0,
+# so the default master-only logger outputs there.
+logger = get_logger()
 
 
 def weighted_score(values: Optional[Sequence[Any]], weights: Optional[Sequence[float]]) -> float:

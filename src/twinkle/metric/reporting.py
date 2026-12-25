@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import math
 import os
 import re
@@ -15,9 +14,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from twinkle.utils import get_logger
 from .types import MetricRecord
 
-logger = logging.getLogger(__name__)
+logger = get_logger()
 
 
 def _finite_number(value: Any) -> float | int | None:

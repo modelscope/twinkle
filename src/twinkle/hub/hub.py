@@ -134,9 +134,7 @@ class HubOperation:
                                           commit_description, token, private, revision, ignore_patterns, **kwargs)
         replaced = _futures.pop(repo_id, None)
         if replaced is not None and not replaced.done():
-            import logging
-            logging.getLogger(__name__).warning(
-                'A previous push of %r is still in flight and is now dropped by a newer one.', repo_id)
+            get_logger().warning('A previous push of %r is still in flight and is now dropped by a newer one.', repo_id)
         _futures[repo_id] = future
 
     @classmethod

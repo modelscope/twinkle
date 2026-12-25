@@ -24,14 +24,15 @@ from __future__ import annotations
 
 import enum
 import inspect
-import logging
 import torch
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, ClassVar, Protocol
 
-logger = logging.getLogger(__name__)
+from twinkle.utils import get_logger
+
+logger = get_logger()
 
 DEFAULT_TIMEOUT = timedelta(seconds=300)
 
