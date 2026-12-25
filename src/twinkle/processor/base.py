@@ -13,7 +13,8 @@ from twinkle import DeviceMesh, Platform, remote_class, remote_function, torch_u
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.perf import timed
 from twinkle.protocol.routed_experts import decode_routed_experts
-from twinkle.utils.torch_utils import split_cp_inputs as _split_cp_inputs, to_device
+from twinkle.utils.torch_utils import split_cp_inputs as _split_cp_inputs
+from twinkle.utils.torch_utils import to_device
 from twinkle.utils.transformers_utils import is_flash_attention_implementation
 from .precollate import _move_packed_seq_params, _strip_precollated_metadata, is_precollated, make_precollated_batch
 from .tasks import get_task_spec
@@ -42,7 +43,6 @@ class PackedSeqParams:
     total_tokens: int = None
     seq_idx: torch.Tensor = None
     pad_between_seqs: bool = False
-    cp_partition_mode: str = None
     tokens_per_sample: torch.Tensor = None
     cp_partition_route: torch.Tensor = None
     cp_scatter_cache: object = None
@@ -166,9 +166,13 @@ class InputProcessor:
         padding_free: bool = False,
         framework: Literal['transformers', 'megatron'] = 'transformers',
         seq_align_to: int | None = None,
+        cp_partition_mode: str = 'zigzag',
         **kwargs,
     ):
         self.device_mesh = device_mesh
+        #: Layout a Megatron CP run cuts the batch in (``mcore_bridge.utils.megatron_utils.ContextParallelPartition``).
+        #: A property of this processor, same as the model's ``cp_partition_mode``: it does not ride on the batch.
+        self.cp_partition_mode = cp_partition_mode
         #: Kernel alignment every sequence's token count must reach (megatron fp8/fp4 GEMMs: 16
         #: delayed/tensorwise, 32 mxfp8, 128 blockwise);
         #: ``pad_cp`` combines it with CP / SP. None or 1 disables it.
@@ -625,28 +629,33 @@ class InputProcessor:
 
         def _split_cp(inputs: dict[str, Any]) -> dict[str, Any]:
             cp_size = self.device_mesh.cp_world_size
-            cp_rank = self.device_mesh.cp_rank
             input_ids = inputs.get('input_ids')
             position_ids = inputs.get('position_ids')
             attention_mask = inputs.get('attention_mask')
             batch_labels = inputs.get('labels')
             packed_seq_params: PackedSeqParams = inputs.get('packed_seq_params')
-            if packed_seq_params is not None:
-                cu_seqlens_q = getattr(packed_seq_params, 'cu_seqlens_q', None)
-            else:
-                cu_seqlens_q = None
+            cu_seqlens_q = getattr(packed_seq_params, 'cu_seqlens_q', None)
 
-            def split_cp_inputs(inputs: torch.Tensor, cu_seqlens: torch.Tensor | None, dim: int):
-                if inputs is None:
-                    return inputs
-                return _split_cp_inputs(inputs, cu_seqlens, dim, cp_size=cp_size, cp_rank=cp_rank)
+            def split_cp_inputs(tensor: torch.Tensor, cu_seqlens: torch.Tensor | None, dim: int):
+                if tensor is None:
+                    return tensor
+                # This processor's own mesh, not mcore's global CP state: they differ whenever a
+                # component's placement is not the whole world's CP group.
+                return _split_cp_inputs(
+                    tensor,
+                    cu_seqlens,
+                    dim,
+                    cp_partition_mode=self.cp_partition_mode,
+                    cp_size=cp_size,
+                    cp_rank=self.device_mesh.cp_rank)
 
             if cp_size > 1:
+                # Without cu_seqlens (a padded batch) the whole row is one segment, cut at no sequence boundary.
                 input_ids = split_cp_inputs(input_ids, cu_seqlens_q, dim=1)
                 position_ids = split_cp_inputs(position_ids, cu_seqlens_q, dim=-1)
                 if attention_mask is not None and attention_mask.dim() == 4:
-                    # The dense 4D mask must ride the SAME zigzag cut on query and key axes; packed
-                    # batches never carry a 4D mask (the collator drops it) -- fail loudly if that breaks.
+                    # The dense 4D mask must ride the SAME cut on query and key axes; packed batches
+                    # never carry a 4D mask (the collator drops it) -- fail loudly if that breaks.
                     if cu_seqlens_q is not None:
                         raise ValueError('a 4D attention_mask cannot ride the packed CP split; the '
                                          'collator should have dropped it for the packed batch.')
@@ -861,12 +870,13 @@ class InputProcessor:
         return results
 
     def _gather_cp_shard(self, inputs: InputFeature, position_ids: torch.Tensor) -> InputFeature:
-        """All-gather the CP zigzag shard of a packed row before the per-sequence split.
+        """All-gather the CP shard of a packed row before the per-sequence split.
 
         Under context parallelism ``labels`` / ``position_ids`` arrive as this rank's shard. Its
-        position ids hold a document start only on CP rank 0 (the other ranks own the middle
-        chunks), so ``_unpack_by_position_ids`` cannot find the sequences in it. No-op without
-        CP or for a row that is already whole (the last-stage path gathered it before the loss).
+        position ids hold a document start only on the CP rank owning a sequence's first rows (the
+        other ranks own later chunks), so ``_unpack_by_position_ids`` cannot find the sequences in
+        it. No-op without CP or for a row that is already whole (the last-stage path gathered it
+        before the loss).
         """
         cp_size = self.device_mesh.cp_world_size if self.device_mesh is not None else 1
         packed = inputs.get('packed_seq_params')
@@ -1217,7 +1227,7 @@ class InputProcessor:
             return outputs
 
     def postprocess_tensor_cp(self, tensor, cu_seqlens=None):
-        """All-gather and reconstruct full sequence from a CP load-balanced shard.
+        """All-gather and reconstruct the full sequence from this rank's CP shard.
 
         Pass ``cu_seqlens`` (full-sequence pre-split boundaries, e.g. from
         ``packed_seq_params.cu_seqlens_q``) for multi-segment packed batches.
@@ -1228,7 +1238,12 @@ class InputProcessor:
 
         from twinkle.utils.torch_utils import gather_cp_load_balanced
 
-        return gather_cp_load_balanced(tensor, mpu.get_context_parallel_group(), seq_dim=1, cu_seqlens=cu_seqlens)
+        return gather_cp_load_balanced(
+            tensor,
+            mpu.get_context_parallel_group(),
+            seq_dim=1,
+            cu_seqlens=cu_seqlens,
+            cp_partition_mode=self.cp_partition_mode)
 
     @staticmethod
     def _last_valid_indices(attention_mask: torch.Tensor) -> torch.Tensor:

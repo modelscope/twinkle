@@ -171,18 +171,24 @@ corrupt an MoE policy's importance ratio."""
                     yield module.layer_number, router
 
     @staticmethod
-    def _slice_seq_for_cp_sp(tensor: torch.Tensor, packed_seq_params: Any = None) -> torch.Tensor:
+    def _slice_seq_for_cp_sp(tensor: torch.Tensor, tf_config: Any, packed_seq_params: Any = None) -> torch.Tensor:
         """Slice the seq dim of a ``[bs, seq, ...]`` tensor to this rank's local (cp, sp) shard.
 
         Shared by the index and mask paths so they stay token-for-token aligned; the SP
-        scatter is a no-op when SP/TP is 1.
+        scatter is a no-op when SP/TP is 1. ``tf_config`` states the CP layout the batch was cut in.
         """
         from megatron.core import mpu
         from megatron.core.tensor_parallel import scatter_to_sequence_parallel_region
 
         if mpu.get_context_parallel_world_size() > 1:
+            # The CP layout is the model's (the config), not the batch's.
             from mcore_bridge import split_cp_inputs
-            tensor = split_cp_inputs(tensor, getattr(packed_seq_params, 'cu_seqlens_q', None), 1)
+            from mcore_bridge.utils import cp_partition_mode_of
+            tensor = split_cp_inputs(
+                tensor,
+                getattr(packed_seq_params, 'cu_seqlens_q', None),
+                1,
+                cp_partition_mode=cp_partition_mode_of(tf_config))
         return scatter_to_sequence_parallel_region(tensor.transpose(0, 1)).transpose(0, 1)
 
     @staticmethod
@@ -217,7 +223,7 @@ corrupt an MoE policy's importance ratio."""
         """
         if global_topk_idx is None:
             return None
-        return RouterReplay._slice_seq_for_cp_sp(global_topk_idx, packed_seq_params)
+        return RouterReplay._slice_seq_for_cp_sp(global_topk_idx, tf_config, packed_seq_params)
 
     @staticmethod
     def _all_gather_seq(tokens: torch.Tensor, group: Any) -> torch.Tensor:
@@ -312,11 +318,18 @@ corrupt an MoE policy's importance ratio."""
         if getattr(tf_config, 'sequence_parallel', False) and mpu.get_tensor_model_parallel_world_size() > 1:
             local = RouterReplay._all_gather_seq(
                 local.transpose(0, 1).contiguous(), mpu.get_tensor_model_parallel_group()).transpose(0, 1).contiguous()
-        # 2. inverse CP split (the router saw the load-balanced-split seq dim, i.e. dim 1 here).
+        # 2. inverse CP split (the router saw the seq dim as the processor cut it, i.e. dim 1 here).
         if mpu.get_context_parallel_world_size() > 1:
+            from mcore_bridge.utils import cp_partition_mode_of
+
             from twinkle.utils.torch_utils import gather_cp_load_balanced
             cu = getattr(packed_seq_params, 'cu_seqlens_q', None) if packed_seq_params is not None else None
-            local = gather_cp_load_balanced(local, mpu.get_context_parallel_group(), seq_dim=1, cu_seqlens=cu)
+            local = gather_cp_load_balanced(
+                local,
+                mpu.get_context_parallel_group(),
+                seq_dim=1,
+                cu_seqlens=cu,
+                cp_partition_mode=cp_partition_mode_of(tf_config))
         # local now: [bs, full_seq, num_local_moe, topk]
         gathered_full_seq = local.shape[1]
         # 3. scatter each local MoE layer to its global slot (layer_number - 1); VPP chunks

@@ -759,16 +759,19 @@ def gather_cp_load_balanced(
     cp_group,
     seq_dim: int = 1,
     cu_seqlens: Optional['torch.Tensor'] = None,
+    cp_partition_mode: str = 'zigzag',
 ) -> 'torch.Tensor':
-    """All-gather a CP-load-balanced shard along ``seq_dim`` into the full sequence.
+    """All-gather a CP shard along ``seq_dim`` into the full sequence.
 
-    Inverse of :func:`split_cp_inputs`: rank ``r`` holds chunks ``[r, 2*cp - r - 1]`` of each
-    segment's ``2*cp`` chunks. ``cu_seqlens`` must be the FULL-sequence cumulative lengths
+    Inverse of :func:`split_cp_inputs`: the shards are put back where
+    ``mcore_bridge``'s ``ContextParallelPartition`` says this rank's rows came from.
+    ``cu_seqlens`` must be the FULL-sequence cumulative lengths
     (``packed_seq_params.cu_seqlens_q``) for multi-segment packed batches, else the gather is
     scrambled; ``None`` only for the single-segment case. The local rank's slice keeps
     autograd; other ranks' slices are detached.
     """
     import torch
+    from mcore_bridge.utils.megatron_utils import ContextParallelPartition, cp_segments
     cp_size = cp_group.size()
     if cp_size <= 1:
         return tensor
@@ -776,39 +779,9 @@ def gather_cp_load_balanced(
     gathered = [torch.empty_like(tensor) for _ in range(cp_size)]
     torch.distributed.all_gather(gathered, tensor.contiguous(), group=cp_group)
     gathered[cp_rank] = tensor
-    seq_local = tensor.shape[seq_dim]
-    full_seq = seq_local * cp_size
-    out_shape = list(tensor.shape)
-    out_shape[seq_dim] = full_seq
-    output = tensor.new_empty(*out_shape)
-
-    if cu_seqlens is None or int(cu_seqlens.shape[0]) <= 2:
-        seg_bounds = [(0, full_seq)]
-    else:
-        cu_list = [int(x) for x in cu_seqlens.tolist()]
-        seg_bounds = list(zip(cu_list[:-1], cu_list[1:]))
-
-    local_offset = 0
-    for s_start, s_end in seg_bounds:
-        seg_full_len = s_end - s_start
-        seg_chunk_len = seg_full_len // (2 * cp_size)
-        seg_local_len = seg_full_len // cp_size
-        seg_half_local = seg_local_len // 2
-        for j in range(cp_size):
-            o = gathered[j]
-            rev = 2 * cp_size - j - 1
-            front_g = [slice(None)] * tensor.ndim
-            back_g = [slice(None)] * tensor.ndim
-            front_l = [slice(None)] * tensor.ndim
-            back_l = [slice(None)] * tensor.ndim
-            front_g[seq_dim] = slice(s_start + j * seg_chunk_len, s_start + (j + 1) * seg_chunk_len)
-            back_g[seq_dim] = slice(s_start + rev * seg_chunk_len, s_start + (rev + 1) * seg_chunk_len)
-            front_l[seq_dim] = slice(local_offset, local_offset + seg_half_local)
-            back_l[seq_dim] = slice(local_offset + seg_half_local, local_offset + seg_local_len)
-            output[tuple(front_g)] = o[tuple(front_l)]
-            output[tuple(back_g)] = o[tuple(back_l)]
-        local_offset += seg_local_len
-    return output
+    total = tensor.shape[seq_dim] * cp_size
+    return ContextParallelPartition.of(cp_partition_mode).assemble(
+        torch.cat(gathered, dim=seq_dim), seq_dim, cp_segments(cu_seqlens, total), total, cp_size)
 
 
 def split_cp_inputs(
@@ -817,33 +790,15 @@ def split_cp_inputs(
     dim: int,
     cp_size: Optional[int] = None,
     cp_rank: Optional[int] = None,
+    cp_partition_mode: str = 'zigzag',
 ):
-    """This rank's zigzag shard of a (packed) token column; the one split the data pipeline and
-    the model-side re-splits share. ``cp_size``/``cp_rank`` default to the megatron groups; the
-    data pipeline, which runs before mpu is initialised, passes its device mesh values.
+    """This rank's shard of a (packed) token column: the one split the data pipeline and the model-side
+    re-splits share, laid out by ``mcore_bridge``'s ``ContextParallelPartition``.
+    ``cp_size``/``cp_rank`` default to the megatron groups; the data pipeline, which runs before mpu
+    is initialised, passes its device mesh values.
     """
-    import torch
-    if dim < 0:
-        dim = (dim + inputs.ndim) % inputs.ndim
-    new_inputs = []
-    if cp_size is None or cp_rank is None:
-        from megatron.core import mpu
-        cp_size = mpu.get_context_parallel_world_size() if cp_size is None else cp_size
-        cp_rank = mpu.get_context_parallel_rank() if cp_rank is None else cp_rank
-    for i in range(1 if cu_seqlens is None else (cu_seqlens.shape[0] - 1)):
-        if cu_seqlens is None:
-            val = inputs
-        else:
-            slices = [slice(None)] * inputs.ndim
-            slices[dim] = slice(cu_seqlens[i], cu_seqlens[i + 1])
-            val = inputs[tuple(slices)]
-        view_shape = (*inputs.shape[:dim], 2 * cp_size, val.shape[dim] // (2 * cp_size), *inputs.shape[dim + 1:])
-        val = val.view(view_shape)
-        index = torch.tensor([cp_rank, (2 * cp_size - cp_rank - 1)], device=inputs.device, dtype=torch.long)
-        val = val.index_select(dim, index)
-        view_shape = (*inputs.shape[:dim], -1, *inputs.shape[dim + 1:])
-        new_inputs.append(val.view(view_shape))
-    return torch.cat(new_inputs, dim=dim)
+    from mcore_bridge import split_cp_inputs as split_cp_rows
+    return split_cp_rows(inputs, cu_seqlens, dim, cp_partition_mode, cp_size, cp_rank)
 
 
 def get_length_grouped_indices(lengths, batch_size, mega_batch_mult=None, generator=None):

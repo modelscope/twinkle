@@ -48,8 +48,15 @@ def _strip_precollated_metadata(item: dict) -> dict:
 def _move_packed_seq_params(packed, device):
     if packed is None:
         return None
+    # Fields sharing one tensor must keep sharing it after the move: TE's no-load-balance THD
+    # self-attention asserts cu_seqlens_q is cu_seqlens_kv, and .to(device) copies per call.
+    moved = []
     for name in ('cu_seqlens_q', 'cu_seqlens_kv', 'cu_seqlens_q_padded', 'cu_seqlens_kv_padded', 'seq_idx'):
         value = getattr(packed, name, None)
         if torch.is_tensor(value):
-            setattr(packed, name, value.to(device))
+            target = next((result for source, result in moved if source is value), None)
+            if target is None:
+                target = value.to(device)
+                moved.append((value, target))
+            setattr(packed, name, target)
     return packed
