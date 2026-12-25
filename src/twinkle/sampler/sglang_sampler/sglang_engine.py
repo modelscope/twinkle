@@ -66,6 +66,11 @@ class SGLangEngine(BaseSamplerEngine):
         requires('sglang')
         import sglang as sgl
 
+        from twinkle.hub import HubOperation
+
+        # sglang reads model_path itself and treats an unknown scheme as a remote-connector type,
+        # so a hub id has to become a local directory here, exactly as the vLLM engine does.
+        model_id = HubOperation.download_model(model_id)
         self.model_id = model_id
         self.tensor_parallel_size = tensor_parallel_size
         self._tokenizer = None
@@ -78,6 +83,11 @@ class SGLangEngine(BaseSamplerEngine):
         # Tensors of an in-flight LoRA-only sync, handed to the sampler through take_pending_lora_tensors.
         self._pending_lora_tensors: Optional[Dict[str, torch.Tensor]] = None
 
+        if engine_kwargs.get('enable_lora'):
+            # FusedMoEWithLoRA reads the base experts' quant info through get_moe_quant_info, which
+            # only the triton MoE runner implements; every other runner raises NotImplementedError
+            # while the LoRA manager wraps the experts. An explicit caller value still wins.
+            engine_kwargs.setdefault('moe_runner_backend', 'triton')
         kwargs = dict(
             model_path=model_id,
             tp_size=tensor_parallel_size,
