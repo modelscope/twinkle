@@ -10,8 +10,9 @@ Two things live here, and neither is a training script:
 The training entry point is `cookbook/rsi/rsi_grpo.py`, one level up. It is what
 starts a run; this directory is what a run needs to already exist.
 
-Set `AGENT_ENDPOINT_HOST` in `rsi_grpo.py` to a training-host address
-reachable from the sandbox. Then launch the external agent recipe:
+The solver runs through the ms-agent harness: `rsi_grpo.py` starts
+`ms-agent run` inside each sandboxed episode, and the rollout serves the requests
+it makes from the training node's policy endpoint. Launch:
 
 ```bash
 SANDBOX_TEMPLATE=twinkle-rsi-msagent \
@@ -43,10 +44,10 @@ Which episode a request belongs to is decided by its API key, minted per episode
 
 Two consequences worth knowing before the first run:
 
-* **`AGENT_ENDPOINT_HOST` is required when using an external agent.** Inside the
-  microVM `127.0.0.1` is the microVM, so the default bind is an endpoint the agent
-  cannot reach. It has to be an address of the training host that the sandbox
-  network routes to.
+* **The sandbox must be able to reach the policy endpoint.** The rollout binds it
+  on this node's address (`twinkle.utils.find_node_ip()`), and the agent inside the
+  microVM calls it. There is no separate host override; if the sandbox network
+  cannot route to that address, the harness cannot reach the policy.
 * **The endpoint is in the trainer's own process, on purpose.** Point the agent at
   a model served anywhere else and every generation is off-policy by however far
   the two copies have drifted, with nothing reporting it.
@@ -71,10 +72,10 @@ snapshot carries the filesystem but not the image config, so `ENV`/`WORKDIR` fro
 the Dockerfile are replaced by their filesystem equivalents.
 
 The template carries ms-agent itself (`pip install -e /opt/ms-agent` in the
-Dockerfile), so `RSI_AGENT_CONFIG` needs no upload and no install step at episode
-time: the command the trainer sends is `ms-agent run` against a binary already
-there. Editing `rsi_agent.yaml` is a trainer restart, not an image rebuild — the
-file is passed in per episode.
+Dockerfile). A local `RSI_AGENT_CONFIG` file is written into the episode's sandbox
+before `ms-agent run`; a config directory or hub id is passed through unchanged
+and must already be reachable from the sandbox. Editing `rsi_agent.yaml` is a
+trainer restart, not an image rebuild.
 
 `serve.sh` also starts the reaper, and that is not optional housekeeping:
 AgentENV *persists* a sandbox when it ends — a closed sandbox is a paused one,

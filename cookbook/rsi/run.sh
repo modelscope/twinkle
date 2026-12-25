@@ -1,9 +1,10 @@
 #!/bin/sh
 # Launch the agentic RSI run, straight to training:
 #   * sandboxed workspaces (one microVM per slot) from the built template;
-#   * the ms-agent harness drives twinkle's own loop and generates through the
-#     local sampler, so only the forward tunnel to the sandbox tools is needed --
-#     no policy endpoint is bound and nothing has to route back from the sandbox;
+#   * the ms-agent harness runs `ms-agent run` inside each sandboxed episode with
+#     its own loop and tools; its generations come back to a per-episode policy
+#     endpoint bound on this host, so the sandbox must be able to route to the
+#     training node's address (see cookbook/rsi/agentic/README.md);
 #   * the keyword pool is off (NUM_KEYWORDS = 0), so the challenger proposes from
 #     scratch and the run starts without first spending rollouts inventing topics;
 #   * 32 concurrent jobs throughout (envs, and the sampler's in-flight cap).
@@ -40,10 +41,10 @@ set +a
 SANDBOX_TEMPLATE="${SANDBOX_TEMPLATE:-twinkle-rsi-msagent}"
 SANDBOX_API_URL="${SANDBOX_API_URL:-http://127.0.0.1:8000}"
 
-# Fail before the model loads if the sandbox server cannot be reached: the harness
-# runs the agent's tools over the forward tunnel that backs this URL. A reachable
-# server that answers 401/403 (it wants AENV_API_KEY, set in the env file) still
-# counts as up -- only a connection failure aborts here.
+# Fail before the model loads if the sandbox server cannot be reached: episode
+# workspaces are opened through this API. A reachable server that answers 401/403
+# (it wants AENV_API_KEY, set in the env file) still counts as up -- only a
+# connection failure aborts here.
 if ! curl -sS -m 5 -o /dev/null "$SANDBOX_API_URL" 2>/dev/null; then
     echo "sandbox API unreachable at $SANDBOX_API_URL" >&2
     echo "bring up the forward tunnel first (see $ENV_FILE), e.g.:" >&2
@@ -51,7 +52,7 @@ if ! curl -sS -m 5 -o /dev/null "$SANDBOX_API_URL" 2>/dev/null; then
     exit 1
 fi
 
-echo "[run] template=$SANDBOX_TEMPLATE api=$SANDBOX_API_URL runner=harness envs=32 keywords=off"
+echo "[run] template=$SANDBOX_TEMPLATE api=$SANDBOX_API_URL agent=ms-agent envs=32 keywords=off"
 export SANDBOX_TEMPLATE SANDBOX_API_URL
-export RSI_AGENT_CONFIG=cookbook/rsi/agentic/rsi_agent.yaml RSI_AGENT_RUNNER=harness
+export RSI_AGENT_CONFIG=cookbook/rsi/agentic/rsi_agent.yaml
 exec python cookbook/rsi/rsi_grpo.py
