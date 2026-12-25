@@ -78,7 +78,8 @@ def _local_kernel_target(target: str) -> tuple[type, str | None]:
         raise ValueError(f'{target}: kernels requires an nn.Module class or an instance method. '
                          'Module functions are shared across models.')
     if method in (None, 'forward') and (cls.__module__, cls.__name__) in GATED_DELTA_NET_CLASSES:
-        raise ValueError(f'{target}: overriding GatedDeltaNet bypasses packed sequence handling. Use TransformersModel(kernels=["fla"]).')
+        raise ValueError(f'{target}: overriding GatedDeltaNet bypasses packed sequence handling. '
+                         'Use TransformersModel(kernels=["fla"]).')
     return cls, method
 
 
@@ -115,7 +116,8 @@ def resolve_kernel_mapping(mapping: dict,
                 raise ValueError(f'Expected an op and non-empty list of backend names for {target}')
             definition = get_op(op)
             if definition.installer is not None:
-                raise ValueError(f'{target}: op {op!r} uses its own installer. Use TransformersModel(kernels=["{op}"]).')
+                raise ValueError(f'{target}: op {op!r} uses its own installer. '
+                                 f'Use TransformersModel(kernels=["{op}"]).')
             from .config import DEFAULT_KERNEL_CONFIG
             if op in ('rotary', 'multimodal_rotary'):
                 raise ValueError(f'{target}: {op} replaces a module function. Use TransformersModel(kernels=["{op}"]).')

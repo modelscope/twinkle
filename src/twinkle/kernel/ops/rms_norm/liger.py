@@ -96,8 +96,8 @@ class LigerRMSNormGemma4Replacement(_LigerRMSNormBase):
 
     def forward(self, hidden_states):
         if not self.with_scale:
-            return nn.functional.rms_norm(hidden_states.float(), (hidden_states.shape[-1], ), eps=self.eps).to(
-                hidden_states.dtype)
+            return nn.functional.rms_norm(
+                hidden_states.float(), (hidden_states.shape[-1], ), eps=self.eps).to(hidden_states.dtype)
         return super().forward(hidden_states)
 
     def extra_repr(self):
