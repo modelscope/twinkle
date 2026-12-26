@@ -9,7 +9,6 @@ from __future__ import annotations
 import os
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from twinkle import get_logger
 
@@ -53,23 +52,3 @@ class NpuRMSNorm(nn.Module):
             scale = self.weight.to(target_dtype)
         out = torch_npu.npu_rms_norm(hidden_states, scale, epsilon=self._twinkle_eps())[0]
         return out.to(input_dtype) if _FORCE_FP32 else out
-
-
-def npu_gated_rms_norm_forward(self, hidden_states, gate=None):
-    """Forward replacement for Gated RMSNorm variants (e.g. Qwen3.5-MoE)."""
-    import torch_npu
-
-    input_dtype = hidden_states.dtype
-    _eps = getattr(self, 'variance_epsilon', getattr(self, 'eps', 1e-6))
-
-    if _FORCE_FP32:
-        hidden_states = hidden_states.to(torch.float32)
-        weight = self.weight.to(torch.float32)
-        gate = gate.to(torch.float32) if gate is not None else None
-    else:
-        weight = self.weight
-
-    hidden_states = torch_npu.npu_rms_norm(hidden_states, weight, epsilon=_eps)[0]
-    if gate is not None:
-        hidden_states = hidden_states * F.silu(gate)
-    return hidden_states.to(input_dtype) if _FORCE_FP32 else hidden_states
