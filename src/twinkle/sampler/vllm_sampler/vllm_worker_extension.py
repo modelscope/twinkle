@@ -90,13 +90,8 @@ class TwinkleWorkerExtension:
     def __new__(cls, *args, **kwargs):
         from twinkle.patch.vllm_lora_weights import VLLMLoraWeights
         set_death_signal()
-        VLLMLoraWeights()(None)
         vllm_config = kwargs.get('vllm_config')
-        lora_config = getattr(vllm_config, 'lora_config', None)
-        # Mixed-format vLLM workers already select the 2D wrapper for both expert layouts.
-        if lora_config is not None and not getattr(lora_config, 'enable_mixed_moe_lora_format', False):
-            from twinkle.patch.vllm_moe_loader import patch_qwen35_moe_is_3d_moe_weight_false
-            patch_qwen35_moe_is_3d_moe_weight_false()
+        VLLMLoraWeights()(None, lora_config=getattr(vllm_config, 'lora_config', None))
         config = getattr(vllm_config, 'weight_transfer_config', None)
         if getattr(config, 'backend', None) == 'twinkle_delta_ipc':
             from .delta.transfer_engine import register_twinkle_delta_weight_transfer_engine

@@ -4,6 +4,7 @@ import torch
 from dataclasses import field
 from typing import Dict, Optional
 
+from twinkle.utils import Platform
 from .base import Patch
 
 try:
@@ -56,6 +57,13 @@ def make_tensor_lora_request(*, lora_name: str, lora_int_id: int, lora_path: str
 class VLLMLoraWeights(Patch):
 
     def __call__(self, sampler, **kwargs):
+        # On Ascend, keep the legacy layout override only for non-mixed LoRA workers.
+        lora_config = kwargs.get('lora_config')
+        legacy_worker = lora_config is not None and not getattr(lora_config, 'enable_mixed_moe_lora_format', False)
+        if Platform.device_prefix() != 'npu' or legacy_worker:
+            from twinkle.patch.vllm_moe_loader import patch_qwen35_moe_is_3d_moe_weight_false
+            patch_qwen35_moe_is_3d_moe_weight_false()
+
         _sampler_ref = sampler
 
         def _get_tokenizer():
