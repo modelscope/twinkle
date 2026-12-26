@@ -127,8 +127,9 @@ def _check_template_request(body: SamplerSetTemplateRequest, args: SamplerArgs, 
     if body.adapter_name:
         raise RequestRejectedError('Shared sampler templates cannot be changed per adapter')
 
-    if body.template_cls == 'SwiftTemplate' and args.sampler_type in ('vllm', 'vllm_async'):
-        # Swift sends token IDs encoded by its own template.
+    if body.template_cls == 'SwiftTemplate' and args.sampler_type in ('vllm', 'vllm_async', 'sglang', 'sglang_async'):
+        # Swift sends token IDs encoded by its own template; the client face and Sampler.set_template
+        # are engine-agnostic, so a served sglang engine takes the same spec as a served vLLM one.
         spec = body.init_kwargs.get('template_spec')
         model = spec.get('model') if isinstance(spec, dict) else None
         if (set(body.init_kwargs) == {'template_spec'} and isinstance(model, dict)

@@ -2477,9 +2477,15 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         changes = {}
         if saved_keys:
             modules, parameters = set(), set()
-            for key, parameter in fused_expert_lora_parameters(saved_keys).items():
+            fused = fused_expert_lora_parameters(saved_keys)
+            for key, parameter in fused.items():
                 parameters.add(parameter.replace('base_model.model.', '', 1))
             for key in saved_keys:
+                # A fused expert pair is declared through target_parameters. Naming its owner module
+                # in target_modules too makes peft refuse the mount: _raise_target_parameter_target_
+                # module_collision fires when one layer is hit by both lists.
+                if key in fused:
+                    continue
                 match = re.match(r'^(?P<module>.+)\.lora(?:_embedding)?_A\.weight$', key)
                 if match:
                     modules.add(match['module'].replace('base_model.model.', '', 1))

@@ -9,7 +9,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Union
 
 from .framework import Torch
-from .network import find_free_port, is_valid_ipv6_address
+from .network import is_valid_ipv6_address
 from .utils import has_signature_parameter
 
 if TYPE_CHECKING:
@@ -668,7 +668,9 @@ def ensure_default_process_group(force: bool = False, should_bind_device_id=None
         os.environ['RANK'] = '0'
         os.environ['WORLD_SIZE'] = '1'
         os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
-        os.environ.setdefault('MASTER_PORT', str(find_free_port()))
+        from .parallel import find_free_master_port
+
+        os.environ.setdefault('MASTER_PORT', str(find_free_master_port()))
     Torch.set_device()
     backend = Platform.device_backend()
     if Platform.get_platform().ensures_socket_env():

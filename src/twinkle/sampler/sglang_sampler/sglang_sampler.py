@@ -60,6 +60,8 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
         # adapter path -> the name sglang knows it by. Registration is not idempotent, so this is what
         # keeps per-input adapters from re-registering the same adapter on every request.
         self._registered_loras: Dict[str, str] = {}
+        #: path -> the in-flight load task, so concurrent samplers wait instead of using an unloaded name.
+        self._lora_loads: Dict[str, asyncio.Task] = {}
 
         # The engine must be *constructed* on the loop that will drive it, so sglang pins its
         # tokenizer_manager handle loop to that loop (see SGLangEngine's class docstring).
@@ -239,16 +241,24 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
         """Async :meth:`_register_lora`: register an adapter on the event loop, return its ``lora_path``.
 
         Must be awaited directly inside the loop (the blocking wrapper would deadlock). Cached by path:
-        re-registering a name is an error; unnamed adapters get generated distinct names.
+        re-registering a name is an error; unnamed adapters get generated distinct names. Concurrent
+        callers for one path share the in-flight load, so none is handed a name sglang has not loaded.
         """
         if adapter_path is None:
             return None
         if adapter_path in self._registered_loras:
             return self._registered_loras[adapter_path]
-        lora_name = adapter_name or f'lora_{len(self._registered_loras)}'
-        # Reserve the entry BEFORE the awaits: concurrent registrations of distinct unnamed adapters
-        # would otherwise share one name and overwrite each other; a failed load rolls it back.
-        self._registered_loras[adapter_path] = lora_name
+        pending = self._lora_loads.get(adapter_path)
+        if pending is None:
+            # Reserve the name BEFORE the awaits: concurrent registrations of distinct unnamed adapters
+            # would otherwise share one name and overwrite each other; a failed load rolls it back.
+            lora_name = adapter_name or f'lora_{len(self._registered_loras) + len(self._lora_loads)}'
+            pending = asyncio.create_task(self._load_lora_once(adapter_path, lora_name))
+            self._lora_loads[adapter_path] = pending
+        # sglang rejects a lora_name the engine has not loaded yet, so every caller waits for the load.
+        return await asyncio.shield(pending)
+
+    async def _load_lora_once(self, adapter_path: str, lora_name: str) -> str:
         logger.info(f'Loading LoRA {lora_name!r} from {adapter_path}')
         try:
             # Offload the blocking hub download off the event loop; inside the rollback domain so a
@@ -257,8 +267,10 @@ class SGLangSampler(_EngineSampler, CheckpointEngineMixin, SGLangDeltaSamplerMix
             local_path = await asyncio.to_thread(self._normalize_adapter_for_sglang, local_path)
             await self.engine.load_lora_adapter(lora_name=lora_name, lora_path=local_path)
         except BaseException:
-            self._registered_loras.pop(adapter_path, None)
+            self._lora_loads.pop(adapter_path, None)
             raise
+        self._registered_loras[adapter_path] = lora_name
+        self._lora_loads.pop(adapter_path, None)
         return lora_name
 
     def _normalize_adapter_for_sglang(self, local_path: str) -> str:
