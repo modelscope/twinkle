@@ -4,7 +4,7 @@
 
 ## 环境要求
 
-在开始之前，请确保您的系统满足以下要求：
+以下为基础训练环境示例。使用 vLLM 推理时，请先查看第 3 步的版本组合。
 
 | 组件 | 版本要求 | 说明 |
 |------|---------|------|
@@ -15,7 +15,7 @@
 | torch_npu | 2.7.1 | 昇腾 PyTorch 适配插件 |
 
 **重要说明**：
-- torch 和 torch_npu 版本**必须完全一致**（例如都为 2.7.1）
+- 请按 torch_npu 的版本配套说明选择 PyTorch
 - 推荐使用 Python 3.11 以获得最佳兼容性
 - CANN 工具包需要约 10GB+ 磁盘空间
 
@@ -40,7 +40,7 @@ NPU 环境的安装包括昇腾驱动、CANN 工具包、PyTorch 和 torch_npu�
 - PyTorch 和 torch_npu 安装步骤
 - 版本配套说明
 
-**推荐版本配置**：
+**基础训练环境示例**
 - Python: 3.11
 - PyTorch: 2.7.1
 - torch_npu: 2.7.1
@@ -58,22 +58,11 @@ pip install -e ".[transformers,ray]"
 
 ### 3. 安装 vLLM 和 vLLM-Ascend（可选）
 
-如果需要使用 vLLMSampler 进行高效推理，可以安装 vLLM 和 vLLM-Ascend。
+使用 `vLLMSampler` 时，请按 [vLLM-Ascend 发布说明](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) 安装匹配的 vLLM 和 vLLM-Ascend。
+昇腾 910B3 上的测试使用了 vLLM 0.30.0、vLLM-Ascend 0.30.0.post2、CANN 9.2.1、PyTorch 2.10.0 和 torch_npu 2.10.0.post7。
 
-**安装步骤**：
-
-```bash
-# 第一步：安装 vLLM
-pip install vllm==0.14.0
-
-# 第二步：安装 vLLM-Ascend
-pip install vllm-ascend==0.14.0rc1
-```
-
-**注意事项**：
-- 按照上述顺序安装，忽略可能的依赖冲突提示
-- 安装前确保已激活 CANN 环境：`source /usr/local/Ascend/ascend-toolkit/set_env.sh`
-- 推荐使用的版本为 vLLM 0.14.0 和 vLLM-Ascend 0.14.0rc1
+在昇腾上启用休眠模式或使用 `twinkle_delta_hccl` 增量同步时，Twinkle 默认将 `additional_config.weight_nz_mode` 设为 `0`。
+用户显式设置的值优先。vLLM-Ascend 0.30 在唤醒或开始更新权重时会拒绝非零值。
 
 ### 4. 验证安装
 

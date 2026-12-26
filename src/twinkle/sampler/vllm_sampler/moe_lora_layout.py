@@ -8,6 +8,7 @@ from typing import Dict, Tuple
 _PACKED_EXPERT_LORA_RE = re.compile(
     r'^(?P<prefix>.+\.experts)\.(?P<index>\d+)\.(?P<projection>gate_up_proj|down_proj)\.'
     r'(?P<factor>lora_A|lora_B)\.weight$')
+_SPLIT_EXPERT_LORA_RE = re.compile(r'^.+\.experts\.\d+\.(?:gate_proj|up_proj)\.lora_[AB]\.weight$')
 _PER_EXPERT_KEY_RE = re.compile(r'^(?P<prefix>.+\.experts)\.\d+\.')
 _FUSED_EXPERT_LORA_RE = re.compile(r'^(?P<prefix>.+\.experts)(?:\.base_layer)?\.lora_(?:A|B)\.weight$')
 _PROJECTIONS = ('gate_up_proj', 'down_proj')
@@ -16,7 +17,11 @@ _FACTORS = ('lora_A', 'lora_B')
 
 def has_packed_expert_lora(tensors: Dict[str, torch.Tensor]) -> bool:
     """Whether the adapter carries per-expert packed MoE LoRA tensors."""
-    return any(_PACKED_EXPERT_LORA_RE.match(name) for name in tensors)
+    # Both layouts contain down_proj. Only packed experts have gate_up_proj.
+    projections = {match['projection'] for name in tensors if (match := _PACKED_EXPERT_LORA_RE.match(name))}
+    if projections == {'down_proj'} and not any(_SPLIT_EXPERT_LORA_RE.match(name) for name in tensors):
+        raise ValueError('MoE LoRA has only down_proj, expected gate_up_proj or split gate_proj/up_proj')
+    return 'gate_up_proj' in projections
 
 
 def has_fused_expert_lora(tensors: Dict[str, torch.Tensor]) -> bool:
