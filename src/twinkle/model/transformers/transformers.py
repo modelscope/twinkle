@@ -2883,6 +2883,15 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             is_master = Platform.is_master()
             tokenizer = self._checkpoint_processor(adapter_name) if is_master else None
             peft_config = model.peft_config[adapter_name] if is_master and is_peft else None
+            # Unify the attached classification head into the adapter's modules_to_save keys so the
+            # checkpoint matches a native-head adapter (local == remote); the sidecar is then redundant.
+            head_adapter_keys, head_module_names = self._task_head_adapter_keys(adapter_name, head_state)
+            if head_adapter_keys:
+                processed_state_dict = {**processed_state_dict, **head_adapter_keys}
+                if peft_config is not None:
+                    peft_config = copy(peft_config)
+                    existing = list(peft_config.modules_to_save or [])
+                    peft_config.modules_to_save = existing + [n for n in head_module_names if n not in existing]
 
             # Optimizer/scheduler/scaler/rng state goes through the strategy's save protocol (collectives),
             # so it stays synchronous; async only offloads the staged weight/tokenizer/trainer-state I/O.
@@ -2927,7 +2936,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                             f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
                             f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
                 tokenizer.save_pretrained(checkpoint_dir)
-                write_task_head_checkpoint(checkpoint_dir, head_state)
+                if not head_adapter_keys:
+                    write_task_head_checkpoint(checkpoint_dir, head_state)
                 stage_checkpoint_args(output_dir, lease)
                 for write in deferred:
                     write()
@@ -3104,7 +3114,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             state_dict = _read_hf_state_dict(checkpoint_dir)
             state_dict = convert_checkpoint_keys_to_runtime(model, state_dict)
             self.strategy.load_full_state_dict(self.model, state_dict)
-        self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+        # A native-head model leaves the unified keys to peft (already loaded).
+        self._load_task_head(checkpoint_dir, adapter_name)
 
         if load_optimizer:
             self._load_optimizer(checkpoint_dir, adapter_name=adapter_name)
@@ -3428,9 +3439,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if attach_head:
             self._add_task_head(adapter_name, task or 'decision', task_head_loader, num_labels)
             if isinstance(config_or_dir, str):
-                # A checkpoint directory may carry the trained head beside its LoRA weights: restore
-                # it now, so adding the adapter from a directory is complete without a second load.
-                self._load_task_head_checkpoint(config_or_dir, adapter_name)
+                # A checkpoint directory may carry the trained head: restore it now, so adding the
+                # adapter from a directory is complete without a second load.
+                self._load_task_head(config_or_dir, adapter_name)
         # peft's mark-only-adapters sweep froze a head attached before the wrap; re-activation rules
         # live on the task's spec (a no-op for models without that task's component).
         get_task_spec_obj(task or 'decision').reactivate(self.model)

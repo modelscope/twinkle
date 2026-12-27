@@ -38,7 +38,8 @@ def test_multi_lora_checkpoint_writes_one_snapshot_even_after_slot_reuse(tmp_pat
     pending = []
     monkeypatch.setattr(model, 'submit_async_write', pending.append)
     writes = Mock(wraps=save_file)
-    monkeypatch.setattr('safetensors.torch.save_file', writes)
+    # transformers.py imports save_file directly, so patch its bound name (not safetensors.torch).
+    monkeypatch.setattr('twinkle.model.transformers.transformers.save_file', writes)
     with torch.no_grad():
         for name, param in model.model.named_parameters():
             if '.lora_' in name:
@@ -58,9 +59,18 @@ def test_multi_lora_checkpoint_writes_one_snapshot_even_after_slot_reuse(tmp_pat
         pending.pop()()
 
     writes.assert_called_once()
-    torch.testing.assert_close(load_file(checkpoint_dir / 'task_head.safetensors'), before_head)
+    # Unified format: the head rides the adapter's modules_to_save keys (no separate sidecar).
+    assert not (checkpoint_dir / 'task_head.safetensors').exists()
     weights = load_file(checkpoint_dir / 'adapter_model.safetensors')
-    assert weights and all(torch.all(tensor == 3.) for tensor in weights.values())
+    head_keys = {k for k in weights if 'score' in k or 'classifier' in k}
+    assert head_keys, 'the trained head must ride the adapter modules_to_save keys'
+    for key, tensor in before_head.items():
+        leaf = key[len('task_head.classifier.'):]
+        disk_key = f'base_model.model.score.{leaf}'
+        assert disk_key in weights
+        torch.testing.assert_close(weights[disk_key], tensor[:weights[disk_key].shape[0]])
+    lora_weights = {k: v for k, v in weights.items() if k not in head_keys}
+    assert lora_weights and all(torch.all(tensor == 3.) for tensor in lora_weights.values())
     assert (checkpoint_dir / 'adapter_config.json').is_file()
 
 

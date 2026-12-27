@@ -24,9 +24,9 @@ from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger, seed_from_env
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
-from ..base import ModelLoaderProtocol
+from ..base import ModelLoaderProtocol, accept_head_modules_to_save, split_head_adapter_key
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
-from ..tasks import get_task_spec_obj
+from ..tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj
 from .megatron import MegatronModel, MegatronOptimizerGroup
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
@@ -557,16 +557,28 @@ class MultiLoraMegatronModel(MegatronModel):
 
         with lease, self.multi_adapter.save_context(adapter_name) as real_adapter_name:
             save_format = kwargs.pop('save_format', 'hf')  # 'hf' or 'megatron'
+            # Capture the slot head while the tenant owns it: in hf format the head rides the adapter's
+            # modules_to_save keys (SeqClsHead under the native name, decision/custom under scoring_head;
+            # unified local == remote). Head-less tasks and the megatron dist-checkpoint format keep the sidecar.
+            head_state = self._task_head_state(adapter_name)
+            head_adapter_keys, head_module_names = self._task_head_adapter_keys(adapter_name, head_state)
             # Use partial to bind adapter_name to save_lora_converter
             lora_converter = partial(self.multi_adapter.save_lora_converter, adapter_name=real_adapter_name)
             # Mask non-target LoraParallelLinear modules so the bridge skips them,
             # avoiding Megatron-vs-HF key format mismatch in save_lora_converter.
             with self.multi_adapter.hf_lora_key_context(real_adapter_name):
                 if save_format == 'hf':
-                    self._save_hf_format(checkpoint_dir, real_adapter_name, lease, lora_converter=lora_converter)
+                    self._save_hf_format(
+                        checkpoint_dir,
+                        real_adapter_name,
+                        lease,
+                        lora_converter=lora_converter,
+                        head_adapter_keys=head_adapter_keys,
+                        head_module_names=head_module_names)
                 else:
                     self._save_megatron_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
-            self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+            if save_format != 'hf' or not head_adapter_keys:
+                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
 
             self._save_tokenizer(checkpoint_dir, adapter_name=adapter_name)
             if save_optimizer:
@@ -606,6 +618,14 @@ class MultiLoraMegatronModel(MegatronModel):
         else:
             checkpoint_dir = os.path.join(output_dir, name)
         bridge = self.strategy.bridge
+        # Unified head keys ride the task-head slot, not the LoRA base: drop them at the converter
+        # boundary (the bridge would not match them against any tenant module) and restore them
+        # into the bound slot after the bridge load. Unrecognized modules_to_save keys fail loudly.
+        def _converter(name, parameter, **converter_kwargs):
+            if split_head_adapter_key(name, ALL_HEAD_MODULE_NAMES) is not None:
+                return None
+            return self.multi_adapter.load_lora_converter(name, parameter, **converter_kwargs)
+
         with (
                 self.multi_adapter.save_context(adapter_name) as real_adapter_name,
                 self.multi_adapter.hf_lora_key_context(real_adapter_name),
@@ -617,8 +637,8 @@ class MultiLoraMegatronModel(MegatronModel):
                 checkpoint_dir,
                 peft_format=True,
                 adapter_name=real_adapter_name,
-                converter=self.multi_adapter.load_lora_converter)
-        self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+                converter=_converter)
+        self._load_task_head(checkpoint_dir, adapter_name)
 
         optimizer_config = self.optimizer_group.get(adapter_name)
         if optimizer_config is not None and optimizer_config.optimizer is not None:
@@ -701,7 +721,9 @@ class MultiLoraMegatronModel(MegatronModel):
             raise ValueError('config_or_dir must be a LoraConfig instance')
         config_or_dir = deepcopy(config_or_dir)
         if config_or_dir.modules_to_save:
-            raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
+            # A classification/scoring head named in modules_to_save rides the tenant's task-head slot;
+            # the shared check strips it (or refuses anything else).
+            accept_head_modules_to_save(config_or_dir, kwargs.get('task') or self._default_head_task)
         self.multi_adapter.validate_tenant_target_modules(config_or_dir.target_modules,
                                                           getattr(config_or_dir, 'target_parameters', None))
         # Limit the max peft version in pyproject.toml, in case any newer version opens some untested module grad.

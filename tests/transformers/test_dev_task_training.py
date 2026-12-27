@@ -123,10 +123,13 @@ def test_head_lora_tenants_and_cold_optimizer_resume(tmp_path, monkeypatch, task
     saved = model.save('trained', output_dir=str(tmp_path), adapter_name='a',
                        save_optimizer=True, consumed_train_samples=4 * len(batch))
     if task != 'embedding':
-        # The bound task-head slot is the trainable readout (a full-param SeqClsHead saved in
-        # task_head.safetensors); the model's native score head is bypassed, so its LoRA stays at init.
-        head = load_file(saved + '/task_head.safetensors')
-        assert head and any(torch.count_nonzero(v) for k, v in head.items() if 'classifier' in k)
+        # The bound task-head slot is the trainable readout, saved as the adapter's modules_to_save
+        # head keys (unified format, no sidecar); the model's native score head is bypassed.
+        import os
+        assert not os.path.exists(saved + '/task_head.safetensors')
+        adapter = load_file(saved + '/adapter_model.safetensors')
+        head = {k: v for k, v in adapter.items() if 'score' in k or 'classifier' in k}
+        assert head and any(torch.count_nonzero(v) for v in head.values())
     step(model, 'a')
     step(model, 'a')
     continued = read(model, 'a')

@@ -28,9 +28,11 @@ class SeqClsHead(nn.Module):
     keep_fp32 = False
     encoder_backbone = False
 
-    def __init__(self, hidden_size: int, num_labels: int, squeeze_single: bool = False):
+    def __init__(self, hidden_size: int, num_labels: int, squeeze_single: bool = False, bias: bool = True):
         super().__init__()
-        self.classifier = nn.Linear(hidden_size, num_labels)
+        # ``bias`` mirrors the family's native classification head (e.g. Qwen3_5 score has bias=False)
+        # so an attached-head checkpoint is key- and shape-identical to the native modules_to_save one.
+        self.classifier = nn.Linear(hidden_size, num_labels, bias=bias)
         self.num_labels = num_labels
         self.squeeze_single = squeeze_single
 

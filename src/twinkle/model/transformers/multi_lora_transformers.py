@@ -17,9 +17,9 @@ from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger
-from ..base import ModelLoaderProtocol
+from ..base import ModelLoaderProtocol, accept_head_modules_to_save, split_head_adapter_key
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
-from ..tasks import get_task_spec_obj
+from ..tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj
 from .transformers import CHECKPOINT_ADAPTER_NAME, OptimizerGroup, TransformersModel, _default_adapter_name
 
 logger = get_logger()
@@ -342,7 +342,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             raise ValueError(f'MultiLoraTransformersModel only supports LoRA adapters, got {adapter_mode!r}.')
         config = self._copy_lora_config(config_or_dir)
         if config.modules_to_save:
-            raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
+            # A classification/scoring head named in modules_to_save rides the tenant's task-head slot;
+            # the shared check strips it (or refuses anything else).
+            accept_head_modules_to_save(config, kwargs.get('task') or self._default_head_task)
         # Same order as TransformersModel._patch_adapter: a multimodal ``all-linear`` narrows before
         # prepare_adapter_config (in _register_adapter) can replace the sentinel with a name list.
         unwrapped_model = self.strategy.unwrap_model(self.model)
@@ -507,11 +509,24 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             else:
                 checkpoint_dir = os.path.join(output_dir, name)
             model = self.strategy.unwrap_model(self.model)
+            restored = False
             if isinstance(model, PeftModel):
                 # Load to CPU to avoid safetensors device issues in Ray environment
                 adapter_weights = load_peft_weights(checkpoint_dir, device='cpu')
+                # A native-head seq_cls/reranker/decision adapter stores its head under PEFT
+                # modules_to_save keys; this host keeps the head in a task-head slot. The head keys
+                # must leave the LoRA state before set_state_dict (it would drop them silently); the
+                # shared restore then writes them into the bound slot. An unrecognized modules_to_save
+                # key fails loudly instead of being silently dropped.
+                lifted = {}
+                for key in list(adapter_weights):
+                    split = split_head_adapter_key(key, ALL_HEAD_MODULE_NAMES)
+                    if split is not None:
+                        lifted[split[1]] = adapter_weights.pop(key)
                 self.multi_adapter.set_state_dict(adapter_name, adapter_weights)
-            self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+                restored = self._restore_head_adapter_keys(lifted, adapter_name)
+            if not restored:
+                self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
 
             if load_optimizer:
                 self._restore_training_state(checkpoint_dir, adapter_name=adapter_name)

@@ -37,6 +37,11 @@ Besides the arguments shared with the base class, this class provides a few extr
 - target_modules: the modules LoRA applies to, `'all-linear'` by default
 - task / task_head_loader / num_labels: task head configuration; the slots are pre-allocated before the DDP/FSDP wrap
 
+`modules_to_save` on `add_adapter_to_model` is accepted only for classification/scoring head names
+(`score`/`classifier`/`output_layer`, `task_head`/`scoring_head`), the same as the transformers version;
+any other name is refused. The unified head checkpoint format (head as `modules_to_save` keys in
+`adapter_model.safetensors`) is described in [MultiLoraTransformersModel](MultiLoraTransformersModel.md).
+
 The reason max_loras and max_r exist is that twinkle's multi-LoRA design adds up to `max_loras` LoRAs before the DDP wrap, which prevents LoRAs added later from escaping DDP management.
 For this reason, the user's r must be less than or equal to the max_r setting, and during actual training only part of the LoRA ranks take part in the computation.
 

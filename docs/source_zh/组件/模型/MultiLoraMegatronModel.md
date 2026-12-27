@@ -37,6 +37,10 @@ class MultiLoraMegatronModel:
 - target_modules: LoRA 作用的模块，默认 `'all-linear'`
 - task / task_head_loader / num_labels: 任务头配置，槽位在 DDP/FSDP wrap 之前预分配
 
+`add_adapter_to_model` 的 `modules_to_save` 仅接受分类/打分头名（`score`/`classifier`/`output_layer`、
+`task_head`/`scoring_head`），与 transformers 版一致，其它名一律拒绝。统一头 checkpoint 格式
+（头以 `modules_to_save` 键进 `adapter_model.safetensors`）见 [MultiLoraTransformersModel](MultiLoraTransformersModel.md)。
+
 之所以存在 max_loras 和 max_r 参数，是因为 twinkle 的多 lora 技术方案是在 DDP wrap 之前增加 lora 到 `max_loras` 个，防止后添加的 lora 无法接受 DDP 的管理。
 正因如此，用户的 r 必须要小于等于 max_r 的配置，在实际训练时仅会使用 lora 的部分 rank 参与计算。
 

@@ -1819,10 +1819,21 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
                 self._unmerge_lora_adapters()
             else:
+                # Unify the attached head into the adapter's modules_to_save keys (local == remote):
+                # SeqClsHead under the native head name, decision/custom under scoring_head; a head-less
+                # task ({} keys) falls back to the sidecar below.
+                head_state = self._task_head_state(adapter_name) if is_lora else {}
+                head_adapter_keys, head_module_names = self._task_head_adapter_keys(adapter_name, head_state)
                 self._save_hf_format(
-                    checkpoint_dir, optimizer_config.adapter_name, lease, max_shard_size=max_shard_size)
+                    checkpoint_dir,
+                    optimizer_config.adapter_name,
+                    lease,
+                    max_shard_size=max_shard_size,
+                    head_adapter_keys=head_adapter_keys,
+                    head_module_names=head_module_names)
                 lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
-                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                if not head_adapter_keys:
+                    self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
 
             # Optionally save mcore optimizer state (for training resumption).
             async_request = None
@@ -1932,7 +1943,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 checkpoint_dir,
                 peft_format=(adapter_name != _default_adapter_name),
             )
-            self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+            # A native-head model leaves the unified keys to the bridge (already loaded).
+            self._load_task_head(checkpoint_dir, adapter_name)
             optimizer_config = self.optimizer_group.get(adapter_name)
             if optimizer_config is not None and optimizer_config.optimizer is not None:
                 self._refresh_optimizer_weights(optimizer_config.optimizer)
@@ -2403,7 +2415,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         adapter_name: str,
                         lease: WriteLease,
                         lora_converter=None,
-                        max_shard_size: str = '5GB'):
+                        max_shard_size: str = '5GB',
+                        head_adapter_keys=None,
+                        head_module_names=()):
         """Save in HuggingFace format using bridge adapter.
 
         For distributed training:
@@ -2444,13 +2458,45 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             save_kwargs['save_missing_weights'] = True
         saved_keys = save_weights(model, output_dir, **save_kwargs)
 
+        # The attached head lives on the last PP stage while the adapter writer is global rank 0:
+        # gather every rank's head keys (empty off the head stage) so rank 0 can unify them into
+        # adapter_model.safetensors as modules_to_save keys -- the same on-disk form a native-head
+        # adapter stores (base.py split_head_adapter_key is the load-side inverse).
+        if is_peft_format:
+            local = (head_adapter_keys or {}, list(head_module_names or ()))
+            if dist.is_initialized():
+                gathered = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, local)
+            else:
+                gathered = [local]
+            head_adapter_keys, head_module_names = {}, []
+            for keys, names in gathered:
+                head_adapter_keys.update(keys)
+                for name in names:
+                    if name not in head_module_names:
+                        head_module_names.append(name)
+
         def _write_configs() -> None:
             self._export_hf_config().save_pretrained(output_dir)
             # Only write adapter_config for a real PEFT adapter: merge_lora saves merged weights with
             # adapter_name='' while still PeftModel-wrapped; peft_config[''] would raise KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                self._adapter_config_for_save(model[0].peft_config[adapter_name],
-                                              saved_keys).save_pretrained(output_dir)
+                config = self._adapter_config_for_save(model[0].peft_config[adapter_name], saved_keys)
+                if head_adapter_keys:
+                    from dataclasses import replace
+                    from safetensors.torch import load_file, save_file
+                    existing = list(config.modules_to_save or [])
+                    config = replace(
+                        config, modules_to_save=existing + [n for n in head_module_names if n not in existing])
+                    adapter_path = os.path.join(output_dir, 'adapter_model.safetensors')
+                    state = load_file(adapter_path)
+                    overlap = set(state) & set(head_adapter_keys)
+                    if overlap:
+                        raise ValueError(f'head keys {sorted(overlap)} already written by the bridge; the attached '
+                                         'head and a native modules_to_save head cannot both ride one adapter.')
+                    state.update({k: v.contiguous() for k, v in head_adapter_keys.items()})
+                    save_file(state, adapter_path)
+                config.save_pretrained(output_dir)
 
         # Rank 0 alone writes the configs (avoid concurrent writers); its failure goes to the lease's seal,
         # which raises it on every rank.

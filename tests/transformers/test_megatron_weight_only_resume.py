@@ -94,6 +94,7 @@ def test_multi_lora_load_uses_the_same_target_modules_as_save(tmp_path, monkeypa
                              config=SimpleNamespace(task_type='causal_lm'))
     wrapper = SimpleNamespace(model=[model], strategy=SimpleNamespace(unwrap_model=lambda layers: layers, bridge=bridge),
                               optimizer_group={}, multi_adapter=adapters, _tenant_grads={},
+                              _load_task_head_from_adapter=lambda *args: False,
                               _load_task_head_checkpoint=lambda *args: None)
 
     original_proj = model['linear_proj'].weight.detach().clone()
