@@ -18,6 +18,7 @@ from twinkle.data_format.sampling import SampledSequence, SampleResponse, Sampli
 from twinkle.infra import remote_class, remote_function
 from twinkle.protocol.types.sampler import SampleResponseModel
 from twinkle.template.base import Template
+from twinkle.template.contract.types import MaxLengthError
 from twinkle.utils import get_logger
 from twinkle.utils.probe import append_probe
 from twinkle_agentic.envs.base import NoSlot
@@ -572,6 +573,8 @@ class _AgentProgramMixin:
             seq = self._generate(ep, ledger, params)
         except APIGenerationError as error:
             raise EpisodeError(f'episode {ep.episode_id!r}: generation failed: {error}') from error
+        except MaxLengthError:
+            return self._end_agent_truncated(ep, request)
         ledger.record(seq)
         if ledger is not ep.ledger:
             ep.ledger = ledger
@@ -636,6 +639,8 @@ class _AgentProgramMixin:
             seq = self._generate(ep, ledger, params)
         except APIGenerationError as error:
             raise EpisodeError(f'episode {ep.episode_id!r}: generation failed: {error}') from error
+        except MaxLengthError:
+            return self._end_agent_truncated(ep, request)
         ledger.record_continuation(seq)
         ep.stop_reason = seq.stop_reason
         if seq.stop_reason in ('abort', 'error'):
@@ -1049,6 +1054,9 @@ class MultiTurnRollout(_AgentProgramMixin):
                 CheckContext(
                     workspace=workspace, final_answer=_final_answer(traj), env=self.env, episode_id=ep.episode_id))
             check_score = float(report.score)
+            # Keep the per-check breakdown (n_passed/n_total + failed-item descriptions) for eval
+            # evidence; only the aggregate score feeds rewards.check.
+            traj['check_report'] = report.to_dict()
         env_reward: Optional[float] = None
         if self.env is not None and ep.env_open:
             env_reward = self.env.close(ep.episode_id)
@@ -1260,15 +1268,18 @@ class MultiTurnRollout(_AgentProgramMixin):
         ledger = ep.ledger
         ep.spent += 1
 
-        # The turn's budget must fit under max_length: with turns banked, end truncated;
-        # on the first turn cap the budget, and no room at all means no sample to make.
+        # The turn's budget must fit under max_length: cap it to the room left and let the model
+        # attempt the turn. Truncation is judged by the actual stop_reason below, not pre-emptively:
+        # a turn reached after a banked turn ended naturally (stop), so capping lets it finish rather
+        # than flagging a complete reply truncated. No room at all ends the episode (truncated once
+        # turns are banked; on the first turn it means the prompt leaves no sample to make).
         params = ep.params
         if ledger.unfit(params):
-            if ledger.turns:
-                ep.truncated = True
-                return self._finish_tool_episode(ep)
             params = ledger.capped_turn_params(params)
             if params is None:
+                if ledger.turns:
+                    ep.truncated = True
+                    return self._finish_tool_episode(ep)
                 raise EpisodeError(f'episode {ep.episode_id!r}: the prompt leaves no room for a generated token.')
 
         try:
@@ -1278,6 +1289,15 @@ class MultiTurnRollout(_AgentProgramMixin):
                 raise EpisodeError(f'episode {ep.episode_id!r}: the first generation failed: {error}') from error
             ep.stop_reason = STOP_GENERATION_ERROR
             ep.error = str(error)
+            ep.truncated = True
+            return self._finish_tool_episode(ep)
+        except MaxLengthError:
+            # The endpoint's reply re-tokenizes past max_length (the turn cap bounds the request,
+            # not the served output): a banked turn ends truncated on what is already recorded;
+            # the first turn has no prior output to keep.
+            if not ledger.turns:
+                raise EpisodeError(f'episode {ep.episode_id!r}: the first completion exceeds max_length')
+            ep.stop_reason = STOP_LENGTH
             ep.truncated = True
             return self._finish_tool_episode(ep)
 

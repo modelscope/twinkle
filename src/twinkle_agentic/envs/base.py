@@ -186,6 +186,18 @@ def _exported(source: str, interpreter: str, env: Dict[str, str]) -> str:
     return ''.join(f'export {name}={shlex.quote(value)}\n' for name, value in env.items()) + source
 
 
+def _path_launcher(resolved: str, interpreter: str) -> str:
+    """Source that executes a resolved script file as the episode's check, propagating its exit code.
+
+    Python runs the file as ``__main__`` via runpy (its ``sys.exit`` becomes the launcher's exit); shell
+    runs it in a bash subshell. The file itself stays where it lives -- this launcher is what rides the
+    normal script path, so cwd and the session env apply exactly as for inline source.
+    """
+    if interpreter == 'python':
+        return f'import runpy\nrunpy.run_path({resolved!r}, run_name="__main__")\n'
+    return f'bash {shlex.quote(resolved)}\n'
+
+
 class Env(ABC):
     """Base class for RL execution environments: one component serving many episodes.
 
@@ -240,6 +252,15 @@ class Env(ABC):
                     timeout: Optional[float],
                     cap_memory: bool = True) -> Tuple[int, str]:
         raise NotImplementedError(f'{type(self).__name__} cannot run scripts; act through its tools instead.')
+
+    def _resolve_script_path(self, state: Any, code_path: str) -> str:
+        """Resolve a referenced check script on this env's filesystem and return its absolute path.
+
+        Raises ``ValueError`` when the path resolves inside the episode workspace (the model can write
+        there, so a script it could edit must not grade it) and ``FileNotFoundError`` when it is missing
+        or unreadable -- a referenced check never silently passes.
+        """
+        raise NotImplementedError(f'{type(self).__name__} cannot resolve script files; act through its tools instead.')
 
     def _close(self, state: Any) -> None:
         pass
@@ -354,7 +375,8 @@ class Env(ABC):
                    source: str,
                    interpreter: str = 'python',
                    timeout: Optional[float] = None,
-                   cap_memory: bool = True) -> Tuple[int, str]:
+                   cap_memory: bool = True,
+                   code_path: str = '') -> Tuple[int, str]:
         """Run a whole script in the episode's session; returns ``(exit_code, output)``.
 
         The verifier/agent-program path (vs. :meth:`step` for the model); both land in the same
@@ -362,12 +384,17 @@ class Env(ABC):
 
         Args:
             episode_id: the session.
-            source: the script, not a path.
+            source: the script, not a path; ignored when ``code_path`` is given.
             interpreter: ``'python'`` or ``'shell'``.
             timeout: seconds; ``None`` means the environment's own default.
             cap_memory: apply the per-call address-space cap; agent programs pass ``False``
                 because real third-party runtimes need more address space and are contained by
                 the harness timeout instead.
+            code_path: run this script FILE from the env filesystem (e.g. a grader preinstalled in
+                the image) instead of ``source``. The path is resolved and validated in the episode's
+                env (:meth:`_resolve_script_path`); the file is never copied into the workspace, only
+                a tiny launcher rides the normal script path, so cwd, the session env and the
+                exit/output contract match inline ``source`` exactly.
 
         Returns:
             ``(exit_code, output)``; output is stdout followed by stderr. A non-zero exit code
@@ -376,6 +403,8 @@ class Env(ABC):
             own language (so a python script cannot then start with a ``from __future__`` import).
         """
         session = self._session(episode_id)
+        if code_path:
+            source = _path_launcher(self._resolve_script_path(session.state, code_path), interpreter)
         session.script_inflight = True
         try:
             return self._run_script(session.state, _exported(source, interpreter, session.env), interpreter, timeout,

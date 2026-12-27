@@ -353,10 +353,12 @@ def _register_twinkle_sampler_routes(app: FastAPI, self_fn: Callable[[], Sampler
             return SamplingTaskResult.from_samples(
                 types.SampleResponseModelList(samples=samples).model_dump(), responses)
 
+        prompt_lengths = [len(getattr(entry, 'input_ids', None) or ()) for entry in body.inputs]
         return await self.submit_concurrent_and_peek(
             _task,
             token=token,
-            input_tokens=sum(len(getattr(entry, 'input_ids', None) or ()) for entry in body.inputs),
+            input_tokens=sum(prompt_lengths),
+            max_seq_tokens=max(prompt_lengths, default=0),
             task_type='sample',
             execution_scope=request_execution_scope(request),
             training_id=training_id,
