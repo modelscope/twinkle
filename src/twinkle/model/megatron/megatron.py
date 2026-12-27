@@ -10,6 +10,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from contextlib import contextmanager
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from peft import LoraConfig, PeftConfig, PeftModel, get_peft_model
@@ -2555,8 +2556,13 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         model = self.strategy.unwrap_model(self.model)
         original_target_modules: Union[str, List[str]] = []
         original_modules_to_save: List[str] = []
+        loaded_config = None
         if isinstance(config_or_dir, str):
             config_or_dir = HubOperation.download_model(config_or_dir)
+            # A saved adapter records the caller's target spec (e.g. 'all-linear') or an expansion
+            # from another chunk; re-expand it per chunk below instead of letting PEFT match it blind
+            # (a directory holding 'all-linear' would otherwise wrap ModelMeta-excluded modules).
+            loaded_config = PeftConfig.from_pretrained(config_or_dir)
         else:
             if isinstance(config_or_dir, dict):
                 config_or_dir = LoraConfig(**config_or_dir)
@@ -2570,9 +2576,27 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         _models = []
         for _model in model:
-            if isinstance(config_or_dir, str):
-                _model = PeftModel.from_pretrained(
-                    _model, config_or_dir, adapter_name=adapter_name, is_trainable=kwargs.get('is_trainable', True))
+            if loaded_config is not None:
+                config = deepcopy(loaded_config)
+                requested_target_modules = getattr(config, 'target_modules', None) or []
+                config._requested_target_modules = requested_target_modules
+                if requested_target_modules:
+                    config.target_modules = self.get_target_modules(
+                        _model,
+                        requested_target_modules,
+                        freeze_llm=freeze_llm,
+                        freeze_vit=freeze_vit,
+                        freeze_aligner=freeze_aligner)
+                modules_to_save = getattr(config, 'modules_to_save', None)
+                if modules_to_save:
+                    config.modules_to_save = self.get_modules_to_save(_model, list(modules_to_save))
+                with peft_config_snapshot(getattr(_model, 'config', None)):
+                    _model = PeftModel.from_pretrained(
+                        _model,
+                        config_or_dir,
+                        adapter_name=adapter_name,
+                        is_trainable=kwargs.get('is_trainable', True),
+                        config=config)
                 config = _model.peft_config
             else:
                 config = config_or_dir
@@ -2935,7 +2959,29 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 if role is not None and not frozen[role]:
                     kept.append(name)
             expanded = kept
+
+        # Model family exclusions / extras come from the bridge's ModelMeta: `all-linear` must not wrap
+        # excluded subtrees (e.g. GLM-5.4 loop gates and indexer), while extra suffix targets are added
+        # after the tower filter, which keeps only tower-prefixed names. Explicit names stay verbatim.
+        meta = MegatronModel._model_meta(model)
+        if meta is not None:
+            excludes = tuple(getattr(meta, 'lora_exclude_modules', ()) or ())
+            if excludes:
+                expanded = [name for name in expanded if not any(key in name for key in excludes)]
+            if 'all-linear' in target_modules:
+                expanded += [name for name in (getattr(meta, 'lora_extra_modules', ()) or ()) if name not in expanded]
         return list(set(explicit + expanded))
+
+    @staticmethod
+    def _model_meta(model: 'torch.nn.Module'):
+        """The mcore-bridge ``ModelMeta`` of a Megatron model chunk, or None for other backends."""
+        core = model
+        while hasattr(core, 'module'):  # unwrap DDP / Float16Module down to the mcore model
+            core = core.module
+        meta = getattr(core, 'model_meta', None)
+        if meta is None:
+            meta = getattr(getattr(core, 'config', None), 'model_meta', None)
+        return meta
 
     @staticmethod
     def get_modules_to_save(model: 'torch.nn.Module', modules_to_save: List[str]) -> List[str]:
