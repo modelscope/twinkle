@@ -238,8 +238,8 @@ def test_qwen35_shared_prefix_with_gdn_and_checkpointing(monkeypatch):
     torch.manual_seed(4)
     model = qwen.Qwen3_5ForCausalLM(config).train()
     mixer = model.model.layers[0].linear_attn
-    monkeypatch.setattr(mixer, 'causal_conv1d_fn', None)
-    monkeypatch.setattr(mixer, 'chunk_gated_delta_rule', qwen.torch_chunk_gated_delta_rule)
+    monkeypatch.setattr(mixer, 'causal_conv1d_fn', None, raising=False)
+    monkeypatch.setattr(mixer, 'chunk_gated_delta_rule', qwen.torch_chunk_gated_delta_rule, raising=False)
     GatedDeltaNetPaddingFreePatch()(model)
     assert supports_shared_gdn(model)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
