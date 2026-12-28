@@ -6,7 +6,7 @@ import torch
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol, Tuple, Type, Union
 
 from twinkle import Platform, remote_function, torch_util
 from twinkle.data_format import InputFeature, ModelOutput
@@ -604,11 +604,11 @@ class TrainableModel(ABC):
         torch_util.empty_cache()
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
-    def release_ipc_row(self, row_key: str) -> None:
-        """Release one exported CUDA IPC row after the receiver has mapped its handle."""
-        from twinkle.utils.ipc import release_cuda_ipc_row
+    def release_ipc_rows(self, row_keys: List[str]) -> None:
+        """Release exported CUDA IPC rows after the receiver has mapped their handles."""
+        from twinkle.utils.ipc import release_cuda_ipc_rows
 
-        release_cuda_ipc_row(row_key)
+        release_cuda_ipc_rows(row_keys)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def memory_stats(self, *, synchronize: bool = False) -> dict[str, int]:

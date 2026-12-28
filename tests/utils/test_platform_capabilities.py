@@ -255,7 +255,7 @@ def test_ipc_logits_gate_and_handle_validation(monkeypatch):
         ipc.CudaIpcRef((None, ()), 'uuid').rebuild()
 
 
-def test_cuda_ipc_rebuild_releases_exported_row(monkeypatch):
+def test_cuda_ipc_rebuild_and_batch_release(monkeypatch):
     import torch
 
     from twinkle.checkpoint_engine import ipc_handle
@@ -264,15 +264,21 @@ def test_cuda_ipc_rebuild_releases_exported_row(monkeypatch):
     released = []
 
     class _Owner:
-        release_ipc_row = SimpleNamespace(remote=released.append)
+        release_ipc_rows = SimpleNamespace(remote=released.append)
 
     monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
     monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda index: SimpleNamespace(uuid='gpu-uuid'))
     monkeypatch.setattr(ipc_handle, 'rebuild_ipc', lambda handle, target: torch.ones(2, 3))
-    ref = ipc.CudaIpcRef((lambda *args: None, [None] * 6 + [0]), 'gpu-uuid', row_key='row-0', owner=_Owner())
-    tensor = ref.rebuild()
-    assert tensor.shape == (2, 3)
-    assert released == ['row-0']
+    owner = _Owner()
+    refs = [
+        ipc.CudaIpcRef((lambda *args: None, [None] * 6 + [0]), 'gpu-uuid', row_key=f'row-{i}', owner=owner)
+        for i in range(2)
+    ]
+    for ref in refs:
+        assert ref.rebuild().shape == (2, 3)
+    assert released == []
+    ipc.release_cuda_ipc_refs(refs)
+    assert released == [['row-0', 'row-1']]
 
 
 def test_hccl_socket_env_scope_restores_an_existing_layout(monkeypatch):

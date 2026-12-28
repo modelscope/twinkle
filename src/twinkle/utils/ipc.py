@@ -36,6 +36,27 @@ def release_cuda_ipc_rows(row_keys: Optional[List[str]] = None) -> None:
             _PUBLISHED_ROWS.pop(row_key, None)
 
 
+def release_cuda_ipc_refs(refs: List['CudaIpcRef']) -> None:
+    """Release a batch of exported rows, grouping remote releases by owning actor."""
+    local_keys: List[str] = []
+    by_owner: Dict[Any, List[str]] = {}
+    for ref in refs:
+        if ref.row_key is None:
+            continue
+        if ref.owner is None:
+            local_keys.append(ref.row_key)
+        else:
+            by_owner.setdefault(ref.owner, []).append(ref.row_key)
+    if local_keys:
+        release_cuda_ipc_rows(local_keys)
+    for owner, row_keys in by_owner.items():
+        try:
+            owner.release_ipc_rows.remote(row_keys)
+        except Exception:
+            # The owning actor is already gone, so its rows cannot leak anymore.
+            pass
+
+
 def cuda_ipc_supported() -> bool:
     """Whether this process may publish CUDA tensors through CUDA IPC."""
     from twinkle import Platform
@@ -79,21 +100,11 @@ class CudaIpcRef:
         if target is None:
             raise RuntimeError(f'CUDA IPC tensor lives on device {self.device_uuid}, which this worker '
                                'cannot see; teacher and student ranks must share the same GPU.')
-        tensor = rebuild_ipc(self.handle, target)
-        if self.row_key is not None:
-            if self.owner is not None:
-                release = self.owner.release_ipc_row.remote(self.row_key)
-                if type(release).__module__ == 'ray' and type(release).__name__ == 'ObjectRef':
-                    import ray
-
-                    ray.get(release)
-            else:
-                release_cuda_ipc_row(self.row_key)
-        return tensor
+        return rebuild_ipc(self.handle, target)
 
 
 def export_cuda_ipc_rows(rows: List[Any]) -> List[CudaIpcRef]:
-    """Export CUDA rows through device IPC and keep them alive until the next export."""
+    """Export CUDA rows through device IPC; the consumer batch releases them after mapping."""
     if not cuda_ipc_supported():
         raise RuntimeError('CUDA IPC logits transport requires a CUDA-compatible platform with device IPC support.')
     if not rows:

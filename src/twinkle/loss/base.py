@@ -51,13 +51,30 @@ class Loss:
             fallback = fallback or found
         return fallback
 
-    @classmethod
-    def materialize_transport(cls, value, *, device=None, dtype=None, move_tensors: bool = True):
-        """Turn response-row transport payloads (IPC refs, numpy rows, CPU rows) into tensors.
+    @staticmethod
+    def _collect_transport_refs(value, refs):
+        from twinkle.utils.ipc import CudaIpcRef
 
-        ``prepare_kwargs`` uses this before every loss call so individual losses receive ordinary
-        tensors; losses that accept raw rows directly may also call it on their arguments.
-        """
+        if isinstance(value, CudaIpcRef):
+            refs.append(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                Loss._collect_transport_refs(item, refs)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                Loss._collect_transport_refs(item, refs)
+        return refs
+
+    @classmethod
+    def _release_transport_refs(cls, refs):
+        if not refs:
+            return
+        from twinkle.utils.ipc import release_cuda_ipc_refs
+
+        release_cuda_ipc_refs(refs)
+
+    @classmethod
+    def _materialize_transport_value(cls, value, *, device=None, dtype=None, move_tensors: bool = True):
         import numpy as np
         import torch
 
@@ -71,8 +88,13 @@ class Loss:
                 tensor = tensor.to(dtype=dtype)
             return tensor
         if isinstance(value, np.ndarray):
-            tensor = torch.from_numpy(value)
-            if device is not None and tensor.device != device:
+            if value.dtype.kind not in 'biufc':
+                return value
+            try:
+                tensor = torch.from_numpy(value)
+            except (TypeError, ValueError):
+                return value
+            if move_tensors and device is not None and tensor.device != device:
                 if device.type != 'cpu' and tensor.device.type == 'cpu':
                     staged = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
                     staged.copy_(tensor)
@@ -95,31 +117,50 @@ class Loss:
             return value
         if isinstance(value, list):
             return [
-                cls.materialize_transport(item, device=device, dtype=dtype, move_tensors=move_tensors)
+                cls._materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)
                 for item in value
             ]
         if isinstance(value, tuple):
             return tuple(
-                cls.materialize_transport(item, device=device, dtype=dtype, move_tensors=move_tensors)
+                cls._materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)
                 for item in value)
         if isinstance(value, dict):
             return {
-                key: cls.materialize_transport(item, device=device, dtype=dtype, move_tensors=move_tensors)
+                key: cls._materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)
                 for key, item in value.items()
             }
         return value
+
+    @classmethod
+    def materialize_transport(cls, value, *, device=None, dtype=None, move_tensors: bool = True):
+        """Turn response-row transport payloads (IPC refs, numpy rows, CPU rows) into tensors.
+
+        ``prepare_kwargs`` uses this before every loss call so individual losses receive ordinary
+        tensors; losses that accept raw rows directly may also call it on their arguments.
+        """
+        refs = cls._collect_transport_refs(value, [])
+        try:
+            return cls._materialize_transport_value(value, device=device, dtype=dtype, move_tensors=move_tensors)
+        finally:
+            cls._release_transport_refs(refs)
 
     def prepare_kwargs(self, inputs, outputs, kwargs):
         """Materialize transported loss kwargs once, before loss dispatch."""
         if not kwargs:
             return kwargs
+        refs = []
+        for value in kwargs.values():
+            self._collect_transport_refs(value, refs)
         device = self._transport_device(outputs)
         if device is None:
             device = self._transport_device(inputs)
-        return {
-            key: self.materialize_transport(value, device=device, move_tensors=False)
-            for key, value in kwargs.items()
-        }
+        try:
+            return {
+                key: self._materialize_transport_value(value, device=device, move_tensors=False)
+                for key, value in kwargs.items()
+            }
+        finally:
+            self._release_transport_refs(refs)
 
     def micro_batch_scale(self, inputs: list[InputFeature], indices: list[int]) -> float:
         if len(indices) == len(inputs):
