@@ -297,6 +297,29 @@ def plan_micro_batches_contiguous(
     return groups
 
 
+def plan_prefix_batches(inputs, config, *, padding_free, min_micro_batches=1):
+    from twinkle.utils.prefix_groups import adjacent_matches, prefix_cuts
+
+    matches = adjacent_matches(inputs)
+    if padding_free or not matches or not any(matches):
+        return plan_micro_batches(inputs, config, padding_free=padding_free, min_micro_batches=min_micro_batches)
+    lengths = [sequence_length(row) for row in inputs]
+    if config.dynamic_batching:
+        groups = plan_micro_batches_contiguous(lengths, config, padding_free=False, min_micro_batches=min_micro_batches)
+    else:
+        groups = _fixed_plan(len(inputs), config.micro_batch_size)
+
+    def fits(start, end):
+        if end - start > config.micro_batch_size:
+            return False
+        return not config.dynamic_batching or max(
+            lengths[start:end]) * (end - start) <= config.max_tokens_per_micro_batch
+
+    cuts = prefix_cuts(matches, [len(group) for group in groups], fits)
+    plan = [list(range(part.start, part.stop)) for part in cuts]
+    return _reorder_micro_batches(plan, lengths, config, False)
+
+
 def agree_micro_batch_count(
     plan_fn: Callable[[int], list[list[int]]],
     *,
