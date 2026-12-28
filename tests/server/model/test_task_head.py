@@ -192,6 +192,25 @@ def test_decision_requires_a_family_head_factory():
         TrainingArguments(task_type='decision')
 
 
+def test_decision_megatron_task_validation_fails_fast():
+    def _reject():
+        raise NotImplementedError('transformers-only family')
+
+    loader = SimpleNamespace(
+        task_type='decision',
+        task_head_loader=lambda: ('family', 'Loader'),
+        megatron_task_head_loader=_reject,
+    )
+    hf_kwargs = {'task_type': 'decision', 'model_loader': loader}
+    _validate_model_task(hf_kwargs, backend='transformers')
+    assert hf_kwargs['task'] == 'decision'
+    assert hf_kwargs['task_head_loader'] == ('family', 'Loader')
+
+    megatron_kwargs = {'task_type': 'decision', 'model_loader': loader}
+    with pytest.raises(NotImplementedError, match='transformers-only'):
+        _validate_model_task(megatron_kwargs, backend='megatron')
+
+
 @pytest.mark.parametrize('mode', ['lora', 'full'])
 def test_transformers_decision_uses_loader_architecture(monkeypatch, mode):
     from twinkle_server.model import app

@@ -631,6 +631,9 @@ class TrainableModel(ABC):
         """Which rank writes the head file."""
         raise NotImplementedError
 
+    #: Loader classmethod name replayed by ``_build_task_head``; Megatron overrides to enforce backend checks.
+    _task_head_builder_name: str = 'build_task_head'
+
     def _build_task_head(self, task, task_head_loader=None, num_labels=None):
         """Build the readout task's head, the two flavours at twinkle.module.head.
 
@@ -652,7 +655,8 @@ class TrainableModel(ABC):
                 from transformers import AutoTokenizer
                 processor = AutoTokenizer.from_pretrained(self.tokenizer_id, trust_remote_code=True)
                 self._default_tokenizer = processor
-            return loader_cls.build_task_head(self._head_model_path(), self.hf_config, processor)
+            builder = getattr(loader_cls, self._task_head_builder_name, None) or loader_cls.build_task_head
+            return builder(self._head_model_path(), self.hf_config, processor)
         if task_head_loader is not None:
             raise ValueError('task_head_loader is the decision families\' head replay; '
                              f'task={task!r} builds its standard head from the config instead.')
