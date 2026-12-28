@@ -236,9 +236,17 @@ def test_qwen35_shared_prefix_with_gdn_and_checkpointing(monkeypatch):
                                    linear_key_head_dim=8, linear_value_head_dim=8,
                                    attn_implementation='sdpa')
     torch.manual_seed(4)
-    # Some Transformers versions resolve these kernels as module globals.
-    # Keep the CPU reference on the Torch path even when CUDA kernels are installed.
-    monkeypatch.setattr(qwen, 'causal_conv1d_fn', None, raising=False)
+    def cpu_causal_conv1d(x, weight, bias=None, activation=None, **kwargs):
+        output = torch.nn.functional.conv1d(
+            x, weight.unsqueeze(1), bias, padding=weight.shape[-1] - 1, groups=x.shape[1])[..., :x.shape[-1]]
+        if activation in ('silu', 'swish'):
+            output = torch.nn.functional.silu(output)
+        elif activation is not None:
+            raise ValueError(f'Unsupported activation: {activation}')
+        return output
+
+    # Some Transformers versions resolve kernels as module globals.
+    monkeypatch.setattr(qwen, 'causal_conv1d_fn', cpu_causal_conv1d, raising=False)
     monkeypatch.setattr(qwen, 'chunk_gated_delta_rule', qwen.torch_chunk_gated_delta_rule, raising=False)
     model = qwen.Qwen3_5ForCausalLM(config).train()
     mixer = model.model.layers[0].linear_attn
