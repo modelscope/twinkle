@@ -194,6 +194,22 @@ def test_model_teacher_requests_response_frame_and_preserves_full_vocab_width():
     assert model.calls[-1]['return_logits'] is True
 
 
+def test_model_teacher_full_vocab_ipc_opt_in_marks_logits_for_device_stash():
+    row = _row()
+    logits = [torch.randn(2, 10)]
+    model = _ModelStub({'logits': logits, 'field_frames': {'logits': 'response'}})
+    scorer = ModelTeacherScorer(model, micro_batch_size=1, vocab_size=10, logits_ipc=True)
+    scorer.score_gkd([row], [row], topk=None)
+    assert model.calls[-1]['_stash_fields'] == ('logits', )
+    assert model.calls[-1]['_logits_on_device'] is True
+
+    topk_model = _ModelStub({'logits': [torch.randn(2, 10)], 'field_frames': {'logits': 'response'}})
+    topk_scorer = ModelTeacherScorer(topk_model, micro_batch_size=1, vocab_size=10, logits_ipc=True)
+    topk_scorer.score_gkd([row], [row], topk=2)
+    assert '_stash_fields' not in topk_model.calls[-1]
+    assert '_logits_on_device' not in topk_model.calls[-1]
+
+
 class _RecordingScorer:
 
     def __init__(self, index):
@@ -239,6 +255,29 @@ def test_empty_teacher_subbatch_is_never_called_and_empty_cluster_batch_is_inert
     assert not scorers[0].calls and not scorers[2].calls
     empty = cluster._score([], topk=None, logps_only=True)
     assert empty.logps == [] and empty.metrics == {}
+
+
+def test_cluster_skips_privileged_view_when_no_row_has_privileged_context():
+    class _Privileged:
+        calls = 0
+
+        def __call__(self, rows):
+            self.calls += 1
+            return rows
+
+    class _LogitsScorer:
+        def score_gkd(self, inputs, student_features, *, topk):
+            return TeacherScores(logits=[[1.0] for _ in inputs])
+
+    privileged = _Privileged()
+    cluster = TeacherCluster([_LogitsScorer()], privileged=privileged)
+    plain = _row()
+    plain.pop('teacher_prompt')
+    plain.pop('teacher_images')
+    cluster._score([plain], topk=None, logps_only=False)
+    assert privileged.calls == 0
+    cluster._score([_row()], topk=None, logps_only=False)
+    assert privileged.calls == 1
 
 
 class _TemplateStub:

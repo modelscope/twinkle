@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Optional
 
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
+from twinkle.utils.ipc import CudaIpcRef
 
 if TYPE_CHECKING:
     import torch
@@ -427,12 +428,20 @@ class GKDLoss(Loss):
         def _rows(values, name, dtype=None):
             if len(values) != labels.shape[0]:
                 raise ValueError(f'{name} carries {len(values)} rows for {labels.shape[0]} samples.')
+            target_dtype = dtype or student_logits.dtype
             rows = []
             for row in values:
+                if isinstance(row, CudaIpcRef):
+                    row = row.rebuild()
                 row = row if isinstance(row, torch.Tensor) else torch.as_tensor(row)
                 if row.ndim == 1:
                     row = row.unsqueeze(-1)
-                rows.append(row.to(device=student_logits.device, dtype=dtype or student_logits.dtype))
+                if row.device.type == 'cpu' and student_logits.device.type == 'cuda' and not row.requires_grad:
+                    # Stage through pinned memory: pageable CPU->GPU is ~5x slower for a full row.
+                    staged = torch.empty(row.shape, dtype=row.dtype, pin_memory=True)
+                    staged.copy_(row)
+                    row = staged
+                rows.append(row.to(device=student_logits.device, dtype=target_dtype))
             return rows
 
         if teacher_topk_logprobs is not None and teacher_topk_indices is not None:
@@ -447,7 +456,8 @@ class GKDLoss(Loss):
             teacher = teacher / temperature
             temperature = 1.0
         else:
-            teacher = torch.cat(_rows(teacher_logits, 'teacher_logits'), dim=0)
+            teacher_rows = _rows(teacher_logits, 'teacher_logits')
+            teacher = teacher_rows[0] if len(teacher_rows) == 1 else torch.cat(teacher_rows, dim=0)
             if teacher.shape[0] != num_valid:
                 raise ValueError('teacher logits rows do not cover exactly the student response tokens.')
             if topk is not None:

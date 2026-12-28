@@ -594,6 +594,16 @@ class TrainableModel(ABC):
         self._profiler = Perf.enable_process(model=model, profiler_spec=profiler_spec)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def release_eval_cache(self, *, adapter_name: Optional[str] = None) -> None:
+        """Drop the last forward_only outputs and return cached device blocks."""
+        name = adapter_name if adapter_name is not None else self._get_default_group()
+        status = self.optimizer_group[name].eval_status
+        status.inputs = None
+        status.outputs = None
+        status.forward_kwargs = {}
+        torch_util.empty_cache()
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def memory_stats(self, *, synchronize: bool = False) -> dict[str, int]:
         """Raw per-rank allocator peaks and host RAM in bytes; no cross-rank reduction."""
         from twinkle import Platform
@@ -926,12 +936,45 @@ class TrainableModel(ABC):
         } for row in rows]
 
     @staticmethod
-    def project_response_frame(outputs: Dict[str, Any], *, labels, completion_mask, rows, tokenizer) -> Dict[str, Any]:
+    def _response_logits_array(row):
+        """Transport one response logits row on CPU without losing precision."""
+        row = row.detach()
+        if row.dtype == torch.bfloat16:
+            # fp16 has the same exponent range needed here and more mantissa bits, so normal
+            # bfloat16 values round-trip exactly; anything else stays fp32.
+            magnitude = row.abs()
+            safe = bool(
+                torch.isfinite(magnitude).all()
+                and ((magnitude == 0) | ((magnitude >= 2.0**-14) & (magnitude <= 65504))).all())
+            if safe:
+                return row.to(device='cpu', dtype=torch.float16).numpy()
+            return row.to(device='cpu', dtype=torch.float32).numpy()
+        if row.dtype in (torch.float16, torch.float32):
+            if row.device.type == 'cpu':
+                return row.numpy()
+            # Pinned D2H is an order of magnitude faster than the pageable path; the caching host
+            # allocator reuses the block on later steps.
+            pinned = torch.empty(row.shape, dtype=row.dtype, pin_memory=True)
+            pinned.copy_(row)
+            return pinned.numpy()
+        return row.to(device='cpu', dtype=torch.float32).numpy()
+
+    @staticmethod
+    def project_response_frame(outputs: Dict[str, Any],
+                               *,
+                               labels,
+                               completion_mask,
+                               rows,
+                               tokenizer,
+                               keep_logits_on_device: bool = False) -> Dict[str, Any]:
         """Project a forward_only public return copy onto per-sample response rows.
 
         Runs at the public boundary only, on the copied return value. Token-level channels become
         per-sample numeric lists over response positions (``labels != -100`` intersected with
-        ``completion_mask`` when present); other fields keep their frames (``field_frames``).
+        ``completion_mask`` when present); logits rows are converted to CPU arrays (exact float16
+        when a bfloat16 row fits that range, otherwise float32), or kept on the CUDA device when
+        ``keep_logits_on_device`` asks for same-GPU IPC transport. Other fields keep their frames
+        (``field_frames``).
         Derived response ids are cross-checked against the input row's ``response_token_ids``.
         """
         if labels is None:
@@ -1003,7 +1046,11 @@ class TrainableModel(ABC):
                     ]
             else:
                 raise ValueError(f'unsupported logits container {type(logits).__name__}.')
-            projected['logits'] = logits_rows
+            if keep_logits_on_device and all(isinstance(row, torch.Tensor) and row.device.type == 'cuda'
+                                             for row in logits_rows):
+                projected['logits'] = logits_rows
+            else:
+                projected['logits'] = [TrainableModel._response_logits_array(row) for row in logits_rows]
             frames['logits'] = 'response'
         if outputs.get('embeddings') is not None:
             frames['embeddings'] = 'row'

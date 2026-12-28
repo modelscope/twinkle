@@ -576,6 +576,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         if output_fields is not None:
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
             kwargs['output_fields'] = tuple(output_fields)
+        stash_fields = tuple(kwargs.pop('_stash_fields', ()) or ())
+        kwargs.pop('_logits_on_device', None)
         response_rows = self._capture_response_rows(inputs)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
@@ -595,7 +597,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         module.training = False
                         changed.append(module)
         try:
-            return self.forward_backward(inputs=inputs, micro_batch_size=micro_batch_size, forward_only=True, **kwargs)
+            result = self.forward_backward(inputs=inputs, micro_batch_size=micro_batch_size, forward_only=True, **kwargs)
+            if stash_fields:
+                from twinkle.infra.dispatch import _stash_channels
+                result = _stash_channels(result, stash_fields)
+            return result
         finally:
             for module in changed:
                 module.training = True

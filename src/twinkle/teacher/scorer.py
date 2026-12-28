@@ -34,6 +34,7 @@ class ModelTeacherScorer(TeacherScorer):
         offload: bool = False,
         owns_model: bool = True,
         vocab_size: int | None = None,
+        logits_ipc: bool = False,
     ) -> None:
         if micro_batch_size < 1:
             raise ValueError('teacher micro_batch_size must be positive.')
@@ -43,6 +44,7 @@ class ModelTeacherScorer(TeacherScorer):
         self.offload = offload
         self.owns_model = owns_model
         self.vocab_size = vocab_size
+        self.logits_ipc = logits_ipc
 
     def close(self) -> None:
         if self.owns_model:
@@ -57,6 +59,7 @@ class ModelTeacherScorer(TeacherScorer):
         output_fields: Sequence[str],
         return_logits: bool = False,
         temperature: float | None = None,
+        stash_logits: bool = False,
     ) -> Any:
         if self.offload:
             self.model.reload_to_gpu()
@@ -70,11 +73,34 @@ class ModelTeacherScorer(TeacherScorer):
             }
             if return_logits:
                 kwargs['return_logits'] = True
+            if stash_logits:
+                # A full-vocab response logits row is huge; lift it to a worker-side object
+                # reference so the teacher actor and later RPCs forward the reference only.
+                kwargs['_stash_fields'] = ('logits', )
+                if self.logits_ipc:
+                    # Teacher and student ranks share physical GPUs: publish the rows as CUDA IPC
+                    # handles instead of copying full-vocab logits through host memory.
+                    kwargs['_logits_on_device'] = True
             if temperature is not None:
                 kwargs['temperature'] = temperature
             if self.disable_lora:
                 kwargs['disable_lora'] = True
-            return collect(self.model.forward_only(**kwargs))
+            outputs = self.model.forward_only(**kwargs)
+            if stash_logits:
+                if hasattr(outputs, 'result'):
+                    outputs = outputs.result()
+                elif type(outputs).__module__ == 'ray' and type(outputs).__name__ == 'ObjectRef':
+                    import ray
+                    outputs = ray.get(outputs)
+            else:
+                outputs = collect(outputs)
+            if return_logits:
+                # Full-vocab response logits leave a large cached block and the eval status tensor
+                # on the teacher actor; release both before the trainer restores activation memory.
+                release = getattr(self.model, 'release_eval_cache', None)
+                if callable(release):
+                    collect(release())
+            return outputs
         finally:
             if self.offload:
                 self.model.offload_to_cpu()
@@ -92,7 +118,7 @@ class ModelTeacherScorer(TeacherScorer):
 
     def score_gkd(self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *,
                   topk: int | None) -> TeacherScores:
-        outputs = self._forward(inputs, output_fields=('logits', ), return_logits=True)
+        outputs = self._forward(inputs, output_fields=('logits', ), return_logits=True, stash_logits=topk is None)
         logits = model_scores(outputs, student_features, inputs)
         if topk is None:
             return TeacherScores(logits=logits)

@@ -380,6 +380,15 @@ def _messages_with_token_ids(messages: List[dict], response_ids: List[int], enco
     return result
 
 
+def has_privileged_context(traj: Trajectory) -> bool:
+    """Whether this row carries a privileged prompt or image override."""
+    teacher_prompt = ground_truth(traj, 'teacher_prompt') or traj.get('teacher_prompt')
+    teacher_images = ground_truth(traj, 'teacher_images')
+    if teacher_images is None:
+        teacher_images = traj.get('teacher_images')
+    return bool(teacher_prompt) or teacher_images is not None
+
+
 @remote_class(execute='first')
 class PrivilegedView:
     """Re-encode each response under its privileged ``teacher_prompt`` column, for the teacher forward.
