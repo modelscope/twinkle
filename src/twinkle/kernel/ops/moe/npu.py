@@ -62,19 +62,15 @@ def npu_grouped_mm(input: torch.Tensor, weight_ekn: torch.Tensor, offs: torch.Te
 def _normalize_packed_expert_weights(module, input_dtype, hidden_dim):
     gate_up_proj = module.gate_up_proj.to(input_dtype)
     down_proj = module.down_proj.to(input_dtype)
-    if gate_up_proj.shape[1] == hidden_dim:
-        gate_up_weight = gate_up_proj
-    elif gate_up_proj.shape[2] == hidden_dim:
-        gate_up_weight = gate_up_proj.transpose(1, 2)
-    else:
-        raise RuntimeError(f'Unsupported gate_up_proj shape: {tuple(gate_up_proj.shape)}.')
-    if down_proj.shape[2] == hidden_dim:
-        down_weight = down_proj
-    elif down_proj.shape[1] == hidden_dim:
-        down_weight = down_proj.transpose(1, 2)
-    else:
-        raise RuntimeError(f'Unsupported down_proj shape: {tuple(down_proj.shape)}.')
-    return gate_up_weight, down_weight
+    # Infer the layout from the pair. Either projection alone can be square
+    # when H == 2I or H == I, but both cannot be square at the same time.
+    if (gate_up_proj.shape[2] == hidden_dim and down_proj.shape[1] == hidden_dim
+            and gate_up_proj.shape[1] == 2 * down_proj.shape[2]):
+        return gate_up_proj.transpose(1, 2), down_proj.transpose(1, 2)
+    if (gate_up_proj.shape[1] == hidden_dim and down_proj.shape[2] == hidden_dim
+            and gate_up_proj.shape[2] == 2 * down_proj.shape[1]):
+        return gate_up_proj, down_proj
+    raise RuntimeError(f'Unsupported packed expert shapes: {gate_up_proj.shape}, {down_proj.shape}, {hidden_dim=}.')
 
 
 def _get_cached_expert_weights(self, target_dtype, hidden_dim):
