@@ -577,7 +577,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
             kwargs['output_fields'] = tuple(output_fields)
         stash_fields = tuple(kwargs.pop('_stash_fields', ()) or ())
-        kwargs.pop('_logits_on_device', None)
+        if kwargs.pop('_logits_on_device', None):
+            logger.warning_once('MegatronModel does not support CUDA IPC logits transport; using host transport.')
         response_rows = self._capture_response_rows(inputs)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.

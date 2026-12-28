@@ -32,6 +32,13 @@ class CudaIpcRef:
         """Map the published tensor onto the local CUDA device with the matching UUID."""
         import torch
 
+        from twinkle.checkpoint_engine.ipc_handle import rebuild_ipc
+
+        if not isinstance(self.handle, tuple) or len(self.handle) != 2:
+            raise ValueError(f'CUDA IPC handle must be a (callable, args) tuple, got {type(self.handle).__name__}')
+        _, args = self.handle
+        if not isinstance(args, (tuple, list)) or len(args) <= 6 or not isinstance(args[6], int):
+            raise ValueError('CUDA IPC handle args must carry an integer device index at position 6.')
         target = None
         for index in range(torch.cuda.device_count()):
             if str(torch.cuda.get_device_properties(index).uuid) == self.device_uuid:
@@ -40,16 +47,15 @@ class CudaIpcRef:
         if target is None:
             raise RuntimeError(f'CUDA IPC tensor lives on device {self.device_uuid}, which this worker '
                                'cannot see; teacher and student ranks must share the same GPU.')
-        func, args = self.handle
-        list_args = list(args)
-        list_args[6] = target
-        return func(*list_args)
+        return rebuild_ipc(self.handle, target)
 
 
 def export_cuda_ipc_rows(rows: List[Any]) -> List[CudaIpcRef]:
     """Export CUDA rows through device IPC and keep them alive until the next export."""
     if not cuda_ipc_supported():
         raise RuntimeError('CUDA IPC logits transport requires a CUDA-compatible platform with device IPC support.')
+    if not rows:
+        return []
     global _PUBLISHED_ROWS
     import torch
     from twinkle import Platform

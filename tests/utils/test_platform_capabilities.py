@@ -236,6 +236,25 @@ def test_hccl_socket_env_scope_applies_the_layout_then_restores_the_environment(
     assert all(key not in os.environ for key in HCCL_SOCKET_ENV_KEYS)
 
 
+def test_ipc_logits_gate_and_handle_validation(monkeypatch):
+    from twinkle import Platform
+    from twinkle.utils import ipc
+
+    def platform(prefix, support):
+        return SimpleNamespace(device_prefix=lambda: prefix, supports_device_ipc=lambda: support)
+
+    for prefix, support, expected in (('cuda', True, True), ('cuda', False, False), ('npu', True, False),
+                                      ('mps', True, False)):
+        monkeypatch.setattr(Platform, 'get_platform', staticmethod(lambda p=prefix, s=support: platform(p, s)))
+        assert ipc.cuda_ipc_supported() is expected
+
+    monkeypatch.setattr(Platform, 'get_platform', staticmethod(lambda: platform('npu', True)))
+    with pytest.raises(RuntimeError, match='CUDA IPC'):
+        ipc.export_cuda_ipc_rows([])
+    with pytest.raises(ValueError, match='CUDA IPC handle'):
+        ipc.CudaIpcRef((None, ()), 'uuid').rebuild()
+
+
 def test_hccl_socket_env_scope_restores_an_existing_layout(monkeypatch):
     monkeypatch.setenv('HCCL_IF_BASE_PORT', '11111')
     layout = dict(zip(HCCL_SOCKET_ENV_KEYS, ('22222', '42000-42511', '52000-52511'), strict=True))

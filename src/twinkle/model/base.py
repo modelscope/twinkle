@@ -943,9 +943,9 @@ class TrainableModel(ABC):
             # fp16 has the same exponent range needed here and more mantissa bits, so normal
             # bfloat16 values round-trip exactly; anything else stays fp32.
             magnitude = row.abs()
-            safe = bool(
-                torch.isfinite(magnitude).all()
-                and ((magnitude == 0) | ((magnitude >= 2.0**-14) & (magnitude <= 65504))).all())
+            finite = torch.isfinite(row).all()
+            in_range = ((magnitude == 0) | ((magnitude >= 2.0**-14) & (magnitude <= 65504))).all()
+            safe = bool(finite & in_range)
             if safe:
                 return row.to(device='cpu', dtype=torch.float16).numpy()
             return row.to(device='cpu', dtype=torch.float32).numpy()
