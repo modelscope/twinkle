@@ -130,10 +130,15 @@ def _check_template_request(body: SamplerSetTemplateRequest, args: SamplerArgs, 
     if body.template_cls == 'SwiftTemplate' and args.sampler_type in ('vllm', 'vllm_async', 'sglang', 'sglang_async'):
         # Swift sends token IDs encoded by its own template; the client face and Sampler.set_template
         # are engine-agnostic, so a served sglang engine takes the same spec as a served vLLM one.
+        # Validate the full spec schema, not just the model id: widening the engine allowlist must not
+        # admit under-validated specs (a model_info dict and a string model id for the deployed model,
+        # the same schema the model application's _bind_swift_template_spec enforces).
         spec = body.init_kwargs.get('template_spec')
         model = spec.get('model') if isinstance(spec, dict) else None
-        if (set(body.init_kwargs) == {'template_spec'} and isinstance(model, dict)
-                and model.get('model_id_or_dir') in (model_id, args.model_id)):
+        info = spec.get('model_info') if isinstance(spec, dict) else None
+        model_id_or_dir = model.get('model_id_or_dir') if isinstance(model, dict) else None
+        if (set(body.init_kwargs) == {'template_spec'} and isinstance(info, dict)
+                and isinstance(model_id_or_dir, str) and model_id_or_dir in (model_id, args.model_id)):
             return
         raise RequestRejectedError('Swift sampling requires a template spec for the deployed model')
 
