@@ -225,6 +225,8 @@ def test_embedding_template_preserves_shared_prefix_layout():
 
 
 def test_qwen35_shared_prefix_with_gdn_and_checkpointing(monkeypatch):
+    import inspect
+
     qwen = pytest.importorskip('transformers.models.qwen3_5.modeling_qwen3_5')
     from twinkle.patch.gdn_padding_free import GatedDeltaNetPaddingFreePatch
     from twinkle.patch.gdn_shared_prefix import supports_shared_gdn
@@ -247,11 +249,13 @@ def test_qwen35_shared_prefix_with_gdn_and_checkpointing(monkeypatch):
 
     # Some Transformers versions resolve kernels as module globals.
     monkeypatch.setattr(qwen, 'causal_conv1d_fn', cpu_causal_conv1d, raising=False)
-    monkeypatch.setattr(qwen, 'chunk_gated_delta_rule', qwen.torch_chunk_gated_delta_rule, raising=False)
+    torch_delta_rule = inspect.unwrap(qwen.torch_chunk_gated_delta_rule)
+    monkeypatch.setattr(qwen, 'torch_chunk_gated_delta_rule', torch_delta_rule)
+    monkeypatch.setattr(qwen, 'chunk_gated_delta_rule', torch_delta_rule, raising=False)
     model = qwen.Qwen3_5ForCausalLM(config).train()
     mixer = model.model.layers[0].linear_attn
     monkeypatch.setattr(mixer, 'causal_conv1d_fn', None, raising=False)
-    monkeypatch.setattr(mixer, 'chunk_gated_delta_rule', qwen.torch_chunk_gated_delta_rule, raising=False)
+    monkeypatch.setattr(mixer, 'chunk_gated_delta_rule', torch_delta_rule, raising=False)
     GatedDeltaNetPaddingFreePatch()(model)
     assert supports_shared_gdn(model)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
