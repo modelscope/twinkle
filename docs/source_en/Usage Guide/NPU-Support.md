@@ -4,7 +4,7 @@ This document describes how to install and use the Twinkle framework in a Huawei
 
 ## Environment requirements
 
-Before you start, make sure your system meets the following requirements:
+The table shows a basic training setup. For vLLM inference, check the version combination in step 3 first.
 
 | Component | Version requirement | Description |
 |------|---------|------|
@@ -15,7 +15,7 @@ Before you start, make sure your system meets the following requirements:
 | torch_npu | 2.7.1 | PyTorch adapter plugin for Ascend |
 
 **Important**:
-- The torch and torch_npu versions **must match exactly** (for example, both 2.7.1)
+- Choose a PyTorch build compatible with your torch_npu release
 - Python 3.11 is recommended for the best compatibility
 - The CANN toolkit needs about 10GB+ of disk space
 
@@ -40,7 +40,7 @@ That document covers:
 - PyTorch and torch_npu installation steps
 - Version pairing notes
 
-**Recommended versions**:
+**Example training environment**
 - Python: 3.11
 - PyTorch: 2.7.1
 - torch_npu: 2.7.1
@@ -58,22 +58,12 @@ pip install -e ".[transformers,ray]"
 
 ### 3. Install vLLM and vLLM-Ascend (optional)
 
-If you need vLLMSampler for efficient inference, install vLLM and vLLM-Ascend.
+For `vLLMSampler`, install matching vLLM and vLLM-Ascend builds following the
+[vLLM-Ascend release instructions](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2).
+The Ascend 910B3 tests used vLLM 0.30.0, vLLM-Ascend 0.30.0.post2, CANN 9.2.1, PyTorch 2.10.0 and torch_npu 2.10.0.post7.
 
-**Installation steps**:
-
-```bash
-# Step 1: install vLLM
-pip install vllm==0.14.0
-
-# Step 2: install vLLM-Ascend
-pip install vllm-ascend==0.14.0rc1
-```
-
-**Notes**:
-- Install in the order above and ignore possible dependency conflict warnings
-- Before you install, make sure the CANN environment is activated: `source /usr/local/Ascend/ascend-toolkit/set_env.sh`
-- The recommended versions are vLLM 0.14.0 and vLLM-Ascend 0.14.0rc1
+On Ascend, sleep mode and `twinkle_delta_hccl` weight transfers default `additional_config.weight_nz_mode` to `0`.
+Explicit settings take precedence. vLLM-Ascend 0.30 rejects nonzero values on wake-up or when starting a weight update.
 
 ### 4. Verify the installation
 
