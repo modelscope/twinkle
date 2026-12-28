@@ -1415,7 +1415,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 and not getattr(loss_instance, 'fused_lm_head', False) and router_replay_mode in (None, 'disabled')
                 and routed_experts is None and replay_mask is None
                 and (self.device_mesh is None or max(self.device_mesh.cp_world_size, self.device_mesh.tp_world_size,
-                                                     self.device_mesh.pp_world_size) <= 1) and not any(
+                                                     self.device_mesh.pp_world_size) <= 1)
+                and not any(
                     isinstance(module, torch.nn.Dropout) and module.training and module.p
                     for module in unwrapped_model.modules())):
             from .prefix_sharing import pack_shared_prefix
