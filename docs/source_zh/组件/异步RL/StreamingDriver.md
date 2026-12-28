@@ -46,7 +46,7 @@ driver.close()
 一个 driver 只能迭代一次，每次产出 `(rows, facts)`：
 
 - `rows`：轨迹，原样传递（Ray 下是引用），driver 不打开它。`segment_policy='collect'` 下一个 episode 可以是多行。
-- `facts`：按行对齐的轻量字段：`num_rows`、`episode_ids`、`prompt_lengths`、`response_lengths`、`response_length_min` / `_max` / `_sum`、`policy_versions`、`truncated`、`num_truncated`、`turns`、`version_spans`、`scores`。`scores[i]` 的 `rewards.orm` 是 `{orm名: float 或 None}`，带基线时还有 `rewards.baseline`，有 PRM 时还有 `prm_segments = {'end_turns': [...], 'scores': {prm名: [...]}}`。judge 没给出结果记 `None`，不是 0。rollout 写在轨迹上的 `rewards.env` / `rewards.check` 不进入 `facts`。
+- `facts`：按行对齐的轻量字段：`num_rows`、`episode_ids`、`prompt_lengths`、`response_lengths`、`response_length_min` / `_max` / `_sum`、`policy_versions`、`truncated`、`num_truncated`、`turns`、`version_spans`、`scores`。`scores[i]` 的 `rewards.orm` 是 `{orm名: float 或 None}`，带基线时还有 `rewards.baseline`，有 PRM 时还有 `prm_segments = {'end_turns': [...], 'scores': {prm名: [...]}}`。judge 没给出结果记 `None`，不是 0。rollout 写在轨迹上的 `rewards.env` 不进入 `facts`。
 
 每次拉取确认上一批已被训练循环取走；训练一批时其余 episode 继续在途。有 `checkpoint_manager` 时，交付前按成员淘汰落后超过 `max_staleness` 个版本的 episode，并只补做这些槽位。
 

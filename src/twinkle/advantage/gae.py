@@ -40,7 +40,7 @@ class GAEAdvantage(Advantage):
         else:
             ref_logps = self._lane('ref_out', ref_out, 'logps', trajs)
             kl_rows = self._kl(old_logps, ref_logps, kind=self.kl_kind, reduce='none')
-        # Env-family rewards (rewards.env / rewards.check on the trajectories) fold into the same
+        # The env reward (rewards.env on the trajectories) folds into the same
         # per-row outcome scalar at env_reward_weight.
         env_keys, env_rows = self._env_family_rows(trajs)
         fold_weights = self.reward_weights

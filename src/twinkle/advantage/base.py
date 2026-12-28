@@ -184,8 +184,8 @@ class Advantage:
                  segment_discount: float = 1.0) -> None:
         """GRPO-family knobs: ``num_generations`` / ``scale_rewards`` / ``beta`` / ``kl_in_reward``
         / ``kl_kind`` (the k3 per-row mean folds into the reward), ``reward_weights`` (the ORM
-        fold), ``env_reward_weight`` (the env-family rewards the rollout recorded on the rows:
-        ``rewards.env`` plus terminal ``rewards.check``), ``use_prm`` + ``prm_orm_mix`` +
+        fold), ``env_reward_weight`` (the env reward the rollout recorded on the rows:
+        ``rewards.env``), ``use_prm`` + ``prm_orm_mix`` +
         ``prm_weights`` (PRM fusion), ``teacher_reweight``
         + its ``rlsd_*`` / ``teacher_kl_coef`` knobs (per-token reweighting), ``sdar_loss_coef``
         (teacher-lane requirement for the loss), ``rollout_importance_sampling_mode`` /
@@ -678,20 +678,18 @@ class Advantage:
         return list((rewards.get('orm') or {}).values())
 
     def _env_family_rows(self, trajs: List[Trajectory]) -> Tuple[List[str], List[List[Optional[float]]]]:
-        """The env-sourced reward keys (``rewards.env`` / ``rewards.check``) and their row values.
+        """The env reward key (``rewards.env``) and its row values.
 
-        A key present on any row becomes one column for every row (missing entries stay None)
+        The key present on any row becomes one column for every row (missing entries stay None)
         and folds at ``env_reward_weight``.
         """
-        keys = [
-            key for key in ('env', 'check') if any((traj.get('rewards') or {}).get(key) is not None for traj in trajs)
-        ]
+        keys = [key for key in ('env', ) if any((traj.get('rewards') or {}).get(key) is not None for traj in trajs)]
         if not keys and self.env_reward_weight not in (1.0, 0.0):
-            # Content-dependent (an env batch whose rows carried no env/check score): warn, do not
+            # Content-dependent (an env batch whose rows carried no env score): warn, do not
             # raise; the config-level form is already refused at startup.
             logger.warning(
-                '%s reads env_reward_weight only when a trajectory carries rewards.env or '
-                'rewards.check; no row of this batch does, so the weight went unread.',
+                '%s reads env_reward_weight only when a trajectory carries rewards.env; '
+                'no row of this batch does, so the weight went unread.',
                 type(self).__name__)
         rows = [[(traj.get('rewards') or {}).get(key) for key in keys] for traj in trajs]
         return keys, rows

@@ -28,7 +28,7 @@ All arguments of `Advantage.__init__` are keyword arguments. An argument that th
 | Group | Arguments |
 |---|---|
 | Grouping and normalization | `num_generations=1`, `scale_rewards=None` (`'group'` / `'batch'` / `'none'` / `'gdpo'`) |
-| Reward composition | `reward_weights` (weights of multiple ORMs), `env_reward_weight=1.0` (the `rewards.env` and `rewards.check` recorded by rollout) |
+| Reward composition | `reward_weights` (weights of multiple ORMs), `env_reward_weight=1.0` (the `rewards.env` recorded by rollout) |
 | KL | `beta=0.0`, `kl_in_reward=False`, `kl_kind='k3'` (PPO uses `'k1'`), `kl_coef=0.0` |
 | PRM | `use_prm=False`, `prm_orm_mix=0.0`, `prm_weights` |
 | Teacher reweighting | `teacher_reweight=None` (`'rlsd'` / `'expand'`), `teacher_kl_coef`, `rlsd_lambda`, `rlsd_lambda_warmup_steps`, `rlsd_lambda_decay_steps`, `rlsd_reweight_clip_range`, `rlsd_negative_only`, `sdar_loss_coef` |

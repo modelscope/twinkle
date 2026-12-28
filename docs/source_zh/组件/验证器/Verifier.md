@@ -88,10 +88,23 @@ report.to_dict()
 
 ### 在 Rollout 中
 
-任务行的 `checks` 列放检查字典列表。`MultiTurnRollout` 在 episode 结束、关闭 env session 之前运行 `run_checks`，分数写入轨迹的 `rewards.check`；没有 `checks` 列的行不写该键。
+`MultiTurnRollout` 不再自行运行 checks：任务行的 `checks` 列随数据打包进轨迹的 `user_data`，由 `on_episode_end` 钩子在 episode 结束、env session 关闭之前读出并自行调 `run_checks`。钩子返回 `{'scores': [...], 'evidence': {...}}`，scores 按 `episode_end_weights` 加权折进 `rewards.env`，evidence 落盘为轨迹的 `episode_end` 列；钩子抛异常或返回形状非法时，该轨迹的 env 奖励置 None 并告警。
 
 ```python
-traj = {'messages': [...], 'checks': [{'kind': 'file_exists', 'path': 'out.txt'}]}
+from twinkle.data_format import ground_truth, last_assistant_text
+from twinkle_agentic.verifier import CheckContext, checks_from_dicts, run_checks
+
+
+def score_checks(traj, env, episode_id):
+    report = run_checks(
+        checks_from_dicts(ground_truth(traj, 'checks') or []),
+        CheckContext(
+            workspace=env.workspace(episode_id), final_answer=last_assistant_text(traj),
+            env=env, episode_id=episode_id))
+    return {'scores': [report.score], 'evidence': {'check_report': report.to_dict()}}
+
+
+rollout = MultiTurnRollout(..., on_episode_end=score_checks)
 ```
 
 ## 任务评分（rubric_score）

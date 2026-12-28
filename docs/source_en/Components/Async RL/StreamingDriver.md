@@ -46,7 +46,7 @@ driver.close()
 A driver can be iterated only once, yielding `(rows, facts)` each time:
 
 - `rows`: trajectories, passed through as is (references under Ray); the driver does not open them. With `segment_policy='collect'` one episode can be several rows.
-- `facts`: lightweight fields aligned by row: `num_rows`, `episode_ids`, `prompt_lengths`, `response_lengths`, `response_length_min` / `_max` / `_sum`, `policy_versions`, `truncated`, `num_truncated`, `turns`, `version_spans`, `scores`. `rewards.orm` of `scores[i]` is `{orm name: float or None}`; with a baseline there is also `rewards.baseline`, and with PRM there is also `prm_segments = {'end_turns': [...], 'scores': {prm name: [...]}}`. A judge that gave no result is recorded as `None`, not 0. The `rewards.env` / `rewards.check` that the rollout writes onto the trajectory do not go into `facts`.
+- `facts`: lightweight fields aligned by row: `num_rows`, `episode_ids`, `prompt_lengths`, `response_lengths`, `response_length_min` / `_max` / `_sum`, `policy_versions`, `truncated`, `num_truncated`, `turns`, `version_spans`, `scores`. `rewards.orm` of `scores[i]` is `{orm name: float or None}`; with a baseline there is also `rewards.baseline`, and with PRM there is also `prm_segments = {'end_turns': [...], 'scores': {prm name: [...]}}`. A judge that gave no result is recorded as `None`, not 0. The `rewards.env` that the rollout writes onto the trajectory does not go into `facts`.
 
 Each pull acknowledges that the previous batch has been taken by the training loop; while a batch is being trained, the other episodes keep running in flight. With a `checkpoint_manager`, episodes lagging more than `max_staleness` versions behind are evicted before delivery, and only those slots are refilled.
 

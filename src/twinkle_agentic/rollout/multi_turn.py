@@ -8,7 +8,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Optional
@@ -25,25 +25,10 @@ from twinkle_agentic.envs.base import NoSlot
 from twinkle_agentic.envs.env_tool import EnvTool
 from twinkle_agentic.protocol.api_sampler import APIGenerationError
 from twinkle_agentic.tools.tool_manager import ToolManager
-from twinkle_agentic.verifier.result_check import CheckContext, checks_from_dicts, run_checks
 from .endpoint import ENDPOINTS, EndpointRequest, PolicyEndpoint, assistant_message
 from .ledger import MessageLedger, TurnLedger
 
 logger = get_logger()
-
-
-def _final_answer(traj: Trajectory) -> str:
-    """The last assistant turn's text (multimodal text parts concatenated in order); '' when there is none."""
-    content = None
-    for message in reversed(traj.get('messages') or []):
-        if message.get('role') == 'assistant':
-            content = message.get('content')
-            break
-    if content is None:
-        return ''
-    if isinstance(content, list):
-        return ''.join(str(part.get('text') or '') for part in content if isinstance(part, dict))
-    return str(content or '')
 
 
 def _dump_rollout_rows(episode_id: str, rows: list) -> None:
@@ -343,8 +328,6 @@ class _Episode:
         #: Set by ``_discard``; ``_open`` may block in ``env.reset`` while the episode is
         #: discarded, so the returning call must know nobody owns its session any more.
         self.discarded = False
-        #: Sum of the scores the sandbox asked for (``scorers`` over the endpoint); None when it asked none.
-        self.sandbox_reward: Optional[float] = None
         self.touched = time.monotonic()
         self.busy = False
         # The tool loop: see ``MultiTurnRollout._tool_step``.
@@ -400,18 +383,17 @@ class _AgentProgramMixin:
             return self._policy_endpoint
 
     def _score(self, episode_id: str, path: dict[str, str], payload: dict) -> dict:
-        """One sandbox scoring request: the named scorer over the row it sent; the score joins the episode's reward."""
+        """One sandbox scoring request: the named scorer over the row it sent, answered verbatim.
+
+        The endpoint only answers; the episode's reward is what ``on_episode_end`` returns, so a
+        script that never posts its score contributes nothing.
+        """
         name = path['name']
         if name not in self.scorers:
             raise KeyError(f'reward {name!r}')
         score = self.scorers[name]([payload]).result()[0]
         if score is None:
             raise ValueError(f'reward {name!r} returned no score for this request.')
-        with self._lock:
-            episode = self._episodes.get(episode_id)
-            if episode is None:
-                raise KeyError(f'episode {episode_id!r}')
-            episode.sandbox_reward = (episode.sandbox_reward or 0.0) + score
         return {'score': score}
 
     def _start_agent(self, ep: _Episode) -> None:
@@ -699,12 +681,18 @@ class MultiTurnRollout(_AgentProgramMixin):
             the sampler call (e.g. to route some turns to another backend).
         followup_fn: ``(trajectory, n_followups) -> text | (text, SamplingParams) | None``.
         on_episode_end: ``(trajectory, env, episode_id) -> value``, run before the env session
-            closes (a check that reads the workspace); a dict lands in ``RolloutStatus.extra``.
+            closes. ``{'scores': [float, ...], 'evidence': {...}}`` folds the weighted score vector
+            into ``rewards.env`` (``episode_end_weights`` weighs the slots); any other value is
+            evidence only, landing in ``traj['episode_end']`` and ``RolloutStatus.extra``. A hook
+            that raises or returns a malformed vector drops the episode's env reward (None, not 0)
+            with a warning.
+        episode_end_weights: per-slot weights for the hook's score vector; None weighs equally.
+            A length mismatch with a returned vector is a scoring failure.
         scorers: outcome scorers by name, the same workers a driver scores with
             (``scorer([row]) -> [score]``), served to the sandbox over the rollout endpoint:
-            ``POST {base_url}/rewards/<name>`` with one row scores it and adds the score
-            to the episode's env reward. Every script run in the session (``Env.run_script``:
-            the terminal checks, ``on_episode_end``) sees ``TWINKLE_BASE_URL``, ``TWINKLE_API_KEY``
+            ``POST {base_url}/rewards/<name>`` with one row scores it and answers the score; the
+            episode's reward is what ``on_episode_end`` returns, not what was posted. Every script
+            run in the session (``Env.run_script``) sees ``TWINKLE_BASE_URL``, ``TWINKLE_API_KEY``
             (the episode id) and ``TWINKLE_REWARDS`` (the names, space-separated) in its environment.
         stop_after_stuck_turns: stuck tool turns in a row that end the episode; 0 never.
         max_malformed_retries: replies with unparsable tool markup told so and retried.
@@ -729,6 +717,7 @@ class MultiTurnRollout(_AgentProgramMixin):
         response_callback: ResponseCallback | None = None,
         followup_fn: Callable[[Trajectory, int], Any] | None = None,
         on_episode_end: Callable[[Trajectory, Any, str], Any] | None = None,
+        episode_end_weights: Optional[Sequence[float]] = None,
         scorers: Optional[dict[str, Callable[[list[Trajectory]], list]]] = None,
         stop_after_stuck_turns: int = 0,
         max_malformed_retries: int = 2,
@@ -796,6 +785,7 @@ class MultiTurnRollout(_AgentProgramMixin):
         # a user message and the episode goes on (tools withdrawn); None ends it.
         self.followup_fn = followup_fn
         self.on_episode_end = on_episode_end
+        self.episode_end_weights = list(episode_end_weights) if episode_end_weights is not None else None
         self.scorers = dict(scorers or {})
         self.stop_after_stuck_turns = stop_after_stuck_turns
         self.max_malformed_retries = max_malformed_retries
@@ -1010,13 +1000,11 @@ class MultiTurnRollout(_AgentProgramMixin):
         return False
 
     @staticmethod
-    def _with_rewards(row: dict, env_reward: Optional[float], check_score: Optional[float]) -> dict:
-        """The row's rewards plus ``env`` (only when close scored; None is no reward, not a zero) and ``check``."""
+    def _with_rewards(row: dict, env_reward: Optional[float]) -> dict:
+        """The row's rewards plus ``env`` (only when scored; None is no reward, not a zero)."""
         rewards = dict(row.get('rewards') or {})
         if env_reward is not None:
             rewards['env'] = float(env_reward)
-        if check_score is not None:
-            rewards['check'] = check_score
         return rewards
 
     def _finish(self, ep: _Episode, **fields: Any) -> tuple[list, RolloutStatus]:
@@ -1033,46 +1021,48 @@ class MultiTurnRollout(_AgentProgramMixin):
             **fields)
         if ep.error is not None:
             traj['error'] = ep.error
+        # The terminal hook runs inside the env session BEFORE close (the workspace dies with it).
+        # Its score vector folds into the env reward; a failure drops the whole env reward (None).
         episode_end = None
+        hook_reward: Optional[float] = None
+        hook_failed = False
         if self.on_episode_end is not None:
-            episode_end = self.on_episode_end(traj, self.env, ep.episode_id)
-        # Terminal checks run inside the env session BEFORE close (the workspace dies with it);
-        # checks that execute code ride ctx.env, falling back to a LocalEnv over row['workspace'].
-        check_score: Optional[float] = None
-        if traj.get('checks') is not None:
-            if self.env is not None and not ep.env_open:
-                raise EpisodeError(f'episode {ep.episode_id!r}: its env session is already closed, so its terminal '
-                                   'checks cannot see the state the agent left behind.')
             try:
-                checks = checks_from_dicts(traj.get('checks'))
+                result = self.on_episode_end(traj, self.env, ep.episode_id)
+                if isinstance(result, dict) and 'scores' in result:
+                    scores = result['scores']
+                    if (not isinstance(scores, (list, tuple)) or not scores
+                            or any(isinstance(s, bool) or not isinstance(s, (int, float)) for s in scores)):
+                        raise ValueError(f'scores must be a non-empty list of numbers, got {scores!r}')
+                    weights = self.episode_end_weights
+                    if weights is not None and len(weights) != len(scores):
+                        raise ValueError(f'episode_end_weights carries {len(weights)} entries but the hook '
+                                         f'returned {len(scores)} scores')
+                    hook_reward = sum(s * w for s, w in zip(scores, weights or [1.0] * len(scores)))
+                    episode_end = result.get('evidence')
+                else:
+                    episode_end = result
             except Exception as exc:
-                raise EpisodeError(f'episode {ep.episode_id!r}: malformed checks column: {exc}') from exc
-            workspace = (
-                self.env.workspace(ep.episode_id) if self.env is not None else str(traj.get('workspace') or ''))
-            report = run_checks(
-                checks,
-                CheckContext(
-                    workspace=workspace, final_answer=_final_answer(traj), env=self.env, episode_id=ep.episode_id))
-            check_score = float(report.score)
-            # Keep the per-check breakdown (n_passed/n_total + failed-item descriptions) for eval
-            # evidence; only the aggregate score feeds rewards.check.
-            traj['check_report'] = report.to_dict()
+                hook_failed = True
+                logger.warning(f'episode {ep.episode_id}: episode_end scoring failed, its env reward is '
+                               f'dropped: {exc}')
         env_reward: Optional[float] = None
         if self.env is not None and ep.env_open:
             env_reward = self.env.close(ep.episode_id)
             ep.env_open = False
-        if ep.sandbox_reward is not None:
-            # Scores the sandbox asked for are env rewards too, folded the same way.
-            env_reward = float(env_reward or 0.0) + ep.sandbox_reward
+        if hook_failed:
+            env_reward = None
+        elif hook_reward is not None:
+            env_reward = float(env_reward or 0.0) + hook_reward
         self._discard(ep.episode_id)
-        # rewards.env / rewards.check are the rollout's own keys.
-        traj['rewards'] = self._with_rewards(traj, env_reward, check_score)
+        # rewards.env is the rollout's own key.
+        traj['rewards'] = self._with_rewards(traj, env_reward)
         if episode_end is not None:
             traj['episode_end'] = episode_end
-        # The frozen rows carry the episode's env reward too: the reward keys belong to
-        # the episode, and every row of it carries the same ones.
+        # The frozen rows carry the episode's env reward too: the reward keys belong to the
+        # episode, and every row of it carries the same ones.
         for row in ep.closed_rows:
-            row['rewards'] = self._with_rewards(row, env_reward, check_score)
+            row['rewards'] = self._with_rewards(row, env_reward)
         rows = list(ep.closed_rows) + [traj]
         _dump_rollout_rows(ep.episode_id, rows)
         extra = {
