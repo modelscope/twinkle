@@ -166,7 +166,7 @@ def _resolve_megatron_fused_logps_target(unwrapped_model):
     if not isinstance(target, BridgeGPTModel):
         return None, f'unsupported megatron model {type(target).__name__}'
     if not getattr(target, 'post_process', False):
-        return None, None
+        return None, 'model chunk is not a post-process stage'
     import inspect
     if 'output_processor' not in inspect.signature(type(unwrapped_model).forward).parameters:
         return None, f'{type(unwrapped_model).__name__}.forward has no output_processor hook'
@@ -212,6 +212,9 @@ def _fused_megatron_logps(hidden, labels, context, temperature, return_entropy):
         tp_group = mpu.get_tensor_model_parallel_group()
     bias = None if getattr(context.output_layer, 'skip_bias_add', False) else context.bias()
     with readable_param(context.weight()) as weight, readable_param(bias) as bias:
+        # vocab_size stays None: the softmax covers the full padded output width, matching
+        # token_logps_from_logits / vocab-parallel CE. Pass the actual vocab size here if the dense
+        # path ever starts masking padded output columns.
         result = chunked_fused_linear_selective_log_softmax(
             hidden,
             weight,
@@ -1003,7 +1006,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             getattr(loss_instance, 'require_logps', True) or bool({'logps', 'entropies'}.intersection(output_fields)))
         fused_requested = (
             self._fused_log_probs and task == 'causal_lm' and not feed_mtp
-            and not getattr(loss_instance, 'fused_lm_head', False) and loss_require_logps
+            and not getattr(loss_instance, 'fused_lm_head', False)
+            and not getattr(loss_instance, 'require_values', False) and loss_require_logps
             and not loss_require_logits and not return_logits
             and not {'logits', 'values'}.intersection(output_fields))
         if fused_requested:

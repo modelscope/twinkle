@@ -56,3 +56,24 @@ def test_fused_loss_without_labels_runs_unpatched():
     fused = SimpleNamespace(fused_lm_head=True, require_logits=True, require_logps=False)
     with _fused_lm_head_context(model, fused, labels=None, wants_logits=False):
         _assert_unpatched(model, model())
+
+
+def test_fused_logps_gate_rejects_losses_requiring_values():
+    from twinkle.model.transformers.transformers import _use_fused_logps
+
+    model = _Model()
+    labels = torch.zeros(2, 5)
+    common = dict(
+        enabled=True,
+        model=model,
+        task='causal_lm',
+        labels=labels,
+        return_logits=False,
+        output_fields=frozenset(),
+        enable_sampling_replay=False,
+        loss_require_logps=True,
+        loss_require_logits=False)
+    plain = SimpleNamespace(require_logits=False, require_logps=True)
+    assert _use_fused_logps(loss_instance=plain, **common)
+    values_loss = SimpleNamespace(require_logits=False, require_logps=True, require_values=True)
+    assert not _use_fused_logps(loss_instance=values_loss, **common)

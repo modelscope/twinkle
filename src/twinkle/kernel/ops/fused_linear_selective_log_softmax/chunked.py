@@ -6,8 +6,12 @@ and the output-projection weight. Unlike the reference path, logits are never ma
 for the whole token batch: forward and backward each hold at most one ``[chunk_rows, V_local]``
 fp32 tile. Supports vocab-parallel TP (weight sharded on dim 0) and an optional bias.
 
-The gradient semantics match the materialized path ``F.linear -> log_softmax -> gather``
-(plus ``entropy = logsumexp - sum(p * z)`` when requested), evaluated in fp32.
+The forward statistics (max, logsumexp, target logit, entropy), logps and entropies are computed
+in fp32. Gradients follow the materialized path ``F.linear -> log_softmax -> gather``: hidden
+gradients accumulate in fp32 before casting, while weight/bias gradients accumulate in the
+weight/bias dtype (matching the dense path's gradient buffer dtype). Under bf16/fp16, token
+chunking changes the GEMM tiling of the weight gradient, so a multi-chunk call may differ from a
+single dense GEMM by O(dtype epsilon) (~0.4% relative for bf16), independent of the chunk count.
 """
 from __future__ import annotations
 
@@ -250,6 +254,11 @@ def chunked_fused_linear_selective_log_softmax(
     Returns:
         ``logps`` (float32) or ``(logps, entropies)`` when ``return_entropy`` is True, with the
         leading shape of ``targets``.
+
+    Note:
+        Forward values are fp32. Hidden gradients are fp32-accumulated; weight/bias gradients
+        accumulate in the weight/bias dtype and can differ from a single dense-output GEMM by
+        O(dtype epsilon) under bf16/fp16 (see module docstring).
     """
     if x.dim() < 2 or weight.dim() != 2:
         raise ValueError(f'x must be at least 2D and weight 2D, got {tuple(x.shape)} and {tuple(weight.shape)}')

@@ -246,6 +246,8 @@ def _use_fused_logps(enabled, model, task, loss_instance, labels, return_logits,
                      enable_sampling_replay, loss_require_logps, loss_require_logits):
     if not enabled or labels is None or getattr(loss_instance, 'fused_lm_head', False):
         return False
+    if getattr(loss_instance, 'require_values', False):
+        return False
     if not get_task_spec(task).requires_logps or not loss_require_logps:
         return False
     if loss_require_logits or return_logits or enable_sampling_replay:
@@ -1127,6 +1129,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         loss_require_values = getattr(loss_instance, 'require_values', False) or 'values' in output_fields
         if get_task_spec(task).requires_logps and labels is not None and loss_require_logps:
             if fused_logps:
+                if loss_require_values:
+                    raise RuntimeError('fused_logps cannot produce the values channel required by this loss')
                 head = outputs.pop('lm_head', None)
                 if head is None:
                     raise RuntimeError('fused_logps requested but the lm_head patch was not installed')
