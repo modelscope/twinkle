@@ -3,6 +3,7 @@
 runs whole episodes.
 """
 import json
+import math
 import queue
 import re
 import threading
@@ -1032,8 +1033,9 @@ class MultiTurnRollout(_AgentProgramMixin):
                 if isinstance(result, dict) and 'scores' in result:
                     scores = result['scores']
                     if (not isinstance(scores, (list, tuple)) or not scores
-                            or any(isinstance(s, bool) or not isinstance(s, (int, float)) for s in scores)):
-                        raise ValueError(f'scores must be a non-empty list of numbers, got {scores!r}')
+                            or any(isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s)
+                                   for s in scores)):
+                        raise ValueError(f'scores must be a non-empty list of finite numbers, got {scores!r}')
                     weights = self.episode_end_weights
                     if weights is not None and len(weights) != len(scores):
                         raise ValueError(f'episode_end_weights carries {len(weights)} entries but the hook '
