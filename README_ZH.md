@@ -92,12 +92,6 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 这个脚本会下载或利用conda，创建一个叫`twinkle-client`的虚拟环境，这个环境可以直接用于远端训练。
 
-如果你需要安装Megatron相关依赖，可以使用如下脚本：
-
-```shell
-sh INSTALL_MEGATRON.sh
-```
-
 ## 教程
 
 | 训练类型                            | 模型框架              | Cookbook 路径                                          |
