@@ -2557,7 +2557,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         original_modules_to_save: List[str] = []
         if isinstance(config_or_dir, str):
             config_or_dir = HubOperation.download_model(config_or_dir)
+            loaded_config = PeftConfig.from_pretrained(config_or_dir)
         else:
+            loaded_config = None
             if isinstance(config_or_dir, dict):
                 config_or_dir = LoraConfig(**config_or_dir)
             # Capture the caller's target spec BEFORE the per-chunk expansion loop (each chunk has its
@@ -2570,9 +2572,28 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         _models = []
         for _model in model:
-            if isinstance(config_or_dir, str):
-                _model = PeftModel.from_pretrained(
-                    _model, config_or_dir, adapter_name=adapter_name, is_trainable=kwargs.get('is_trainable', True))
+            if loaded_config is not None:
+                from copy import deepcopy
+                config = deepcopy(loaded_config)
+                requested_target_modules = getattr(config, 'target_modules', None) or []
+                config._requested_target_modules = requested_target_modules
+                if requested_target_modules:
+                    config.target_modules = self.get_target_modules(
+                        _model,
+                        requested_target_modules,
+                        freeze_llm=freeze_llm,
+                        freeze_vit=freeze_vit,
+                        freeze_aligner=freeze_aligner)
+                modules_to_save = getattr(config, 'modules_to_save', None)
+                if modules_to_save:
+                    config.modules_to_save = self.get_modules_to_save(_model, list(modules_to_save))
+                with peft_config_snapshot(getattr(_model, 'config', None)):
+                    _model = PeftModel.from_pretrained(
+                        _model,
+                        config_or_dir,
+                        adapter_name=adapter_name,
+                        is_trainable=kwargs.get('is_trainable', True),
+                        config=config)
                 config = _model.peft_config
             else:
                 config = config_or_dir
@@ -2916,6 +2937,17 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             expanded += _find_embedding(model)
         if 'all-router' in target_modules:
             expanded += find_router(model)
+
+        # Model family exclusions (e.g. Inkling loop / GLM-5.4 loop gates) come from the bridge's
+        # ModelMeta: they must not become LoRA targets from an all-* keyword. Explicit names stay.
+        meta = getattr(getattr(model, 'config', None), 'model_meta', None)
+        inner = getattr(model, 'module', None)
+        if meta is None and inner is not None:
+            meta = getattr(getattr(inner, 'config', None), 'model_meta', None)
+        excludes = tuple(getattr(meta, 'lora_exclude_modules', ()) or ())
+        if excludes:
+            expanded = [name for name in expanded if not any(key in name for key in excludes)]
+        expanded += [name for name in (getattr(meta, 'lora_extra_modules', ()) or ()) if name not in expanded]
 
         from twinkle.module.optimizer import resolve_megatron_tower_prefixes
         tower_prefixes = resolve_megatron_tower_prefixes([model])

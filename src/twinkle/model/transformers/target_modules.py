@@ -96,10 +96,12 @@ def find_all_linears(model: nn.Module,
         # standard LoRA residual -- exclude them even when extra_layers isinstance-matches them.
         if any(linear_cls in module_name for linear_cls in NON_PLAIN_LINEAR_CLS):
             return False
-        if (extra_layers and isinstance(module, tuple(extra_layers)) or
-            ('linear' in module_name and all(linear_cls not in module_name
-                                             for linear_cls in ignore_linear_cls))) and all(layer not in name
-                                                                                            for layer in ignore_layers):
+        # Class-name matching also catches containers such as *LinearAttention; only leaves can
+        # carry a LoRA residual directly.
+        class_match = ('linear' in module_name and all(linear_cls not in module_name for linear_cls in ignore_linear_cls)
+                       and next(module.children(), None) is None)
+        if (extra_layers and isinstance(module, tuple(extra_layers)) or class_match) and all(
+                layer not in name for layer in ignore_layers):
             return True
         return False
 
