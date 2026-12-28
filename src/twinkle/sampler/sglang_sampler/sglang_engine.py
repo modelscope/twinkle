@@ -56,6 +56,9 @@ class SGLangEngine(BaseSamplerEngine):
     Sleep/wake require ``enable_memory_saver=True`` at startup.
     """
 
+    # Class-level default so lightweight engine doubles created with object.__new__ keep working.
+    pipeline_parallel_size = 1
+
     def __init__(
         self,
         model_id: str,
@@ -561,16 +564,20 @@ class SGLangEngine(BaseSamplerEngine):
         try:
             async for unit in assemble_atomic_units_async(owned_weights(), specs):
                 unit_bytes = sum(tensor.numel() * tensor.element_size() for _, tensor in unit)
-                if bucket and bucket_bytes + unit_bytes >= bucket_limit:
-                    await session.open()
-                    await self._flush_bucket(bucket, flush_cache=False)
-                    bucket, bucket_bytes = [], 0
                 bucket.extend(unit)
                 bucket_bytes += unit_bytes
                 total += len(unit)
+                if bucket_bytes >= bucket_limit:
+                    await session.open()
+                    await self._flush_bucket(bucket, flush_cache=False, use_session=False)
+                    bucket, bucket_bytes = [], 0
             if bucket:
                 await session.open()
-                await self._flush_bucket(bucket, flush_cache=True)
+                await self._flush_bucket(bucket, flush_cache=True, use_session=False)
+            elif total:
+                # Everything went out in full buckets, so the cache still has to be dropped.
+                await session.open()
+                await self._manager.flush_cache()
         finally:
             await session.close()
 
@@ -596,7 +603,7 @@ class SGLangEngine(BaseSamplerEngine):
                 if is_last:
                     items.append((DELTA_STREAM_END_MARKER, torch.zeros(1, dtype=torch.uint8)))
                 await session.open()
-                await self._flush_bucket(items, flush_cache=is_last, load_format=LOADER_FQN)
+                await self._flush_bucket(items, flush_cache=is_last, load_format=LOADER_FQN, use_session=False)
                 applied += 1
         finally:
             await session.close()
@@ -608,7 +615,9 @@ class SGLangEngine(BaseSamplerEngine):
     async def _flush_bucket(self,
                             bucket: List[Tuple[str, torch.Tensor]],
                             flush_cache: bool,
-                            load_format: Optional[str] = None) -> None:
+                            load_format: Optional[str] = None,
+                            *,
+                            use_session: bool = True) -> None:
         """Hand one bucket to sglang, which forwards it to the engine ranks as device IPC handles.
 
         ``monkey_patch_torch_reductions`` (idempotent) maps handles by physical device UUID so TP workers
@@ -632,9 +641,19 @@ class SGLangEngine(BaseSamplerEngine):
             load_format=load_format,
             flush_cache=flush_cache,
         )
-        success, message = await self._manager.update_weights_from_tensor(request, None)
+        success, message = await self._update_bucket_tensors(request, bucket, use_session)
         if not success:
             raise RuntimeError(f'sglang rejected a weight update bucket of {len(bucket)} tensors: {message}')
+
+    async def _update_bucket_tensors(self, request, bucket, use_session: bool):
+        if not use_session:
+            return await self._manager.update_weights_from_tensor(request, None)
+        session = WeightUpdateSession(self._manager)
+        await session.open()
+        try:
+            return await self._manager.update_weights_from_tensor(request, None)
+        finally:
+            await session.close()
 
     @staticmethod
     async def _as_async_iter(weights):

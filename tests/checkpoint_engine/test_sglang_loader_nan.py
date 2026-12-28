@@ -8,6 +8,7 @@ from torch import nn
 
 from twinkle.checkpoint_engine.delta.protocol.wire import DeltaParam, checksum
 from twinkle.checkpoint_engine.delta.rollout.sglang_loader import _assert_no_nan, apply_delta
+from twinkle.sampler.sglang_sampler.weight_sync import DELTA_STREAM_END_MARKER
 
 
 class _CopyModel(nn.Module):
@@ -85,3 +86,12 @@ def test_dense_flush_replaces_the_whole_parameter():
     spec_u8 = torch.frombuffer(bytearray(json.dumps(spec).encode()), dtype=torch.uint8)
     apply_delta(model, [('__delta_spec__', spec_u8), ('__values__', values)])
     torch.testing.assert_close(model.w.detach(), values)
+
+
+def test_delta_stream_end_marker_is_consumed_and_clears_assembler():
+    model = _CopyModel()
+    flush = _indices_flush('w', (4,), [1], [20.0])
+    flush.append((DELTA_STREAM_END_MARKER, torch.zeros(1, dtype=torch.uint8)))
+    apply_delta(model, flush)
+    torch.testing.assert_close(model.w.detach(), torch.tensor([1.0, 20.0, 3.0, 4.0]))
+    assert getattr(model, '_twinkle_delta_atomic_assembler', None) is None
