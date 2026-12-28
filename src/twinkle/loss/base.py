@@ -30,6 +30,97 @@ class Loss:
         """
         return None
 
+    @staticmethod
+    def _transport_device(*values):
+        """Find the accelerator device of the tensors a loss call works on."""
+        import torch
+
+        fallback = None
+        for value in values:
+            found = None
+            if isinstance(value, torch.Tensor):
+                if value.device.type != 'cpu':
+                    return value.device
+                fallback = fallback or value.device
+            elif isinstance(value, dict):
+                found = Loss._transport_device(*value.values())
+            elif isinstance(value, (list, tuple)):
+                found = Loss._transport_device(*value)
+            if found is not None and found.type != 'cpu':
+                return found
+            fallback = fallback or found
+        return fallback
+
+    @classmethod
+    def materialize_transport(cls, value, *, device=None, dtype=None, move_tensors: bool = True):
+        """Turn response-row transport payloads (IPC refs, numpy rows, CPU rows) into tensors.
+
+        ``prepare_kwargs`` uses this before every loss call so individual losses receive ordinary
+        tensors; losses that accept raw rows directly may also call it on their arguments.
+        """
+        import numpy as np
+        import torch
+
+        from twinkle.utils.ipc import CudaIpcRef
+
+        if isinstance(value, CudaIpcRef):
+            tensor = value.rebuild()
+            if device is not None and tensor.device != device:
+                tensor = tensor.to(device)
+            if dtype is not None and tensor.dtype != dtype:
+                tensor = tensor.to(dtype=dtype)
+            return tensor
+        if isinstance(value, np.ndarray):
+            tensor = torch.from_numpy(value)
+            if device is not None and tensor.device != device:
+                if device.type != 'cpu' and tensor.device.type == 'cpu':
+                    staged = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+                    staged.copy_(tensor)
+                    tensor = staged
+                tensor = tensor.to(device)
+            if dtype is not None and tensor.dtype != dtype:
+                tensor = tensor.to(dtype=dtype)
+            return tensor
+        if isinstance(value, torch.Tensor):
+            if not move_tensors:
+                return value
+            if device is not None and value.device != device:
+                if value.device.type == 'cpu' and device.type != 'cpu' and not value.requires_grad:
+                    staged = torch.empty(value.shape, dtype=value.dtype, pin_memory=True)
+                    staged.copy_(value)
+                    value = staged
+                value = value.to(device)
+            if dtype is not None and value.dtype != dtype:
+                value = value.to(dtype=dtype)
+            return value
+        if isinstance(value, list):
+            return [
+                cls.materialize_transport(item, device=device, dtype=dtype, move_tensors=move_tensors)
+                for item in value
+            ]
+        if isinstance(value, tuple):
+            return tuple(
+                cls.materialize_transport(item, device=device, dtype=dtype, move_tensors=move_tensors)
+                for item in value)
+        if isinstance(value, dict):
+            return {
+                key: cls.materialize_transport(item, device=device, dtype=dtype, move_tensors=move_tensors)
+                for key, item in value.items()
+            }
+        return value
+
+    def prepare_kwargs(self, inputs, outputs, kwargs):
+        """Materialize transported loss kwargs once, before loss dispatch."""
+        if not kwargs:
+            return kwargs
+        device = self._transport_device(outputs)
+        if device is None:
+            device = self._transport_device(inputs)
+        return {
+            key: self.materialize_transport(value, device=device, move_tensors=False)
+            for key, value in kwargs.items()
+        }
+
     def micro_batch_scale(self, inputs: list[InputFeature], indices: list[int]) -> float:
         if len(indices) == len(inputs):
             return 1.0

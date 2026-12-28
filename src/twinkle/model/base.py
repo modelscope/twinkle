@@ -604,6 +604,13 @@ class TrainableModel(ABC):
         torch_util.empty_cache()
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def release_ipc_row(self, row_key: str) -> None:
+        """Release one exported CUDA IPC row after the receiver has mapped its handle."""
+        from twinkle.utils.ipc import release_cuda_ipc_row
+
+        release_cuda_ipc_row(row_key)
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def memory_stats(self, *, synchronize: bool = False) -> dict[str, int]:
         """Raw per-rank allocator peaks and host RAM in bytes; no cross-rank reduction."""
         from twinkle import Platform

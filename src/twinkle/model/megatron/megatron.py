@@ -577,7 +577,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
             kwargs['output_fields'] = tuple(output_fields)
         stash_fields = tuple(kwargs.pop('_stash_fields', ()) or ())
-        if kwargs.pop('_logits_on_device', None):
+        if kwargs.pop('_keep_logits_on_device', None):
             logger.warning_once('MegatronModel does not support CUDA IPC logits transport; using host transport.')
         response_rows = self._capture_response_rows(inputs)
         if response_rows is not None:
@@ -955,6 +955,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 zero = torch.zeros((), device=Platform.get_local_device(), dtype=torch.float32)
                 result = {'loss': zero, 'num_tokens': zero.clone()}
             else:
+                current_kwargs = loss_instance.prepare_kwargs(inputs, outputs, current_kwargs)
                 result = loss_instance(inputs, outputs, **current_kwargs)
             # The value task's readout rides 'values' (see above); report it on the logits
             # channel so callers keep one key for "the model's per-position scores".

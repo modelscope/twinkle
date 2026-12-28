@@ -80,7 +80,7 @@ class ModelTeacherScorer(TeacherScorer):
                 if self.logits_ipc:
                     # Teacher and student ranks share physical GPUs: publish the rows as CUDA IPC
                     # handles instead of copying full-vocab logits through host memory.
-                    kwargs['_logits_on_device'] = True
+                    kwargs['_keep_logits_on_device'] = True
             if temperature is not None:
                 kwargs['temperature'] = temperature
             if self.disable_lora:

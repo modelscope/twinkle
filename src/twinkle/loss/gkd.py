@@ -3,7 +3,6 @@ from typing import TYPE_CHECKING, Optional
 
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
-from twinkle.utils.ipc import CudaIpcRef
 
 if TYPE_CHECKING:
     import torch
@@ -429,18 +428,12 @@ class GKDLoss(Loss):
             if len(values) != labels.shape[0]:
                 raise ValueError(f'{name} carries {len(values)} rows for {labels.shape[0]} samples.')
             target_dtype = dtype or student_logits.dtype
+            values = Loss.materialize_transport(values, device=student_logits.device, dtype=target_dtype)
             rows = []
             for row in values:
-                if isinstance(row, CudaIpcRef):
-                    row = row.rebuild()
                 row = row if isinstance(row, torch.Tensor) else torch.as_tensor(row)
                 if row.ndim == 1:
                     row = row.unsqueeze(-1)
-                if row.device.type == 'cpu' and student_logits.device.type == 'cuda' and not row.requires_grad:
-                    # Stage through pinned memory: pageable CPU->GPU is ~5x slower for a full row.
-                    staged = torch.empty(row.shape, dtype=row.dtype, pin_memory=True)
-                    staged.copy_(row)
-                    row = staged
                 rows.append(row.to(device=student_logits.device, dtype=target_dtype))
             return rows
 

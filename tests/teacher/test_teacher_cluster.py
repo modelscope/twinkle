@@ -201,13 +201,13 @@ def test_model_teacher_full_vocab_ipc_opt_in_marks_logits_for_device_stash():
     scorer = ModelTeacherScorer(model, micro_batch_size=1, vocab_size=10, logits_ipc=True)
     scorer.score_gkd([row], [row], topk=None)
     assert model.calls[-1]['_stash_fields'] == ('logits', )
-    assert model.calls[-1]['_logits_on_device'] is True
+    assert model.calls[-1]['_keep_logits_on_device'] is True
 
     topk_model = _ModelStub({'logits': [torch.randn(2, 10)], 'field_frames': {'logits': 'response'}})
     topk_scorer = ModelTeacherScorer(topk_model, micro_batch_size=1, vocab_size=10, logits_ipc=True)
     topk_scorer.score_gkd([row], [row], topk=2)
     assert '_stash_fields' not in topk_model.calls[-1]
-    assert '_logits_on_device' not in topk_model.calls[-1]
+    assert '_keep_logits_on_device' not in topk_model.calls[-1]
 
 
 class _RecordingScorer:

@@ -255,6 +255,26 @@ def test_ipc_logits_gate_and_handle_validation(monkeypatch):
         ipc.CudaIpcRef((None, ()), 'uuid').rebuild()
 
 
+def test_cuda_ipc_rebuild_releases_exported_row(monkeypatch):
+    import torch
+
+    from twinkle.checkpoint_engine import ipc_handle
+    from twinkle.utils import ipc
+
+    released = []
+
+    class _Owner:
+        release_ipc_row = SimpleNamespace(remote=released.append)
+
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda index: SimpleNamespace(uuid='gpu-uuid'))
+    monkeypatch.setattr(ipc_handle, 'rebuild_ipc', lambda handle, target: torch.ones(2, 3))
+    ref = ipc.CudaIpcRef((lambda *args: None, [None] * 6 + [0]), 'gpu-uuid', row_key='row-0', owner=_Owner())
+    tensor = ref.rebuild()
+    assert tensor.shape == (2, 3)
+    assert released == ['row-0']
+
+
 def test_hccl_socket_env_scope_restores_an_existing_layout(monkeypatch):
     monkeypatch.setenv('HCCL_IF_BASE_PORT', '11111')
     layout = dict(zip(HCCL_SOCKET_ENV_KEYS, ('22222', '42000-42511', '52000-52511'), strict=True))

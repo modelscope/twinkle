@@ -377,3 +377,23 @@ class TestGRPOValidateInputs:
         assert torch.isfinite(result['loss'])
         result['loss'].backward()
         assert torch.isfinite(outputs['logps'].grad).all()
+
+
+def test_loss_prepare_kwargs_materializes_transport_rows(monkeypatch):
+    from twinkle.loss.base import Loss
+    from twinkle.utils.ipc import CudaIpcRef
+
+    monkeypatch.setattr(CudaIpcRef, 'rebuild', lambda self: torch.ones(2, 3))
+
+    class _Loss(Loss):
+        pass
+
+    kwargs = {
+        'teacher_logits': [np.arange(6, dtype=np.float16).reshape(2, 3), CudaIpcRef((None, ()), 'cpu')],
+        'topk': 2,
+    }
+    prepared = _Loss().prepare_kwargs([], {'logits': torch.zeros(1, 2, 3)}, kwargs)
+    assert [type(row) for row in prepared['teacher_logits']] == [torch.Tensor, torch.Tensor]
+    assert prepared['teacher_logits'][0].dtype == torch.float16
+    assert prepared['teacher_logits'][1].shape == (2, 3)
+    assert prepared['topk'] == 2

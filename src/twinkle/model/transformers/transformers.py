@@ -1473,16 +1473,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     fails loudly.
                 _stash_fields: Internal response-frame channels to lift to worker-side object
                     references so a heavy forward result is not serialized twice by a caller.
+                _keep_logits_on_device: Internal flag requesting device IPC transport for
+                    response logits; ignored when the platform cannot provide it.
         Returns:
             The output of the model forward.
         """
         stash_fields = tuple(kwargs.pop('_stash_fields', ()) or ())
-        if kwargs.get('_logits_on_device'):
+        if kwargs.get('_keep_logits_on_device'):
             from twinkle.utils.ipc import cuda_ipc_supported
 
             if not cuda_ipc_supported():
-                kwargs.pop('_logits_on_device', None)
-        keep_logits_on_device = bool(kwargs.get('_logits_on_device', False))
+                kwargs.pop('_keep_logits_on_device', None)
+        keep_logits_on_device = bool(kwargs.get('_keep_logits_on_device', False))
         config = MicroBatchConfig.from_kwargs(kwargs)
         _, output_fields, _ = self.resolve_output_frame_request(kwargs)
         if output_fields is not None:
@@ -1590,7 +1592,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         output_frame = kwargs.pop('output_frame', 'sequence')
         output_fields = frozenset(kwargs.pop('output_fields', None) or ())
         response_rows = kwargs.pop('_response_rows', None)
-        keep_logits_on_device = bool(kwargs.pop('_logits_on_device', False))
+        keep_logits_on_device = bool(kwargs.pop('_keep_logits_on_device', False))
         if keep_logits_on_device:
             from twinkle.utils.ipc import cuda_ipc_supported
 
@@ -1886,6 +1888,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         inputs = status.inputs
         outputs = status.outputs
         assert inputs is not None and outputs is not None, 'Cannot calculate loss of empty inputs and outputs'
+        kwargs = loss_instance.prepare_kwargs(inputs, outputs, kwargs)
         result = loss_instance(inputs, outputs, **kwargs)
         main_loss = result['loss']
         raw_counts = result['num_tokens']
