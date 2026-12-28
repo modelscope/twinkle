@@ -502,14 +502,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Gated worker-side so the flag is honored under Ray too, where a driver-side post-construction
         # reach into ``model.model`` only touches the proxy stub and silently no-ops.
         if gradient_checkpointing:
-            gc_kwargs = gradient_checkpointing_kwargs
-            if not gc_kwargs or 'use_reentrant' not in gc_kwargs:
-                # Match v4's trainer default: plain DDP needs non-reentrant checkpointing (reentrant + DDP marks
-                # a variable ready twice); FSDP, deepspeed and single-process runs keep the transformers default.
-                strategy = self.strategy
-                if (type(strategy).__name__ == 'AccelerateStrategy' and strategy._get_fsdp_plugin() is None
-                        and getattr(strategy.accelerator, 'num_processes', 1) > 1):
-                    gc_kwargs = {**(gc_kwargs or {}), 'use_reentrant': False}
+            gc_kwargs = self.strategy.adjust_gradient_checkpointing_kwargs(gradient_checkpointing_kwargs)
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
         vision_tower_names = self.model_arch.get('vision_tower')
         if vit_gradient_checkpointing is not None and vision_tower_names:
@@ -692,8 +685,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     initialize(param)
 
     def _should_init_empty_pretrained_model_on_this_rank(self) -> bool:
-        use_rank0_broadcast = getattr(self.strategy, 'use_rank0_pretrained_broadcast', lambda: False)
-        if not (use_rank0_broadcast() and dist.is_available() and dist.is_initialized()):
+        if not (self.strategy.use_rank0_pretrained_broadcast() and dist.is_available() and dist.is_initialized()):
             return False
         return not self.strategy.is_pretrained_loading_source()
 
@@ -807,15 +799,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # into the exception string and that dump swallows the real traceback.
         return f'{type(self).__name__}(model_id={getattr(self, "model_id", None)!r})'
 
-    def _fill_deepspeed_auto(self, kwargs: Dict[str, Any]) -> None:
-        """Give a DeepSpeed strategy the call's batch geometry before the first wrap.
+    def _fill_strategy_auto(self, kwargs: Dict[str, Any]) -> None:
+        """Give the strategy the call's batch geometry before the first wrap.
 
-        The strategy needs micro_batch_size and gradient_accumulation_steps to resolve its
-        config's "auto" placeholders before zero.Init / prepare run.
+        DeepSpeed needs micro_batch_size and gradient_accumulation_steps to resolve its config's
+        "auto" placeholders before zero.Init / prepare run.
         """
-        fill = getattr(self.strategy, 'fill_auto', None)
-        if fill is None:
-            return
         micro_batch_size = kwargs.get('micro_batch_size')
         if micro_batch_size is None:
             inputs = kwargs.get('inputs')
@@ -825,7 +814,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             ga = getattr(group, 'gradient_accumulation_steps', None)
             if ga:
                 break
-        fill(int(micro_batch_size), int(ga or 1))
+        self.strategy.fill_auto(int(micro_batch_size), int(ga or 1))
 
     def _prepare_model_for_training(self):
         """Run the loader's ``prepare_model_for_training`` once, before any state_dict is read.
@@ -964,12 +953,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             return
         self._ensure_optimizer_dp_groups()
         model = self.strategy.unwrap_model(self.model)
-        ep_fsdp_mesh = getattr(self.strategy, 'ep_fsdp_device_mesh', None)
         apply_expert_parallel(
             model,
             self.device_mesh,
             config=self._expert_parallel_config,
-            ep_fsdp_device_mesh=ep_fsdp_mesh,
+            ep_fsdp_device_mesh=self.strategy.ep_fsdp_device_mesh,
         )
         self._expert_parallel_applied = True
 
@@ -1326,7 +1314,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         task = kwargs.pop('task', 'causal_lm')
         loss_key = kwargs.pop('loss_key', None)
         optimizer_config = self.optimizer_group[adapter_name]
-        self._fill_deepspeed_auto(kwargs)
+        self._fill_strategy_auto(kwargs)
         self._lazy_wrap_model()
         if not inputs:
             raise ValueError('inputs empty, check your DataLoader outputs')
@@ -1573,7 +1561,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Accepted for backend parity with Megatron's empty-loss probe; this path never calls the
         # loss, so just pop it so it does not linger in eval_status.forward_kwargs.
         kwargs.pop('compute_loss', None)
-        self._fill_deepspeed_auto(kwargs)
+        self._fill_strategy_auto(kwargs)
         self._lazy_wrap_model()
         if not getattr(self, '_eval_mode', False) and self.model.training:
             self.model.eval()
@@ -2226,8 +2214,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             num_tokens = sum(num_tokens)
             parameters = list(self._get_trainable_parameters(adapter_name).values())
 
-            ep_clip_kwargs = self.strategy.get_ep_clip_kwargs(self.model) if hasattr(
-                self.strategy, 'get_ep_clip_kwargs') else {}
+            ep_clip_kwargs = self.strategy.get_ep_clip_kwargs(self.model)
 
             grad_norm = normalize_and_clip_grad_norm(
                 parameters,
@@ -2673,8 +2660,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             if lm_head and lm_head not in muon_config.exclude_keys:
                 muon_config.exclude_keys = list(muon_config.exclude_keys) + [lm_head]
             params = create_muon_param_groups(params, muon_config, model=self.strategy.unwrap_model(self.model))
-        if hasattr(self.strategy, 'adjust_optimizer_kwargs'):
-            kwargs = self.strategy.adjust_optimizer_kwargs(optimizer_cls, kwargs)
+        kwargs = self.strategy.adjust_optimizer_kwargs(optimizer_cls, kwargs)
         optimizer_config.optimizer = construct_class(
             optimizer_cls,
             Optimizer,
@@ -2858,7 +2844,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             save_total_limit=save_total_limit)
         checkpoint_dir = lease.path
         with lease:
-            if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
+            if self.strategy.use_rank0_pretrained_broadcast():
                 # Initial adapter snapshots precede the first forward. Materialize on every
                 # rank before state-dict collectives: non-source ranks still hold meta tensors.
                 self._lazy_wrap_model()
@@ -3631,7 +3617,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # PEFT counts param.numel() (the DTensor's logical shape); EP slices the Parameter BEFORE
         # FSDP wraps it, so an _ep_patched experts subtree is undercounted by ep_size -- compensate.
         strategy = getattr(self, 'strategy', None)
-        ep_mesh = getattr(strategy, 'ep_fsdp_device_mesh', None) if strategy is not None else None
+        ep_mesh = strategy.ep_fsdp_device_mesh if strategy is not None else None
         ep_size = ep_mesh['ep'].size() if ep_mesh is not None else 1
 
         ep_param_ids: set = set()
@@ -3711,7 +3697,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def prepare_for_lending(self) -> None:
         """Merge FSDP adapters before their shards leave the accelerator for device lending."""
-        if not isinstance(self.strategy, NativeFSDPStrategy) or getattr(self, '_lent_merged_model', None) is not None:
+        if not self.strategy.keeps_adapter_merged_while_lent() or getattr(self, '_lent_merged_model', None) is not None:
             return
         self._lazy_wrap_model()
         model = self.strategy.unwrap_model(self.model)
@@ -3746,7 +3732,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Wrapping stays lazy, as in save(): only the rank0 broadcast build materializes here,
         # because its non-source ranks hold meta tensors until the wrap.
         self._prepare_model_for_training()
-        if isinstance(self.strategy, NativeFSDPStrategy) and self.strategy.use_rank0_pretrained_broadcast():
+        if self.strategy.use_rank0_pretrained_broadcast():
             self._lazy_wrap_model()
         if adapter_name is None:
             adapter_name = self._get_default_group()

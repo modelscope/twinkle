@@ -72,6 +72,7 @@ def wrapper():
         wrap_model=lambda model, *optimizers: (model, *optimizers),
         unwrap_model=lambda model: model,
         readout_forward=TransformerStrategyBase.readout_forward.__get__(wrapper),
+        fill_auto=lambda *args: None,
     )
     groups = {}
     for name, parameter in zip(('a', 'b'), model.lm_head.parameters()):

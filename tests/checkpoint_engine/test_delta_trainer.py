@@ -237,6 +237,9 @@ class _Strategy:
     def read_chunk_bytes(self):
         return None
 
+    def use_rank0_pretrained_broadcast(self):
+        return False
+
 
 def test_full_sync_baseline_also_stages_cpu_offloaded_dtensor(monkeypatch):
     from twinkle.model.transformers.transformers import TransformersModel

@@ -12,13 +12,10 @@ from .base import DeltaTrainerBackend, TensorShards, TensorWeights
 def validate_fsdp2(owner) -> None:
     from torch.distributed.tensor import DTensor
 
-    from twinkle.model.transformers.strategy.accelerate import AccelerateStrategy
-    from twinkle.model.transformers.strategy.native_fsdp import NativeFSDPStrategy
-
     platform_name = Platform.get_platform().__name__
     if platform_name not in ('GPU', 'NPU'):
         raise ValueError(f'delta_sharded requires GPU or NPU trainer actors, got platform {platform_name!r}')
-    if not isinstance(owner.strategy, (NativeFSDPStrategy, AccelerateStrategy)):
+    if not owner.strategy.uses_dtensor_sharding():
         raise ValueError('delta_sharded requires native or Accelerate FSDP2')
     model = owner.strategy.unwrap_model(owner.model)
     if getattr(model, 'peft_config', None) or getattr(model.config, 'quantization_config', None):

@@ -104,23 +104,21 @@ class NativeFSDPStrategy(TransformerStrategyBase):
         if not (enable_ep and self.use_rank0_pretrained_broadcast()):
             return
         is_source_rank = self.is_pretrained_loading_source()
-        self.set_rank0_pre_ep_full_state_dict(clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {})
+        self._rank0_pre_ep_full_state_dict = clone_state_dict_to_cpu(model.state_dict()) if is_source_rank else {}
         self._pre_ep_state_captured = True
 
-    def set_rank0_pre_ep_full_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
-        self._rank0_pre_ep_full_state_dict = state_dict
-
-    def set_adapter_full_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
-        self._adapter_full_state_dict = state_dict
-
     def load_peft_weights(self, model, adapter_weights: Mapping[str, torch.Tensor], adapter_name: str) -> None:
-        from peft.utils import set_peft_model_state_dict
-
         fsdp_world_size = self.device_mesh.fsdp_world_size if self.device_mesh is not None else 1
         if fsdp_world_size > 1:
             _load_peft_weights_for_native_fsdp2(model, adapter_weights, adapter_name, self)
         else:
-            set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
+            super().load_peft_weights(model, adapter_weights, adapter_name)
+
+    def uses_dtensor_sharding(self) -> bool:
+        return True
+
+    def keeps_adapter_merged_while_lent(self) -> bool:
+        return True
 
     def _build_ep_fsdp_device_mesh(self, ep_size: Optional[int] = None) -> Optional[TorchDeviceMesh]:
         if self.device_mesh is None:
@@ -1032,7 +1030,7 @@ def _load_peft_weights_for_native_fsdp2(model, adapter_weights: Mapping[str, tor
     from peft.utils import set_peft_model_state_dict
     from torch.distributed.tensor import DTensor, distribute_tensor
 
-    ep_fsdp_mesh = getattr(strategy, 'ep_fsdp_device_mesh', None)
+    ep_fsdp_mesh = strategy.ep_fsdp_device_mesh
     ep_world_size = ep_fsdp_mesh['ep'].size() if ep_fsdp_mesh is not None else 1
     ep_rank = ep_fsdp_mesh['ep'].get_local_rank() if ep_world_size > 1 else 0
 
@@ -1053,9 +1051,8 @@ def _load_peft_weights_for_native_fsdp2(model, adapter_weights: Mapping[str, tor
             direct_weights[model_key] = value
         converted_weights[key] = value
 
-    set_adapter_full_state = getattr(strategy, 'set_adapter_full_state_dict', None)
-    if set_adapter_full_state is not None and full_adapter_source:
-        set_adapter_full_state(full_adapter_source)
+    if full_adapter_source:
+        strategy._adapter_full_state_dict = full_adapter_source
 
     if _has_param_wrapper_without_base_weight(model):
         model.load_state_dict(direct_weights, strict=False)
