@@ -1410,12 +1410,12 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         prefix_batch = None
         varlen = False
         shared_gdn = False
-        mesh = self.device_mesh
         if (share_prefix and task == 'causal_lm' and not processor.padding_free
                 and not getattr(self, '_enable_sp', False) and self.sp_strategy is None
                 and not getattr(loss_instance, 'fused_lm_head', False) and router_replay_mode in (None, 'disabled')
                 and routed_experts is None and replay_mask is None
-                and (mesh is None or max(mesh.cp_world_size, mesh.tp_world_size, mesh.pp_world_size) <= 1) and not any(
+                and (self.device_mesh is None or max(self.device_mesh.cp_world_size, self.device_mesh.tp_world_size,
+                                                     self.device_mesh.pp_world_size) <= 1) and not any(
                     isinstance(module, torch.nn.Dropout) and module.training and module.p
                     for module in unwrapped_model.modules())):
             from .prefix_sharing import pack_shared_prefix
