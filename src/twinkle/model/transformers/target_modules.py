@@ -251,6 +251,24 @@ def expand_dense_all_linear(model: nn.Module, config, model_arch: dict[str, Any]
     from transformers.pytorch_utils import Conv1D
 
     base_model = _unwrap_peft(model)
+    # A stacked 3D weight (fused MoE experts) is not an nn.Linear, so all-linear silently adapts none
+    # of it; target_parameters is the only way in. Say so instead of training zero expert adapters.
+    declared = set(getattr(config, 'target_parameters', None) or ())
+    stacked = []
+    for module_name, module in base_model.named_modules():
+        if 'conv' in type(module).__name__.lower():
+            continue
+        for param_name, param in module.named_parameters(recurse=False):
+            if param.ndim != 3:
+                continue
+            full = f'{module_name}.{param_name}' if module_name else param_name
+            if any(full == t or full.endswith('.' + t) for t in declared):
+                continue
+            stacked.append(full)
+    if stacked:
+        logger.warning(f'all-linear does not adapt {len(stacked)} stacked (3D) weight parameters, '
+                       f'e.g. {stacked[:3]}: they are not nn.Linear. Pass target_parameters to adapt '
+                       'them, otherwise fused MoE experts train no adapter at all.')
     # Preserve PEFT's native expansion unless quantized linears are invisible to it.
     invisible = any(
         'linear' in type(module).__name__.lower() and not isinstance(module, (nn.Linear, Conv1D, BaseTunerLayer))

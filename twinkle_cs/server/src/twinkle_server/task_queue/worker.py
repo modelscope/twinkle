@@ -8,7 +8,7 @@ import traceback
 from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import replace
-from ray.exceptions import RayActorError, RayTaskError
+from ray.exceptions import RayActorError
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.exceptions import (BackendBusyError, BatchSizeError, CheckpointScratchUnavailableError,
                                        EndpointUnavailableError, FullModeBusyError, InputTokensExceededError,
@@ -18,6 +18,7 @@ from twinkle_server.exceptions import (BackendBusyError, BatchSizeError, Checkpo
 from twinkle_server.identity import current_tenant_fingerprint
 from twinkle_server.state.backend.base import ConcurrencyError
 from twinkle_server.state.models import FutureFailureRecord
+from twinkle_server.task_errors import exception_summary
 from twinkle_server.task_queue.backend_gate import BACKEND_TIMEOUT_EXCEPTIONS
 from twinkle_server.telemetry.metrics import METERED_TASK_TYPES
 from twinkle_server.telemetry.tracing import get_trace_id, set_span_error, traced_operation
@@ -46,22 +47,6 @@ async def _cancel_and_drain(execution: asyncio.Task) -> None:
             break
     if not execution.cancelled():
         execution.exception()
-
-
-def _exception_summary(exc: BaseException) -> str:
-    """Build a single-line summary, unwrapping only Ray's transport wrapper.
-
-    A RayTaskError's ``cause`` holds the actionable error; elsewhere ``raise X from e``
-    is a deliberate message and must not be replaced by its inner cause.
-    """
-    cause = None
-    if isinstance(exc, RayTaskError):
-        cause = getattr(exc, 'cause', None)
-        if not isinstance(cause, BaseException):
-            cause = exc.__cause__
-    if isinstance(cause, BaseException):
-        return f'{type(cause).__name__}: {cause}'
-    return f'{type(exc).__name__}: {exc}'
 
 
 def _reason_code_for_server_error(exc: TwinkleServerError) -> str:
@@ -622,7 +607,7 @@ class ComputeWorker:
             except RayActorError as exc:
                 task_status = 'failed'
                 set_span_error(span, 'backend_actor_died')
-                error = _exception_summary(exc)
+                error = exception_summary(exc)
                 logger.error(
                     f'[ComputeWorker] Task {task.request_id} FAILED after {exec_time:.2f}s, '
                     f'type={task_type}, error={type(exc).__name__}',
@@ -642,7 +627,7 @@ class ComputeWorker:
             except Exception as exc:
                 task_status = 'failed'
                 set_span_error(span, type(exc).__name__)
-                error = _exception_summary(exc)
+                error = exception_summary(exc)
                 logger.error(
                     f'[ComputeWorker] Task {task.request_id} FAILED after {exec_time:.2f}s, '
                     f'type={task_type}, error={type(exc).__name__}',

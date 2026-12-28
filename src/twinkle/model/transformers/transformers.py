@@ -843,10 +843,26 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             prepare(self.strategy.unwrap_model(self.model), self.strategy)
         self._model_prepared = True
 
+    def _settle_hub_kernels(self) -> None:
+        """Complete hub kernelization once, before the first scoring forward.
+
+        transformers kernelizes on a train-mode flip and does not uninstall on the way back, so a
+        model loaded in inference mode scores the first old-logp batch on the torch reference while
+        the training pass already runs the fused kernel (measured max|delta logp| 1.822 on Qwen3.5).
+        One flip here, restoring the previous mode, puts both lanes on the kernel path.
+        """
+        model = self.model.get_base_model() if isinstance(self.model, PeftModel) else self.model
+        if not getattr(model, 'use_kernels', False):
+            return
+        was_training = model.training
+        model.train(True)
+        model.train(was_training)
+
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
             # Tuning has established requires_grad; placement must finish before EP/FSDP captures state.
             self._prepare_model_for_training()
+            self._settle_hub_kernels()
             optimizer_groups = [og for og in self.optimizer_group.values() if og.optimizer is not None]
             self.strategy.capture_pre_ep_state_if_needed(self.model, enable_ep=self._enable_expert_parallel)
             self._maybe_apply_expert_parallel()
@@ -3344,7 +3360,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # or a single LoraConfig.  Normalize to a single config.
         if isinstance(config, dict):
             config = config.get(adapter_name, next(iter(config.values())))
-        return config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        # PEFT itself declares stacked-parameter targets through target_parameters, which is the fused
+        # (3D) MoE form, so the sampler can forward the tensors without inspecting any key.
+        _peft_config['moe_lora_fused'] = bool(getattr(config, 'target_parameters', None))
+        return _peft_config
 
     @remote_function(collect='first', lazy_collect=False)
     @timed

@@ -20,6 +20,7 @@ from twinkle.utils import get_logger
 from ..base import ModelLoaderProtocol, accept_head_modules_to_save, split_head_adapter_key
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj
+from .strategy import DeepSpeedStrategy
 from .transformers import CHECKPOINT_ADAPTER_NAME, OptimizerGroup, TransformersModel, _default_adapter_name
 
 logger = get_logger()
@@ -37,9 +38,10 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             config: Optional[PretrainedConfig] = None,
             device_mesh: Optional[DeviceMesh] = None,
             mixed_precision: Literal['no', 'fp8', 'fp16', 'bf16'] = 'bf16',
-            strategy: Literal['accelerate', 'native_fsdp'] = 'accelerate',
+            strategy: Literal['accelerate', 'native_fsdp', 'deepspeed'] = 'accelerate',
             ddp_config: Dict[str, Any] = None,
             fsdp_config: Dict[str, Any] = None,
+            deepspeed_config: Dict[str, Any] = None,
             lora_config: Dict[str, Any] = None,
             grad_scaler_config: Dict[str, Any] = None,
             memory_efficient_init: bool = False,
@@ -85,7 +87,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         for _role in ('language_model', 'vision_tower', 'aligner'):
             _value = self.model_arch.get(_role)
             self.model_arch[_role] = [_value] if isinstance(_value, str) else list(_value or [])
-        self._decide_strategy(strategy)
+        # Named above so it cannot leak into from_pretrained; the loader decides whether zero3
+        # partitioning must wait for prepare_model_for_training (same seam as TransformersModel).
+        self._decide_strategy(strategy, deepspeed_config=deepspeed_config, model_loader=model_loader)
         self.grad_scaler_config = grad_scaler_config
         self.lora_config = lora_config
         if model_id is not None:
@@ -421,10 +425,18 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     @remote_function(collect='first')
     def get_state_dict(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        return self.multi_adapter.get_state_dict(kwargs.get('adapter_name'))
+        with self._adapter_read_scope():
+            return self.multi_adapter.get_state_dict(kwargs.get('adapter_name'))
+
+    def _adapter_read_scope(self):
+        # ZeRO-3 leaves a partitioned parameter's data as an empty 1D shard, while MultiLora slices the
+        # rank axis on the full layout; gather the trainable adapter/head parameters before reading.
+        unwrapped = self.strategy.unwrap_model(self.model)
+        return self.strategy.params_for_read(self.model, [p for p in unwrapped.parameters() if p.requires_grad])
 
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
-        adapter_state = self.multi_adapter.get_state_dict(adapter_name)
+        with self._adapter_read_scope():
+            adapter_state = self.multi_adapter.get_state_dict(adapter_name)
         # CPU weights may still share storage with the live slot while an async save is pending.
         return {
             key: torch_util.to_local_tensor(value).detach().to('cpu', copy=True)
@@ -451,6 +463,17 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
 
     def _optimizer_state_transform(self, adapter_name: str, for_load: bool):
         return self.multi_adapter.optimizer_state_transform(adapter_name, for_load)
+
+    def _optimizer_checkpoint_kwargs(self, adapter_name: str, optimizer: Optimizer, for_load: bool) -> Dict[str, Any]:
+        if isinstance(self.strategy, DeepSpeedStrategy):
+            # An engine checkpoint round-trips state under DeepSpeed's own names and live shapes, so it
+            # refuses the tenant renaming and the max_r->r reshape; keep the slot layout and say so.
+            logger.warning(
+                'DeepSpeed engine checkpoints keep the live multi-LoRA slot layout: the tenant name mapping and '
+                'the max_r->r optimizer reshape are not applied, so this optimizer state resumes only into the '
+                'same slot layout.')
+            return {}
+        return super()._optimizer_checkpoint_kwargs(adapter_name, optimizer, for_load)
 
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The bound tenant's head weights out of its slot, under slot-independent

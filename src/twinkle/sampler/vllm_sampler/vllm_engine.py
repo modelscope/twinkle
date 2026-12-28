@@ -370,8 +370,8 @@ class VLLMEngine(BaseSamplerEngine):
 
         engine_config.update(self.engine_kwargs)
         if self.enable_lora:
-            # vLLM loads fused (3D) MoE LoRA only through its mixed format, and twinkle publishes packed
-            # per-expert MoE LoRA that relies on that path. Default it on; an explicit caller value wins.
+            # vLLM loads fused (3D) MoE LoRA only through its mixed format, and the upstream format
+            # owner publishes that form. Default it on; an explicit caller value wins.
             engine_config.setdefault('enable_mixed_moe_lora_format', True)
         weight_transfer = engine_config.get('weight_transfer_config')
         backend = (

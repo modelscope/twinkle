@@ -58,6 +58,25 @@ _TRACEBACK_MAX = 65536
 _TRUNCATION_MARKER = '...[traceback truncated, tail kept]...\n'
 
 
+def exception_summary(exc: BaseException) -> str:
+    """Build a single-line summary, unwrapping only Ray's transport wrapper.
+
+    A RayTaskError's ``cause`` holds the actionable error; elsewhere ``raise X from e``
+    is a deliberate message and must not be replaced by its inner cause. Head-truncating the
+    wrapped string instead would keep the ``ray::`` header and drop the actionable tail.
+    """
+    from ray.exceptions import RayTaskError
+
+    cause = None
+    if isinstance(exc, RayTaskError):
+        cause = getattr(exc, 'cause', None)
+        if not isinstance(cause, BaseException):
+            cause = exc.__cause__
+    if isinstance(cause, BaseException):
+        return f'{type(cause).__name__}: {cause}'
+    return f'{type(exc).__name__}: {exc}'
+
+
 def trim_traceback(text: str) -> str:
     """Keep the tail of an over-long traceback (innermost frames are densest)."""
     if len(text) <= _TRACEBACK_MAX:

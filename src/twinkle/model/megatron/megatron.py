@@ -2481,7 +2481,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # Only write adapter_config for a real PEFT adapter: merge_lora saves merged weights with
             # adapter_name='' while still PeftModel-wrapped; peft_config[''] would raise KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                config = self._adapter_config_for_save(model[0].peft_config[adapter_name], saved_keys)
+                # The bridge owns the adapter's key format, so it reports the mount scope; an older
+                # bridge that reports none falls back to the caller's requested targets below.
+                mount_scope = getattr(self.strategy.bridge, 'peft_mount_scope', None)
+                config = self._adapter_config_for_save(model[0].peft_config[adapter_name],
+                                                       mount_scope(saved_keys) if mount_scope else None)
                 if head_adapter_keys:
                     from dataclasses import replace
                     from safetensors.torch import load_file, save_file
@@ -2504,47 +2508,38 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             lease.run(_write_configs)
 
     @staticmethod
-    def _adapter_config_for_save(config: PeftConfig, saved_keys=None) -> PeftConfig:
+    def _adapter_config_for_save(config: PeftConfig, mount_scope=None) -> PeftConfig:
         """The adapter config a checkpoint records, carrying the LoRA scope its reload can act on.
 
         The config in use holds this host's expansion of the caller's target spec (per chunk, with
-        backend-specific module names), which means nothing where the adapter is reloaded. With
-        ``saved_keys`` (the keys of the adapter file) the config names exactly what the file holds:
-        the module of every LoRA pair, and for stacked experts the parameter each fused pair adapts.
-        PEFT then injects nothing the file does not carry -- a keyword such as ``all-linear`` would
-        also wrap the layers that were not trained. Without keys (a bridge that reports none, a
-        Megatron-format checkpoint) the caller's request, kept on the config as
-        ``_requested_target_modules``, is recorded instead; an adapter added from a directory carries
-        none and keeps the widest keyword.
+        backend-specific module names), which means nothing where the adapter is reloaded. The bridge
+        owns the exported key format and reports ``mount_scope`` (target_modules / target_parameters),
+        so the config names exactly what the file holds and PEFT injects nothing the file does not
+        carry -- a keyword such as ``all-linear`` would also wrap the layers that were not trained.
+        Without a scope (a bridge that reports none, a Megatron-format checkpoint) the caller's
+        request, kept on the config as ``_requested_target_modules``, is recorded instead; an adapter
+        added from a directory carries none and keeps the widest keyword.
         """
         from dataclasses import replace
-        from mcore_bridge.utils.moe_lora_layout import fused_expert_lora_parameters
 
         changes = {}
-        if saved_keys:
-            modules, parameters = set(), set()
-            fused = fused_expert_lora_parameters(saved_keys)
-            for key, parameter in fused.items():
-                parameters.add(parameter.replace('base_model.model.', '', 1))
-            for key in saved_keys:
-                # A fused expert pair is declared through target_parameters. Naming its owner module
-                # in target_modules too makes peft refuse the mount: _raise_target_parameter_target_
-                # module_collision fires when one layer is hit by both lists.
-                if key in fused:
-                    continue
-                match = re.match(r'^(?P<module>.+)\.lora(?:_embedding)?_A\.weight$', key)
-                if match:
-                    modules.add(match['module'].replace('base_model.model.', '', 1))
-            if modules or parameters:
-                changes['target_modules'] = sorted(modules)
-                if parameters:
-                    if 'target_parameters' not in config.__dataclass_fields__:
-                        raise ValueError('This adapter adapts the stacked experts of a layer, which the installed peft '
-                                         'loads through LoraConfig.target_parameters; upgrade peft to load or merge '
-                                         'it.')
-                    changes['target_parameters'] = sorted(parameters)
+        if mount_scope and (mount_scope['target_modules'] or mount_scope['target_parameters']):
+            changes['target_modules'] = mount_scope['target_modules']
+            if mount_scope['target_parameters']:
+                if 'target_parameters' not in config.__dataclass_fields__:
+                    raise ValueError('This adapter adapts the stacked experts of a layer, which the installed peft '
+                                     'loads through LoraConfig.target_parameters; upgrade peft to load or merge '
+                                     'it.')
+                changes['target_parameters'] = mount_scope['target_parameters']
         if 'target_modules' not in changes:
             changes['target_modules'] = getattr(config, '_requested_target_modules', None) or 'all-linear'
+        from twinkle.model.tasks import NATIVE_HEAD_MODULE_NAMES
+        requested = getattr(config, '_requested_modules_to_save', None) or []
+        hf_head = next((n for n in requested if n in NATIVE_HEAD_MODULE_NAMES and n != 'output_layer'), None)
+        mts = list(config.modules_to_save or [])
+        if hf_head and 'output_layer' in mts:
+            # Reload (peft on the HF model, vLLM's whitelist) knows the HF name, not mcore's.
+            changes['modules_to_save'] = [hf_head if n == 'output_layer' else n for n in mts]
         return replace(config, **changes)
 
     def _save_megatron_format(self, output_dir: str, adapter_name: str, lora_converter=None):
@@ -2654,6 +2649,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # The loop overwrites target_modules on this very object with each chunk's expansion. The
             # request stays reachable beside it: it is what a saved adapter_config has to record.
             config_or_dir._requested_target_modules = original_target_modules
+            config_or_dir._requested_modules_to_save = original_modules_to_save
 
         _models = []
         for _model in model:
@@ -2938,6 +2934,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
         config.target_modules = target_modules
         _peft_config['target_modules'] = target_modules
+        # The bridge owns the exported expert layout; declare it so the sampler forwards the tensors
+        # without inspecting them. vLLM's PEFTHelper drops unknown keys, so this ride-along is safe.
+        hf_experts_fused = getattr(self.strategy.bridge, 'hf_experts_fused', None)
+        _peft_config['moe_lora_fused'] = bool(hf_experts_fused()) if hf_experts_fused else False
         return _peft_config
 
     def _tower_prefixes(self):
@@ -2980,8 +2980,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from megatron.core.extensions.transformer_engine import (TEGroupedLinear, TELayerNormColumnParallelLinear,
                                                                      TELinear)
 
+            from twinkle.model.tasks import ALL_HEAD_MODULE_NAMES
+
             def _cond(name: str, module: torch.nn.Module) -> bool:
-                if name == 'output_layer' or 'lora' in name:
+                # A readout head is trained in full through modules_to_save; LoRA-wrapping it leaves the
+                # random base head unsaved. Exclude the whole head subtree, as the transformers path does.
+                if any(seg in ALL_HEAD_MODULE_NAMES for seg in name.split('.')) or 'lora' in name:
                     return False
                 if isinstance(module, (TELinear, TELayerNormColumnParallelLinear, TEGroupedLinear, torch.nn.Linear)):
                     return True
@@ -3035,10 +3039,19 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             raise ValueError("modules_to_save 'all-norm' is not supported on the megatron backend: mcore fuses the "
                              'normalization into its linear layers, so there is no standalone norm module to save. '
                              'List the concrete module names to save instead.')
-        if 'all-embedding' not in modules_to_save:
-            return list(modules_to_save)
-        explicit = [m for m in modules_to_save if m != 'all-embedding']
-        found = _find_embedding(model)
-        if not found:
-            logger.warning("modules_to_save 'all-embedding' matched no mcore embedding module; ignored.")
-        return list(dict.fromkeys(explicit + found))
+        names = list(modules_to_save)
+        if 'all-embedding' in names:
+            names = [m for m in names if m != 'all-embedding']
+            found = _find_embedding(model)
+            if not found:
+                logger.warning("modules_to_save 'all-embedding' matched no mcore embedding module; ignored.")
+            names += found
+        from twinkle.model.tasks import HEAD_MODULE_NAMES, NATIVE_HEAD_MODULE_NAMES
+        if any(n in NATIVE_HEAD_MODULE_NAMES for n in names):
+            # mcore calls the readout head 'output_layer'; the caller asks for the HF name, which
+            # matches no module here and would leave the head frozen and absent from the adapter.
+            leaves = {name.rsplit('.', 1)[-1] for name, _ in model.named_modules()}
+            # An attached readout head rides its own save slot; translating would wrap the LM head.
+            if 'output_layer' in leaves and not leaves & set(HEAD_MODULE_NAMES):
+                names = ['output_layer' if n in NATIVE_HEAD_MODULE_NAMES and n not in leaves else n for n in names]
+        return list(dict.fromkeys(names))

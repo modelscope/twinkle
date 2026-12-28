@@ -189,7 +189,7 @@ def _chunked_selective_log_softmax_function():
             logsumexp = torch.logsumexp(chunk, dim=-1)
             selected = torch.gather(chunk, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
             logps = selected - logsumexp
-            ctx.save_for_backward(logits, labels)
+            ctx.save_for_backward(logits, labels, logsumexp)
             ctx.compute_dtype = compute_dtype
             ctx.return_entropy = return_entropy
             if not return_entropy:
@@ -199,10 +199,12 @@ def _chunked_selective_log_softmax_function():
 
         @staticmethod
         def backward(ctx, *grad_outputs):
-            logits, labels = ctx.saved_tensors
+            logits, labels, logsumexp = ctx.saved_tensors
             compute_dtype = ctx.compute_dtype
             chunk = logits.to(compute_dtype)
-            probabilities = torch.softmax(chunk, dim=-1)
+            # The native logsumexp derivative is exp(z - lse); softmax(z) rounds differently in fp32,
+            # so a reference going through native autograd gets a different gradient.
+            probabilities = torch.exp(chunk - logsumexp.unsqueeze(-1))
             grad_logits = torch.zeros_like(chunk)
 
             grad_logps = grad_outputs[0]
@@ -218,8 +220,9 @@ def _chunked_selective_log_softmax_function():
                     grad_entropy = grad_entropy.to(compute_dtype).unsqueeze(-1)
                     # H(z) = logsumexp(z) - sum(softmax(z) * z)
                     # dH/dz = softmax(z) * (E_p[z] - z)
-                    expected = (probabilities * chunk).sum(dim=-1, keepdim=True)
-                    grad_logits.add_(probabilities * (grad_entropy * (expected - chunk)))
+                    soft = torch.softmax(chunk, dim=-1)
+                    expected = (soft * chunk).sum(dim=-1, keepdim=True)
+                    grad_logits.add_(soft * (grad_entropy * (expected - chunk)))
 
             return grad_logits.to(logits.dtype), None, None, None
 
