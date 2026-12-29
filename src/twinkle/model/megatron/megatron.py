@@ -169,6 +169,8 @@ def _resolve_megatron_fused_logps_target(unwrapped_model):
     is_hybrid = isinstance(target, BridgeHybridModel)
     if not (is_gpt or is_hybrid):
         return None, f'unsupported megatron model {type(target).__name__}'
+    if is_hybrid and not getattr(target, 'supports_output_processor', False):
+        return None, 'HybridModel output_processor requires megatron-core >= 0.21'
     if not getattr(target, 'post_process', False):
         return None, 'model chunk is not a post-process stage'
     import inspect

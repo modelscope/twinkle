@@ -59,3 +59,13 @@ def test_resolver_rejects_mup_output_scaling():
     resolved, reason = _resolve_megatron_fused_logps_target(hybrid)
     assert resolved is None
     assert reason == 'MuP output scaling'
+
+
+def test_resolver_rejects_hybrid_without_output_processor_support():
+    class _LegacyHybrid(BridgeHybridModel):
+        supports_output_processor = False
+
+    hybrid = _make_chunk(_LegacyHybrid)
+    resolved, reason = _resolve_megatron_fused_logps_target(hybrid)
+    assert resolved is None
+    assert reason == 'HybridModel output_processor requires megatron-core >= 0.21'
