@@ -36,11 +36,8 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
     Fused groups may straddle flush boundaries: incomplete groups wait on the model until their
     partner arrives, and the end-of-stream marker fails the round if any half is still waiting.
     """
-    from twinkle.sampler.sglang_sampler.weight_sync import (
-        AtomicUnitAssembler,
-        DELTA_STREAM_END_MARKER,
-        atomic_group_specs,
-    )
+    from twinkle.sampler.sglang_sampler.weight_sync import (DELTA_STREAM_END_MARKER, AtomicUnitAssembler,
+                                                            atomic_group_specs)
 
     items = list(named_tensors)
     end_of_stream = any(name == DELTA_STREAM_END_MARKER for name, _ in items)

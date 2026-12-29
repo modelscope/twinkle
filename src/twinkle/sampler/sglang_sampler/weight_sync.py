@@ -49,9 +49,8 @@ def atomic_group_specs(config: Any) -> tuple[AtomicGroupSpec, ...]:
         for attention in ('self_attn', 'attn'):
             for suffix in ('weight', 'scale', 'weight_scale_inv', 'weight_scale'):
                 specs.append(
-                    AtomicGroupSpec(
-                        f'{attention}_q_lora_a_{suffix}',
-                        (f'.{attention}.q_a_proj.{suffix}', f'.{attention}.kv_a_proj_with_mqa.{suffix}')))
+                    AtomicGroupSpec(f'{attention}_q_lora_a_{suffix}',
+                                    (f'.{attention}.q_a_proj.{suffix}', f'.{attention}.kv_a_proj_with_mqa.{suffix}')))
     return tuple(specs)
 
 
@@ -89,8 +88,8 @@ class AtomicUnitAssembler:
             raise ValueError(f'incomplete fused weight groups in stream: {sorted(self._pending)}')
 
 
-def assemble_atomic_units(items: Iterable[tuple[str, Any]],
-                          specs: tuple[AtomicGroupSpec, ...]) -> Iterator[list[tuple[str, Any]]]:
+def assemble_atomic_units(items: Iterable[tuple[str, Any]], specs: tuple[AtomicGroupSpec,
+                                                                         ...]) -> Iterator[list[tuple[str, Any]]]:
     """Yield named items as atomic units (fused pairs stay together; others pass through)."""
     assembler = AtomicUnitAssembler(specs)
     for name, value in items:
@@ -100,9 +99,8 @@ def assemble_atomic_units(items: Iterable[tuple[str, Any]],
     assembler.finish()
 
 
-async def assemble_atomic_units_async(
-        items: AsyncIterable[tuple[str, Any]],
-        specs: tuple[AtomicGroupSpec, ...]) -> AsyncIterator[list[tuple[str, Any]]]:
+async def assemble_atomic_units_async(items: AsyncIterable[tuple[str, Any]],
+                                      specs: tuple[AtomicGroupSpec, ...]) -> AsyncIterator[list[tuple[str, Any]]]:
     assembler = AtomicUnitAssembler(specs)
     async for name, value in items:
         unit = assembler.add(name, value)
@@ -117,8 +115,9 @@ class WeightUpdateSession:
     def __init__(self, manager: Any):
         self._manager = manager
         self._opened = False
-        self._supported = (callable(getattr(manager, 'begin_weight_update', None))
-                           and callable(getattr(manager, 'end_weight_update', None)))
+        self._supported = (
+            callable(getattr(manager, 'begin_weight_update', None))
+            and callable(getattr(manager, 'end_weight_update', None)))
 
     async def open(self) -> None:
         if self._opened or not self._supported:

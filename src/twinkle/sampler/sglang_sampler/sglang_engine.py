@@ -8,9 +8,7 @@ from twinkle import Platform, get_logger, requires
 from twinkle.data_format.sampling import (PoolingParams, PoolingResponse, SampledSequence, SampleResponse,
                                           SamplingParams, StopReason, pooling_to_list)
 from twinkle.sampler.base_engine import BaseSamplerEngine
-
-from .weight_sync import (DELTA_STREAM_END_MARKER, WeightUpdateSession, assemble_atomic_units_async,
-                          atomic_group_specs)
+from .weight_sync import DELTA_STREAM_END_MARKER, WeightUpdateSession, assemble_atomic_units_async, atomic_group_specs
 
 logger = get_logger()
 
@@ -142,8 +140,8 @@ class SGLangEngine(BaseSamplerEngine):
 
     async def _prompt_token_ids(self, outputs, requested_ids, first_meta, prompt) -> List[int]:
         returned_ids = next(
-            (output.get('prompt_token_ids') for output in outputs
-             if isinstance(output, dict) and output.get('prompt_token_ids') is not None), None)
+            (output.get('prompt_token_ids')
+             for output in outputs if isinstance(output, dict) and output.get('prompt_token_ids') is not None), None)
         if returned_ids is not None:
             return list(returned_ids)
         if requested_ids is None:
