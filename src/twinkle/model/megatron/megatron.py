@@ -150,33 +150,42 @@ def _project_backbone_kwargs(unwrapped_model, model_kwargs):
 
 
 def _resolve_megatron_fused_logps_target(unwrapped_model):
-    """Return ``(target, reason)`` where ``target`` is the eligible GPTModel chunk or None."""
+    """Return ``(target, reason)`` where ``target`` is the eligible GPT/Hybrid chunk or None."""
     from peft import PeftModel
     if isinstance(unwrapped_model, PeftModel):
         return None, 'LoRA-wrapped megatron model'
     target = unwrapped_model
-    if type(target).__name__ == 'MultimodalGPTModel':
+    try:
+        from mcore_bridge.model.gpt_model import GPTModel as BridgeGPTModel
+        from mcore_bridge.model.hybrid_model import HybridModel as BridgeHybridModel
+        from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel as BridgeMultimodalModel
+    except ImportError:
+        return None, 'mcore_bridge unavailable'
+    if isinstance(target, BridgeMultimodalModel):
         target = getattr(target, 'language_model', None)
         if target is None:
             return None, 'multimodal language_model missing'
-    try:
-        from mcore_bridge.model.gpt_model import GPTModel as BridgeGPTModel
-    except ImportError:
-        return None, 'mcore_bridge unavailable'
-    if not isinstance(target, BridgeGPTModel):
+    is_gpt = isinstance(target, BridgeGPTModel)
+    is_hybrid = isinstance(target, BridgeHybridModel)
+    if not (is_gpt or is_hybrid):
         return None, f'unsupported megatron model {type(target).__name__}'
     if not getattr(target, 'post_process', False):
         return None, 'model chunk is not a post-process stage'
     import inspect
     if 'output_processor' not in inspect.signature(type(unwrapped_model).forward).parameters:
         return None, f'{type(unwrapped_model).__name__}.forward has no output_processor hook'
-    if type(target)._postprocess is not BridgeGPTModel._postprocess:
-        return None, 'custom _postprocess implementation'
-    if type(target)._forward_output_layer is not BridgeGPTModel._forward_output_layer:
-        return None, 'custom output-layer logits transform'
+    if 'output_processor' not in inspect.signature(type(target).forward).parameters:
+        return None, f'{type(target).__name__}.forward has no output_processor hook'
+    if is_gpt:
+        if type(target)._postprocess is not BridgeGPTModel._postprocess:
+            return None, 'custom _postprocess implementation'
+        if type(target)._forward_output_layer is not BridgeGPTModel._forward_output_layer:
+            return None, 'custom output-layer logits transform'
     cfg = getattr(target, 'config', None)
     if getattr(cfg, 'task_type', 'causal_lm') != 'causal_lm':
         return None, f'task_type={getattr(cfg, "task_type", None)!r}'
+    if getattr(cfg, 'use_mup', False):
+        return None, 'MuP output scaling'
     if getattr(cfg, 'mtp_num_layers', 0):
         return None, 'MTP enabled'
     if getattr(cfg, 'sequence_parallel', False):
