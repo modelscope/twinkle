@@ -8,7 +8,8 @@ from twinkle import Platform, get_logger, requires
 from twinkle.data_format.sampling import (PoolingParams, PoolingResponse, SampledSequence, SampleResponse,
                                           SamplingParams, StopReason, pooling_to_list)
 from twinkle.sampler.base_engine import BaseSamplerEngine
-from .weight_sync import DELTA_STREAM_END_MARKER, WeightUpdateSession, assemble_atomic_units_async, atomic_group_specs
+from .weight_sync import (DELTA_STREAM_END_MARKER, DELTA_STREAM_START_MARKER, WeightUpdateSession,
+                          assemble_atomic_units_async, atomic_group_specs)
 
 logger = get_logger()
 
@@ -596,8 +597,10 @@ class SGLangEngine(BaseSamplerEngine):
         session = WeightUpdateSession(self._manager)
         applied = 0
         try:
-            for named, is_last in flushes:
+            for index, (named, is_last) in enumerate(flushes):
                 items = list(named)
+                if index == 0:
+                    items.insert(0, (DELTA_STREAM_START_MARKER, torch.zeros(1, dtype=torch.uint8)))
                 if is_last:
                     items.append((DELTA_STREAM_END_MARKER, torch.zeros(1, dtype=torch.uint8)))
                 await session.open()

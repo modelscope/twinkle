@@ -36,13 +36,21 @@ def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch
     Fused groups may straddle flush boundaries: incomplete groups wait on the model until their
     partner arrives, and the end-of-stream marker fails the round if any half is still waiting.
     """
-    from twinkle.sampler.sglang_sampler.weight_sync import (DELTA_STREAM_END_MARKER, AtomicUnitAssembler,
-                                                            atomic_group_specs)
+    from twinkle.sampler.sglang_sampler.weight_sync import (DELTA_STREAM_END_MARKER, DELTA_STREAM_START_MARKER,
+                                                            AtomicUnitAssembler, atomic_group_specs)
 
     items = list(named_tensors)
-    end_of_stream = any(name == DELTA_STREAM_END_MARKER for name, _ in items)
-    wire = [(name, tensor) for name, tensor in items if name != DELTA_STREAM_END_MARKER]
+    markers = {name for name, _ in items if name in (DELTA_STREAM_START_MARKER, DELTA_STREAM_END_MARKER)}
+    round_start = DELTA_STREAM_START_MARKER in markers
+    end_of_stream = DELTA_STREAM_END_MARKER in markers
+    wire = [(name, tensor) for name, tensor in items if name not in markers]
     encoding, patches = decode_delta_wire(wire)  # validates the checksum, slices params
+    if round_start:
+        previous = getattr(model, '_twinkle_delta_atomic_assembler', None)
+        if previous is not None and previous.pending:
+            logger.warning('Discarding incomplete fused weight groups from the previous delta round: %s',
+                           previous.pending)
+        model._twinkle_delta_atomic_assembler = None
     assembler = getattr(model, '_twinkle_delta_atomic_assembler', None)
     if assembler is None:
         assembler = AtomicUnitAssembler(atomic_group_specs(getattr(model, 'config', None)))

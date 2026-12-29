@@ -5,8 +5,10 @@ from __future__ import annotations
 import dataclasses
 from typing import Any, AsyncIterable, AsyncIterator, Iterable, Iterator
 
-# Flush marker appended to the final delta flush so the in-engine delta loader knows
-# the stream ended and any fused group left half-filled is a hard error.
+# Flush markers bracket one complete delta round so the in-engine delta loader resets
+# any stale fused-group state at round start and fails the round if any group is left
+# half-filled at stream end.
+DELTA_STREAM_START_MARKER = '__twinkle_delta_stream_start__'
 DELTA_STREAM_END_MARKER = '__twinkle_delta_stream_end__'
 
 
@@ -22,7 +24,12 @@ def _text_config(config: Any) -> Any:
 
 
 def atomic_group_specs(config: Any) -> tuple[AtomicGroupSpec, ...]:
-    """Fused weight pairs required by SGLang's DeepSeek loaders for this model config."""
+    """Fused weight pairs SGLang's loaders must receive in one ``load_weights`` call.
+
+    DeepSeek V4 fuses ``wq_a``/``wkv``, compressor, and quantized ``wo_a`` pairs; MLA loaders
+    (DeepSeek, GLM5, GLM4-MoE-Lite, ...) cache ``q_a_proj``/``kv_a_proj_with_mqa`` locally while
+    fusing ``q_lora_rank`` attention projections.
+    """
     if config is None:
         return ()
     text = _text_config(config)
@@ -83,6 +90,10 @@ class AtomicUnitAssembler:
         del self._pending[key]
         return [item for slot in slots for item in slot]
 
+    @property
+    def pending(self) -> list[tuple[str, str]]:
+        return sorted(self._pending)
+
     def finish(self) -> None:
         if self._pending:
             raise ValueError(f'incomplete fused weight groups in stream: {sorted(self._pending)}')
@@ -132,9 +143,9 @@ class WeightUpdateSession:
     async def close(self) -> None:
         if not self._opened:
             return
-        self._opened = False
         from sglang.srt.managers.io_struct import EndWeightUpdateReqInput
 
         closed, message = await self._manager.end_weight_update(EndWeightUpdateReqInput(), None)
         if not closed:
             raise RuntimeError(f'sglang refused to close a weight-update session: {message}')
+        self._opened = False
