@@ -1053,8 +1053,8 @@ class TrainableModel(ABC):
                     ]
             else:
                 raise ValueError(f'unsupported logits container {type(logits).__name__}.')
-            if keep_logits_on_device and all(isinstance(row, torch.Tensor) and row.device.type == 'cuda'
-                                             for row in logits_rows):
+            if keep_logits_on_device and all(
+                    isinstance(row, torch.Tensor) and row.device.type == 'cuda' for row in logits_rows):
                 projected['logits'] = logits_rows
             else:
                 projected['logits'] = [TrainableModel._response_logits_array(row) for row in logits_rows]

@@ -109,8 +109,8 @@ def export_cuda_ipc_rows(rows: List[Any]) -> List[CudaIpcRef]:
         raise RuntimeError('CUDA IPC logits transport requires a CUDA-compatible platform with device IPC support.')
     if not rows:
         return []
-    global _PUBLISHED_ROWS
     import torch
+
     from twinkle import Platform
 
     Platform.get_platform().ensure_ipc_reducer()
@@ -201,13 +201,11 @@ def _materialize_transport_value(value, *, device=None, dtype=None, move_tensors
         return value
     if isinstance(value, list):
         return [
-            _materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)
-            for item in value
+            _materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors) for item in value
         ]
     if isinstance(value, tuple):
         return tuple(
-            _materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)
-            for item in value)
+            _materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors) for item in value)
     if isinstance(value, dict):
         return {
             key: _materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)

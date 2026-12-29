@@ -599,7 +599,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         module.training = False
                         changed.append(module)
         try:
-            result = self.forward_backward(inputs=inputs, micro_batch_size=micro_batch_size, forward_only=True, **kwargs)
+            result = self.forward_backward(
+                inputs=inputs, micro_batch_size=micro_batch_size, forward_only=True, **kwargs)
             if stash_fields:
                 from twinkle.infra.dispatch import _stash_channels
                 result = _stash_channels(result, stash_fields)
