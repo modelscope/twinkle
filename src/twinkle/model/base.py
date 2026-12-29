@@ -14,7 +14,7 @@ from twinkle.hub import HubOperation
 from twinkle.loss.base import Loss
 from twinkle.metric import Metric
 from twinkle.model.tasks import get_task_spec_obj
-from twinkle.patch import Patch
+from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor
 from twinkle.processor.tasks import get_task_spec
@@ -26,7 +26,10 @@ if TYPE_CHECKING:
     from torch.optim.lr_scheduler import LRScheduler
     from transformers import PreTrainedModel, PretrainedConfig
 
+from twinkle.utils.logger import get_logger as _get_logger
 from twinkle.utils.storage import LocalDiskStorage, Storage, WriteLease
+
+_logger = _get_logger()
 
 
 def warn_cumulative_metric_state_not_restored(optimizer_config, backend: str) -> None:
@@ -71,24 +74,53 @@ def stage_checkpoint_args(output_dir: str, lease: WriteLease) -> None:
     lease.storage.copy_into_local(os.path.join(output_dir, 'args.json'), os.path.join(lease.path, 'args.json'))
 
 
+def set_vision_tower_checkpointing(tower: Any,
+                                   tower_name: str,
+                                   enabled: bool,
+                                   gc_kwargs: Optional[Dict[str, Any]],
+                                   *,
+                                   input_require_grads: bool = False) -> None:
+    """Turn gradient checkpointing on or off on one HF vision tower; warn and skip if it does not support it.
+
+    ``input_require_grads`` (the megatron backend) also calls ``tower.enable_input_require_grads()`` after
+    enabling, which keeps gradients flowing through the tower when the input embedding is frozen.
+    """
+    from twinkle.utils import get_logger
+    try:
+        if enabled:
+            if gc_kwargs:
+                tower.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
+            else:
+                tower.gradient_checkpointing_enable()
+            if input_require_grads:
+                tower.enable_input_require_grads()
+        else:
+            tower.gradient_checkpointing_disable()
+    except (NotImplementedError, AttributeError, ValueError) as exc:
+        get_logger().warning(f'vision-tower gradient checkpointing skipped for {tower_name}: {exc}')
+
+
 #: A checkpoint is resumable when any of these markers lands (trainer_state.json, the HF-format
-#: config, the megatron iteration tracker); rotation counts only these and cleans marker-less partials.
-_ROTATION_MARKERS = (
-    'trainer_state.json',
-    'adapter_config.json',
-    'config.json',
-    'latest_checkpointed_iteration.txt',
-)
+
+#: The family twinkle's and ms-swift's own saves belong to: exactly ``checkpoint-<step>``, ``checkpoint-step-<step>``
+#: and ``checkpoint-final`` (user-named dirs such as ``checkpoint-best-50`` are never part of it).
+_DEFAULT_FAMILY = re.compile(r'checkpoint-(?:step-)?\d+|checkpoint-final')
 
 
-def _rotation_order(name: str) -> float:
-    """Numeric fallback ordering for media whose directory listings carry no mtime.
+def _rotation_family(name: str) -> Optional['re.Pattern']:
+    """The directories a save named ``name`` rotates with, or None when it has no family.
 
-    Object stores have no directory objects: a prefix lists with mtime 0, so the
-    checkpoint name's step number orders retention there instead (``checkpoint-final``
-    highest, mirroring the local convention that the final save is the last one)."""
-    match = re.fullmatch(r'checkpoint-(\d+)', name)
-    return int(match.group(1)) if match else float('inf')
+    The default family above, else every ``<prefix><step>`` sharing the save's own prefix (``math-grpo-checkpoint-5``
+    rotates with ``math-grpo-checkpoint-<n>`` only). A name without a trailing step (``last-checkpoint``) is a single
+    fixed directory. The family only scopes what rotation may touch; it never decides order.
+    """
+    if _DEFAULT_FAMILY.fullmatch(name):
+        return _DEFAULT_FAMILY
+    match = re.fullmatch(r'(.*\D)\d+', name)
+    return re.compile(re.escape(match.group(1)) + r'\d+') if match else None
+
+
+_unrotated_names: set = set()
 
 
 def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> None:
@@ -103,29 +135,37 @@ def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> No
 
 
 def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
-    """Retain the newest completed checkpoint directories, always protecting the current save."""
+    """Retain the newest completed checkpoint directories, always protecting the current save.
+
+    Only the current save's family is touched (see :func:`_rotation_family`). Which directories are complete, in
+    what order, and which unfinished ones may go is the storage's call (:meth:`Storage.checkpoint_states`): never
+    the names. Unfinished saves that are not provably crashed are left alone.
+    """
     if save_total_limit is None:
         return
     if save_total_limit < 1:
         raise ValueError('save_total_limit must be >= 1.')
     if not Platform.is_master():
         return
+    current_name = os.path.basename(current_checkpoint_dir.rstrip('/'))
+    family = _rotation_family(current_name)
+    if family is None:
+        if current_name not in _unrotated_names:
+            _unrotated_names.add(current_name)
+            from twinkle.utils import get_logger
+            get_logger().warning(f'save_total_limit rotates saves named <prefix><step> (or checkpoint-final); '
+                                 f'{current_name!r} has no step, so nothing is rotated for it.')
+        return
     storage = Storage.from_url(output_dir)
     if not storage.is_dir(output_dir):
         return
     checkpoints = []
-    for entry in storage.iterdir(output_dir):
-        if not entry.is_dir or re.fullmatch(r'checkpoint-(?:\d+|final)', entry.name) is None:
-            continue
-        if storage.remote:
-            # Only a marker-complete directory counts remotely: a marker-less partial
-            # is a crashed upload, cleaned here instead of occupying a retention slot.
-            if not any(storage.exists(f'{entry.path}/{marker}') for marker in _ROTATION_MARKERS):
-                if not storage.same_dir(entry.path, current_checkpoint_dir):
-                    storage.delete_tree(entry.path)
-                continue
-        checkpoints.append((storage.same_dir(entry.path, current_checkpoint_dir), entry.mtime_ns
-                            or _rotation_order(entry.name), entry.name, entry.path))
+    for state in storage.checkpoint_states(output_dir, family, current_checkpoint_dir):
+        is_current = storage.same_dir(state.path, current_checkpoint_dir)
+        if state.crashed and not is_current:
+            storage.delete_tree(state.path)
+        elif state.complete:
+            checkpoints.append((is_current, state.order, state.name, state.path))
     checkpoints.sort()
     for _, _, _, checkpoint_path in checkpoints[:-save_total_limit]:
         storage.delete_tree(checkpoint_path)
@@ -284,6 +324,11 @@ class ModelLoaderProtocol(Protocol):
         """Optional post-tuning hook, executed on the worker before strategy wrapping."""
         ...
 
+    needs_full_params_during_load: bool
+    """Optional declaration (default absent = False): the loader must see unpartitioned parameters
+    while loading, e.g. to move a frozen table to host before a sharder flattens it. ZeRO-3 then
+    defers partitioning until after ``prepare_model_for_training``."""
+
 
 def _collect_lend_headroom(results, device_mesh=None):
     """The least headroom over the workers; ``None`` when any of them could not measure."""
@@ -368,11 +413,44 @@ class TrainableModel(ABC):
                 lease.seal(error)
             except BaseException as e:
                 error = error or e
+        # The storage layer's own background uploads (upload_mode='background') seal at the same
+        # all-rank points, so the last one is not left unsealed when training ends.
+        try:
+            Storage.seal_uploads()
+        except BaseException as e:
+            error = error or e
         if error is not None:
             raise error
 
+    def _join_saves_to(self, checkpoint_dir: str) -> None:
+        """Before re-saving ``checkpoint_dir``, finish an earlier save of it that is still in flight.
+
+        Otherwise that save's late seal would publish its manifest over the new save's in-progress marker (and
+        the new files), so a failed re-save would look complete. Every rank has the same pending saves.
+        """
+        pending = {lease.target for lease in (self._pending_write_leases or ())} | Storage.pending_targets()
+        if any(Storage.from_url(checkpoint_dir).same_dir(target, checkpoint_dir) for target in pending):
+            self._wait_pending_saves()
+
+    def _wait_pending_saves(self) -> None:
+        """Join and seal every in-flight save (all ranks); backends with more async channels extend it."""
+        self._join_async_save()
+
+    def _open_checkpoint(self, output_dir: str, name: str, *, markers=(), save_total_limit=None) -> WriteLease:
+        """The lease a save writes into: the checkpoint directory itself locally, a staging copy remotely.
+
+        An earlier save of the same name that is still in flight is finished first, and the lease rotates the
+        checkpoint family once the save is sealed.
+        """
+        checkpoint_dir = os.path.join(output_dir, name)
+        self._join_saves_to(checkpoint_dir)
+        lease = Storage.from_url(checkpoint_dir).write_lease(checkpoint_dir, markers=markers)
+        lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
+        return lease
+
     def _defer_lease_seal(self, lease: WriteLease) -> None:
-        """Queue an async save's lease for the next join's seal."""
+        """Queue an async save's lease for the next join's seal; from here the save is written."""
+        lease.handed_off = True
         if self._pending_write_leases is None:
             self._pending_write_leases = []
         self._pending_write_leases.append(lease)
@@ -391,10 +469,24 @@ class TrainableModel(ABC):
         self.shutdown_async_saves()
 
     def __del__(self):
-        # Best-effort: an unjoined in-flight write at teardown loses the checkpoint silently otherwise.
+        # Garbage collection runs at no point every rank shares, so with several ranks it must not seal (a seal is
+        # a collective): it only lets the local writes finish and says what is left unsealed; close() /
+        # wait_async_saves() seal. A single process has no peers to wait for, so it still seals.
+        # No imports here: a model collected at interpreter shutdown can no longer import anything.
         executor = getattr(self, '_async_write_executor', None)
-        if executor is not None:
+        pending = getattr(self, '_pending_write_leases', None) or []
+        if executor is None and not pending:
+            return
+        dist = torch.distributed
+        if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
             self.shutdown_async_saves()
+            return
+        if executor is not None:
+            self._async_write_executor = None
+            executor.shutdown(wait=True)
+        _logger.warning(f'{type(self).__name__} was collected with checkpoint writes not sealed '
+                        f'({len(pending)} pending); call close() or wait_async_saves() before '
+                        'dropping the model, or those checkpoints have no completion manifest.')
 
     @abstractmethod
     def forward(self, *, inputs: Dict[str, Any], **kwargs) -> ModelOutput:
@@ -433,7 +525,11 @@ class TrainableModel(ABC):
         ...
 
     @abstractmethod
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs) -> None:
+    def clip_grad_and_step(self,
+                           max_grad_norm: float = 1.0,
+                           norm_type=2,
+                           return_metrics: bool = False,
+                           **kwargs) -> None:
         ...
 
     @abstractmethod
@@ -469,9 +565,10 @@ class TrainableModel(ABC):
                                **kwargs) -> Dict[str, Any]:
         ...
 
-    @abstractmethod
+    @remote_function()
     def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs) -> None:
-        ...
+        """Apply a :class:`Patch` to the wrapped module (worker-side; both backends share this)."""
+        apply_patch(self.model, patch_cls, **kwargs)
 
     @abstractmethod
     def add_metric(self, metric_cls: Union[Metric, str], is_training: Optional[bool] = None, **kwargs) -> None:
@@ -1018,6 +1115,18 @@ class TrainableModel(ABC):
         """
         group = self.optimizer_group.get(self._get_default_group())
         return group.optimizer if group is not None else None
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def set_eval_mode(self, enabled: bool = True) -> None:
+        """Put this rank's module tree in eval (enabled) or train mode, blocking on every rank."""
+        model = self.strategy.unwrap_model(self.model)
+        modules = model if isinstance(model, (list, tuple)) else [model]
+        for module in modules:
+            module.train(not enabled)
+        wrappers = self.model if isinstance(self.model, (list, tuple)) else [self.model]
+        for module in wrappers:
+            module.training = not enabled
+        self._eval_mode = bool(enabled)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def freeze_parameters(

@@ -76,8 +76,8 @@ def recv_auth_pyobj(
         raise RuntimeError(f'ZMQ metadata timeout ({ts}) waiting at {where}.') from e
 
     if not auth_key:
-        # No key configured — fall back to original recv_pyobj behaviour.
-        return pickle.loads(msg) if isinstance(msg, (bytes, bytearray)) else socket.recv_pyobj()
+        # No key configured: authenticate nothing and load the payload as sent.
+        return pickle.loads(msg)
 
     if len(msg) < _HMAC_SIZE:
         raise RuntimeError(f'Rejecting short ZMQ message at {where}: {len(msg)} bytes '

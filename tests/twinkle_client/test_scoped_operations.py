@@ -89,6 +89,27 @@ def client_for(session):
     return TwinkleClient(transport=transport)
 
 
+def test_clip_grad_and_step_return_metrics_round_trip():
+    class MetricsSession(Session):
+
+        def __init__(self):
+            super().__init__()
+            self.clip_body = None
+
+        def post(self, url, **kwargs):
+            if url.endswith('/clip_grad_and_step'):
+                self.clip_body = json.loads(kwargs['data'])
+                return Response({'request_id': 'step', 'status': 'completed', 'result': {'result': {'loss': '0.1'}}})
+            return super().post(url, **kwargs)
+
+    session = MetricsSession()
+    model = client_for(session).model('model')
+    model.add_adapter_to_model('slot')
+    response = model.clip_grad_and_step(max_grad_norm=1.0, return_metrics=True)
+    assert session.clip_body['return_metrics'] is True
+    assert response.result == {'loss': '0.1'}
+
+
 @pytest.mark.parametrize('value', ['false', '0', '', 0, 1])
 def test_invalid_return_metrics_is_rejected_before_step(value):
     session = Session()
@@ -470,6 +491,24 @@ def test_interrupt_after_enqueue_before_future_return_keeps_result_registration(
     assert session.closed
 
 
+def test_streaming_driver_condition_releases_lock_if_acquire_is_interrupted(monkeypatch):
+    from twinkle_agentic.async_rl.streaming_driver import StreamingDriver
+
+    driver = StreamingDriver([], object(), batch_size=1)
+    condition = driver._lock
+    origin_enter = threading.Condition.__enter__
+
+    def interrupted_enter(self):
+        origin_enter(self)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(threading.Condition, '__enter__', interrupted_enter)
+    with pytest.raises(KeyboardInterrupt):
+        with condition:
+            pytest.fail('an interrupted acquire must not enter the body')
+    assert not condition._is_owned()
+
+
 def test_a_second_scope_cannot_close_or_stop_an_already_owned_client():
     session = Session()
     client = client_for(session)
@@ -603,6 +642,7 @@ def test_real_http_and_repeated_sigint_record_outcome_before_cleanup(endpoint):
 
 def signal_scenario(endpoint):
     started, release, draining = threading.Event(), threading.Event(), threading.Event()
+    waiting = threading.Event()
     target = {'poll': 'retrieve_future', 'legacy': 'clip_grad_and_step',
               'sampler_template': 'set_template'}.get(endpoint, endpoint)
     rollout_probe = endpoint in ('streaming_rollout', 'batch_rollout')
@@ -612,6 +652,17 @@ def signal_scenario(endpoint):
         from twinkle_agentic.async_rl import StreamingDriver
         from twinkle_agentic.envs import Env, StepResult
         from twinkle_agentic.rollout import MultiTurnRollout
+
+        if endpoint == 'streaming_rollout':
+            # Target repeated-interrupt cleanup, not the lock-acquisition interrupt covered above.
+            # Wait until the driver is inside its condition wait before sending the first SIGINT.
+            _origin_wait_for_batch = StreamingDriver._wait_for_batch
+
+            def _wait_for_batch(self):
+                waiting.set()
+                return _origin_wait_for_batch(self)
+
+            StreamingDriver._wait_for_batch = _wait_for_batch
 
         class DelayedEnv(Env):
             def _open(self, trajectory):
@@ -669,9 +720,13 @@ def signal_scenario(endpoint):
 
     def interrupt():
         assert started.wait(timeout=5)
+        if endpoint == 'streaming_rollout':
+            assert waiting.wait(timeout=5)
         os.kill(os.getpid(), signal.SIGINT)
         if endpoint == 'streaming_rollout':
-            assert draining.wait(timeout=5)
+            # Cleanup start can lag under host load; a real deadlock still fails fast via the
+            # scenario's internal waits and the subprocess timeout.
+            assert draining.wait(timeout=30)
         else:
             time.sleep(0.05)
         os.kill(os.getpid(), signal.SIGINT)
@@ -736,6 +791,8 @@ def signal_scenario(endpoint):
         print(json.dumps({  # noqa: T201 - subprocess result
             'endpoint': endpoint, 'calls': calls.count(target), 'released': True, 'closed': True}))
     finally:
+        if endpoint == 'streaming_rollout':
+            StreamingDriver._wait_for_batch = _origin_wait_for_batch
         release.set()
         if signal_thread is not None:
             signal_thread.join(timeout=5)

@@ -410,15 +410,14 @@ class MultiLoraTransformersModel:
                            *,
                            return_metrics: bool = False,
                            **kwargs) -> model_types.CalculateMetricResponse | None:
-        """Clip gradients and step, optionally consuming training metrics in the same task.
+        """Clip gradients and step, optionally consuming training metrics in the same call.
 
-        With ``return_metrics=True`` the response matches ``calculate_metric(is_training=True)``.
         A metric failure can occur after the optimizer ran. Do not resubmit the step to retry metrics.
         """
         return self._submit(
             'clip_grad_and_step',
             model_types.ClipGradAndStepRequest,
-            model_types.CalculateMetricResponse if return_metrics else None,
+            model_types.CalculateMetricResponse if return_metrics is True else None,
             return_metrics=None if return_metrics is False else return_metrics,
             max_grad_norm=max_grad_norm,
             norm_type=norm_type,

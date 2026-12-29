@@ -85,6 +85,53 @@ class TestRotateCheckpoints:
         assert os.path.isfile(stray_file)
 
 
+    def test_rotates_word_step_names_by_mtime(self, tmp_path):
+        # e.g. the sentence-transformer recipes save checkpoint-step-<n>: managed too, and ordered by time.
+        names = ['checkpoint-step-30', 'checkpoint-step-100', 'checkpoint-step-20']  # oldest first by mtime
+        paths = _mkdirs(tmp_path, names)
+        for i, name in enumerate(names):
+            _set_mtime_ns(paths[name], (i + 1) * 1_000_000_000)
+        rotate_checkpoints(str(tmp_path), paths['checkpoint-step-20'], 2)
+        assert not os.path.exists(paths['checkpoint-step-30'])
+        assert os.path.isdir(paths['checkpoint-step-100']) and os.path.isdir(paths['checkpoint-step-20'])
+
+
+    def test_rotates_a_custom_prefix_family_only(self, tmp_path):
+        # e.g. the GRPO cookbooks save math-grpo-checkpoint-<step>: rotated among themselves, by time.
+        names = ['math-grpo-checkpoint-30', 'math-grpo-checkpoint-100', 'math-grpo-checkpoint-20',
+                 'checkpoint-5', 'kodcode-grpo-checkpoint-1', 'math-grpo-checkpoint-best']
+        paths = _mkdirs(tmp_path, names)
+        for i, name in enumerate(names):
+            _set_mtime_ns(paths[name], (i + 1) * 1_000_000_000)
+        rotate_checkpoints(str(tmp_path), paths['math-grpo-checkpoint-20'], 2)
+        assert not os.path.exists(paths['math-grpo-checkpoint-30'])
+        for kept in names[1:]:  # the newer family member, the current save, and every other family
+            assert os.path.isdir(paths[kept]), kept
+
+    def test_the_default_family_is_exactly_twinkles_own_names(self, tmp_path):
+        # User-named dirs that only look alike (checkpoint-best-50, checkpoint-final-merged) are never rotated.
+        names = ['checkpoint-best-50', 'checkpoint-final-merged', 'checkpoint-10', 'checkpoint-step-20',
+                 'checkpoint-final']
+        paths = _mkdirs(tmp_path, names)
+        for i, name in enumerate(names):
+            _set_mtime_ns(paths[name], (i + 1) * 1_000_000_000)
+        rotate_checkpoints(str(tmp_path), paths['checkpoint-final'], 2)
+        assert not os.path.exists(paths['checkpoint-10'])
+        for kept in ('checkpoint-best-50', 'checkpoint-final-merged', 'checkpoint-step-20', 'checkpoint-final'):
+            assert os.path.isdir(paths[kept]), kept
+
+    def test_a_name_without_a_step_rotates_nothing_and_warns_once(self, tmp_path, caplog):
+        import logging
+        from twinkle.model import base
+        paths = _mkdirs(tmp_path, ['checkpoint-1', 'checkpoint-2', 'last-checkpoint'])
+        base._unrotated_names.discard('last-checkpoint')
+        with caplog.at_level(logging.WARNING):
+            rotate_checkpoints(str(tmp_path), paths['last-checkpoint'], 1)
+            rotate_checkpoints(str(tmp_path), paths['last-checkpoint'], 1)
+        assert all(os.path.isdir(p) for p in paths.values())  # other families are not its to rotate
+        assert sum("'last-checkpoint' has no step" in r.getMessage() for r in caplog.records) == 1
+
+
 # ── stage_checkpoint_args ───────────────────────────────────────────────────
 
 class TestStageCheckpointArgs:

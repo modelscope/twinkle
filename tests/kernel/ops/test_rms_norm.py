@@ -9,13 +9,6 @@ except ImportError:
     _NPU_OK = False
 
 
-def test_imports():
-    """NpuRMSNorm and npu_gated_rms_norm_forward import without torch_npu."""
-    from twinkle.kernel.ops.rms_norm.npu import NpuRMSNorm, npu_gated_rms_norm_forward
-    assert NpuRMSNorm is not None
-    assert callable(npu_gated_rms_norm_forward)
-
-
 def test_npu_rmsnorm_has_no_init():
     """Class-replacement contract: NpuRMSNorm must not define its own __init__."""
     from twinkle.kernel.ops.rms_norm.npu import NpuRMSNorm

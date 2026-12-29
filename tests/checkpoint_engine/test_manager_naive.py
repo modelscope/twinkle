@@ -74,16 +74,16 @@ class _Sampler:
         self.loaded.append(list(kwargs['weights']))
 
 
-@pytest.mark.parametrize('requested_mode', ['auto', 'naive'])
-def test_local_sync_streams_generator_without_checkpoint_engine(requested_mode):
+@pytest.mark.parametrize('requested_transport', ['auto', 'local'])
+def test_local_sync_streams_generator_without_checkpoint_engine(requested_transport):
     model = _Model([('q_proj.weight', 'base')])
     sampler = _Sampler()
 
-    manager = CheckpointEngineManager(model, sampler, platform='CPU', mode=requested_mode)
+    manager = CheckpointEngineManager(model, sampler, platform='CPU', transport=requested_transport)
     manager.sync_weights(merge_and_sync=False)
 
-    assert manager.requested_mode == requested_mode
-    assert manager.mode == 'naive'
+    assert manager.requested_transport == requested_transport
+    assert manager.transport == 'local'
     assert manager.backend_cls is None
     assert manager.base_sync_done is True
     assert sampler.loaded == [[('q_proj.weight', 'base')]]
@@ -273,21 +273,21 @@ def test_mixed_deployment_shape_resolves_standalone(monkeypatch):
     sampler._actors = [object()]
 
     monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine',
-                        staticmethod(lambda platform=None, mode='standalone': type('backend', (), {'backend_name': 'nccl'})))
+                        staticmethod(lambda platform=None, transport='channel': type('backend', (), {'backend_name': 'nccl'})))
     monkeypatch.setattr(CheckpointEngineManager, '_activate_checkpoint_channel', lambda self: ())
     manager = CheckpointEngineManager(model, sampler, platform='CPU')
-    assert manager.requested_mode == 'auto'
-    assert manager.mode == 'standalone'
+    assert manager.requested_transport == 'auto'
+    assert manager.transport == 'channel'
 
 
 @pytest.mark.parametrize(
-    ('mode', 'use_actors', 'match'),
+    ('transport', 'use_actors', 'match'),
     [
-        ('naive', True, "mode='naive' requires a shared direct-stream"),
-        ('unknown', False, 'Unknown checkpoint engine mode'),
+        ('local', True, "transport='local' requires a shared direct-stream"),
+        ('unknown', False, 'Unknown checkpoint engine transport'),
     ],
 )
-def test_explicit_mode_validates_deployment_shape(mode, use_actors, match):
+def test_explicit_transport_validates_deployment_shape(transport, use_actors, match):
     model = _Model([])
     sampler = _Sampler()
     if use_actors:
@@ -295,28 +295,28 @@ def test_explicit_mode_validates_deployment_shape(mode, use_actors, match):
         sampler._actors = [object()]
 
     with pytest.raises(ValueError, match=match):
-        CheckpointEngineManager(model, sampler, platform='CPU', mode=mode)
+        CheckpointEngineManager(model, sampler, platform='CPU', transport=transport)
 
 
-@pytest.mark.parametrize('mode', ['colocate', 'standalone'])
-def test_explicit_colocate_standalone_trust_allocation(mode, monkeypatch):
-    # colocate/standalone are explicit allocation choices: a local role joins the collective in
-    # process, so the manager trusts the requested mode instead of gating on _actors.
+@pytest.mark.parametrize('transport', ['ipc', 'channel'])
+def test_explicit_ipc_channel_trust_allocation(transport, monkeypatch):
+    # ipc/channel are explicit transport choices: a local role joins the collective in
+    # process, so the manager trusts the requested transport instead of gating on _actors.
     model = _Model([])
     sampler = _Sampler()
     monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine',
-                        staticmethod(lambda platform=None, mode='standalone': type('backend', (), {'backend_name': 'nccl'})))
+                        staticmethod(lambda platform=None, transport='channel': type('backend', (), {'backend_name': 'nccl'})))
     monkeypatch.setattr(CheckpointEngineManager, '_activate_checkpoint_channel', lambda self: ())
-    manager = CheckpointEngineManager(model, sampler, platform='CPU', mode=mode)
-    assert manager.mode == mode
+    manager = CheckpointEngineManager(model, sampler, platform='CPU', transport=transport)
+    assert manager.transport == transport
 
 
-def test_backend_selection_uses_resolved_mode():
+def test_backend_selection_uses_resolved_transport():
     from twinkle.checkpoint_engine import IPCCheckpointEngine, NCCLCheckpointEngine
 
-    assert CheckpointEngineManager.decide_backend_engine('GPU', mode='naive') is None
-    assert CheckpointEngineManager.decide_backend_engine('GPU', mode='colocate') is IPCCheckpointEngine
-    assert CheckpointEngineManager.decide_backend_engine('GPU', mode='standalone') is NCCLCheckpointEngine
+    assert CheckpointEngineManager.decide_backend_engine('GPU', transport='local') is None
+    assert CheckpointEngineManager.decide_backend_engine('GPU', transport='ipc') is IPCCheckpointEngine
+    assert CheckpointEngineManager.decide_backend_engine('GPU', transport='channel') is NCCLCheckpointEngine
 
 
 @pytest.mark.parametrize('sampler_backend', ['vllm', 'sglang'])
@@ -430,8 +430,8 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
     model = _ActorModel()
     sampler = _ActorSampler()
 
-    def decide_backend(platform=None, mode='standalone'):
-        assert mode == 'standalone'
+    def decide_backend(platform=None, transport='channel'):
+        assert transport == 'channel'
         return _Backend
 
     monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine', staticmethod(decide_backend))
@@ -439,8 +439,8 @@ def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkey
     manager = CheckpointEngineManager(model, sampler, platform='GPU')
     manager.sync_weights()
 
-    assert manager.requested_mode == 'auto'
-    assert manager.mode == 'standalone'
+    assert manager.requested_transport == 'auto'
+    assert manager.transport == 'channel'
     assert manager.backend == 'nccl'
     # ``_together`` submits both calls before waiting on either, but the two threads are unordered;
     # assert event presence, the serial call order, and submit-before-wait within each rendezvous half.
@@ -516,7 +516,7 @@ def test_naive_sync_ema_blends_live_reference_parameters():
         for name, param in ref_state.items()
     }
 
-    manager = CheckpointEngineManager(_EmaModel(policy_state), _EmaSampler(ref_state), platform='CPU', mode='naive')
+    manager = CheckpointEngineManager(_EmaModel(policy_state), _EmaSampler(ref_state), platform='CPU', transport='local')
     manager.sync_ema(alpha)
 
     for name, param in ref_state.items():
@@ -562,7 +562,7 @@ def test_naive_sync_ema_reads_the_policy_in_the_reference_key_space():
     ref_state = {'model.embed_tokens.weight': torch.nn.Parameter(torch.zeros(3, 4))}
 
     manager = CheckpointEngineManager(_PeftSpelledPolicy(source), _BareReference(ref_state),
-                                       platform='CPU', mode='naive')
+                                       platform='CPU', transport='local')
     manager.sync_ema(0.5)
 
     torch.testing.assert_close(ref_state['model.embed_tokens.weight'].detach(), 0.5 * merged)
@@ -587,16 +587,16 @@ def test_colocate_mode_configures_actor_backends(monkeypatch):
             configured.append(backend)
             return ['member']
 
-    def decide_backend(platform=None, mode='standalone'):
+    def decide_backend(platform=None, transport='channel'):
         assert platform == 'GPU'
-        assert mode == 'colocate'
+        assert transport == 'ipc'
         return backend
 
     monkeypatch.setattr(CheckpointEngineManager, 'decide_backend_engine', staticmethod(decide_backend))
 
-    manager = CheckpointEngineManager(_ActorRole(), _ActorRole(), platform='GPU', mode='colocate')
+    manager = CheckpointEngineManager(_ActorRole(), _ActorRole(), platform='GPU', transport='ipc')
 
-    assert manager.mode == 'colocate'
+    assert manager.transport == 'ipc'
     assert manager.backend_cls is backend
     assert manager.backend == 'ipc'
     assert configured == ['ipc', 'ipc']

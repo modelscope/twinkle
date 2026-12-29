@@ -1,25 +1,19 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-import asyncio
 import atexit
 import numpy as np
 import os
-import uuid
-from copy import copy
-from typing import Any, Dict, List, Optional, Type, Union
+from typing import Any, Dict, List, Optional
 
 from twinkle import DeviceMesh, get_logger, remote_class, remote_function, requires
 from twinkle.checkpoint_engine import CheckpointEngineMixin
 from twinkle.checkpoint_engine.delta.rollout.mixin import VLLMDeltaSamplerMixin
-from twinkle.data_format import (InputFeature, PoolingParams, PoolingResponse, SampleResponse, SamplingParams,
-                                 Trajectory, copy_trajectory)
+from twinkle.data_format import Trajectory
 from twinkle.hub import HubOperation
-from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
 from twinkle.sampler import generation
-from twinkle.sampler.base import Sampler
-from twinkle.sampler.generation import attach_features
+from twinkle.sampler.base import _EngineSampler
 from twinkle.template.contract import MediaBundle, engine_input_ids
-from twinkle.utils import FullWeightLoadError, Platform
+from twinkle.utils import FullWeightLoadError
 
 logger = get_logger()
 
@@ -50,9 +44,11 @@ SAMPLER_MAX_CONCURRENCY = max(1, int(_ENV_SAMPLER_CONCURRENCY)) if _ENV_SAMPLER_
 
 
 @remote_class(max_concurrency=SAMPLER_MAX_CONCURRENCY)
-class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
+class vLLMSampler(_EngineSampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
     """A vLLM-based sampler using VLLMEngine (AsyncLLM); tensor parallelism follows the visible GPUs
     unless set explicitly."""
+
+    template_backend = 'vllm'
 
     def __init__(self,
                  model_id: str,
@@ -97,25 +93,7 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         from .vllm_engine import VLLMEngine
         engine_kwargs = engine_args.copy() if engine_args else {}
 
-        # Auto-detect tensor_parallel_size from CUDA_VISIBLE_DEVICES
-        if 'tensor_parallel_size' not in engine_kwargs:
-            tp_size = 1
-            visible_devices = os.environ.get(Platform.visible_device_env(), '')
-            if visible_devices:
-                num_gpus = len([d for d in visible_devices.split(',') if d.strip()])
-                if num_gpus > 0:
-                    tp_size = num_gpus
-            logger.info(f'vLLM TP size: {tp_size}')
-            engine_kwargs['tensor_parallel_size'] = tp_size
-
-        # Set unique seed per engine based on rank for diverse sampling across DP workers
-        # User can override by passing 'seed' in engine_args
-        engine_seed = engine_kwargs.get('seed', None)
-        if engine_seed is None:
-            rank = Platform.get_rank()
-            engine_seed = 42 + rank
-            # set different seed to get different results
-            engine_kwargs['seed'] = engine_seed
+        self._default_engine_kwargs(engine_kwargs, 'vLLM', 'seed')
 
         # Create engine in the background event loop so all async operations
         # (including vLLM's internal background tasks) run in the same loop
@@ -128,10 +106,6 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
 
         self._shutdown_called = False
         atexit.register(self.shutdown)
-
-    async def _create_engine_async(self, engine_cls, model_id, engine_kwargs):
-        """Create engine in async context to ensure output_handler starts correctly."""
-        return engine_cls(model_id=model_id, **engine_kwargs)
 
     def encode_trajectory_for_vllm(self,
                                    trajectory: Trajectory,
@@ -154,12 +128,7 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
                 encoded[key] = encoded[key].tolist()
         return encoded
 
-    @remote_function(dispatch='all', collect='first', lazy_collect=False)
-    def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs) -> None:
-        apply_patch(self, patch_cls, **kwargs)
-
-    @staticmethod
-    def _extract_multi_modal_data(feat: Any) -> Optional[Dict[str, Any]]:
+    def _extract_media(self, feat: Any) -> Optional[Dict[str, Any]]:
         """Convert a canonical media bundle (or a legacy feature) to vLLM's request shape."""
         media = feat if isinstance(feat, MediaBundle) else MediaBundle.from_sources(feat)
         result = {}
@@ -171,199 +140,28 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             result['audio'] = [_unwrap_mm_ref(item) for item in media.audios]
         return result or None
 
-    async def _sample_single(
-        self,
-        feat: Dict[str, Any],
-        sampling_params: SamplingParams,
-        lora_request: Optional[Any] = None,
-        *,
-        multi_modal_data: Optional[Dict[str, Any]] = None,
-        logprobs_only: bool = False,
-        disable_lora: bool = False,
-        token_only: bool = False,
-        request_id: Optional[str] = None,
-    ) -> SampleResponse:
-        """Sample a single input asynchronously.
-
-        ``request_id`` is this generation's engine handle: auto-generated when not given, and registered as
-        in-flight for the duration of the call so :meth:`abort_all_inflight` can interrupt it.
-        """
-        if request_id is None:
-            request_id = uuid.uuid4().hex
-        feat = copy_trajectory(feat)
-        prompt_ids = list(feat['input_ids']) if token_only else engine_input_ids(feat)
-        response = await self._sample_engine_request(
-            request_id,
-            self.engine.sample(
-                prompt=prompt_ids,
-                sampling_params=sampling_params,
-                lora_request=lora_request,
-                multi_modal_data=multi_modal_data,
-                mm_processor_kwargs=feat.get('mm_processor_kwargs'),
-                disable_lora=disable_lora,
-                request_id=request_id,
-            ),
+    def _engine_sample(self, prompt_ids, sampling_params, request_id, lora, multi_modal_data, feat):
+        """``engine.sample`` with vLLM's keyword names; ``lora`` is the ``(lora_request, disable_lora)`` pair
+        :meth:`_resolve_loras` handed out."""
+        lora_request, disable_lora = lora
+        return self.engine.sample(
+            prompt=prompt_ids,
+            sampling_params=sampling_params,
+            lora_request=lora_request,
+            multi_modal_data=multi_modal_data,
+            mm_processor_kwargs=feat.get('mm_processor_kwargs'),
+            disable_lora=disable_lora,
+            request_id=request_id,
         )
 
-        attach_features(self.template, [response], {0: feat}, logprobs_only=logprobs_only, token_only=token_only)
-        return response
+    async def _encode_single(self, feat, pooling_params, lora, multi_modal_data):
+        """Run a single pooling forward asynchronously, the counterpart of ``_engine_sample``.
 
-    @staticmethod
-    async def _gather_samples(samples) -> List[SampleResponse]:
-        """Finish every prompt before exposing the batch's result or failure."""
-        tasks = [asyncio.create_task(sample) for sample in samples]
-        batch = asyncio.gather(*tasks)
-        try:
-            return await asyncio.shield(batch)
-        except BaseException:
-            for task in tasks:
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            if not batch.cancelled():
-                batch.exception()
-            raise
-
-    @remote_function(enable_continous_work=True, sticky_key='session_id')
-    @timed
-    def sample(
-        self,
-        inputs: Union[Trajectory, List[Trajectory]],
-        sampling_params: Optional[Union[SamplingParams, Dict[str, Any]]] = None,
-        adapter_name: str = '',
-        adapter_path: Optional[str] = None,
-        *,
-        return_encoded: bool = False,
-        use_base_model: bool = False,
-        adapter_paths: Optional[List[Optional[str]]] = None,
-        token_only: bool = False,
-        session_id: Optional[str] = None,
-    ) -> List[SampleResponse]:
-        """Sample responses for given inputs.
-
-        Args:
-            inputs: Complete trajectory dict(s), encoded with 'input_ids' or awaiting
-                encoding with 'messages'. Normal sampling requires a template. Encoded
-                multimodal inputs retain 'engine_input_ids' and original media.
-
-            sampling_params: Sampling parameters.
-
-            adapter_name: Optional LoRA adapter name.
-
-            adapter_path: Optional LoRA adapter path, applied to every input in this call.
-
-            adapter_paths: Per-input LoRA paths, one entry per input (``None`` entries sample from the
-                base model); vLLM can mix several adapters in one batch. Requires ``enable_lora=True``.
-                Mutually exclusive with ``adapter_path``.
-
-            token_only: Return token IDs and logprobs without template processing
-                or training features. Inputs must already contain input_ids.
-
-            session_id: Routing key: calls sharing it go to the same replica (a multi-turn episode
-                keeps its prefix cache there).
-
-        Returns:
-            SampleResponse containing sampled sequences.
-            Total sequences = len(inputs) * num_samples.
-
-        Note:
-            In Ray mode with several replicas, a list of inputs is spread request by request over the
-            least loaded replicas; ``adapter_paths`` is a list too, so it stays aligned with ``inputs``.
-        """
-        # One sampling path: blocking sample drives the async core to completion; ``submit`` schedules
-        # the SAME coroutine and hands back a Future, so the two cannot drift.
-        with self._gate().read():
-            return self._run_in_loop(
-                self._generate_inputs(
-                    inputs,
-                    sampling_params,
-                    adapter_name,
-                    adapter_path,
-                    return_encoded=return_encoded,
-                    use_base_model=use_base_model,
-                    adapter_paths=adapter_paths,
-                    token_only=token_only))
-
-    async def _generate_inputs(
-        self,
-        inputs: Union[Trajectory, List[Trajectory]],
-        sampling_params: Optional[Union[SamplingParams, Dict[str, Any]]] = None,
-        adapter_name: str = '',
-        adapter_path: Optional[str] = None,
-        *,
-        return_encoded: bool = False,
-        use_base_model: bool = False,
-        adapter_paths: Optional[List[Optional[str]]] = None,
-        token_only: bool = False,
-    ) -> List[SampleResponse]:
-        """The async generation core shared by the blocking :meth:`sample` and the non-blocking ``submit``.
-
-        LoRA is resolved with the async ``_aload_lora``: the blocking ``_load_lora`` would call
-        ``_run_in_loop`` from inside the loop and deadlock.
-        """
-        if sampling_params is None:
-            sampling_params = SamplingParams()
-        elif isinstance(sampling_params, dict):
-            sampling_params = SamplingParams.from_dict(sampling_params)
-
-        raw_inputs = self._normalize_inputs(inputs)
-        if not raw_inputs:
-            return []
-        inputs_list = [copy_trajectory(item) for item in raw_inputs]
-        generation.check_adapter_arguments(adapter_paths, adapter_path, len(inputs_list))
-
-        # Check if inputs are Trajectory (not encoded) - aligned with Model.forward logic
-        is_trajectory = 'input_ids' not in inputs_list[0]
-        if token_only and is_trajectory:
-            raise ValueError('Token-only sampling requires encoded input_ids.')
-        logprobs_only = False
-        if sampling_params.max_tokens == 0:
-            sampling_params = copy(sampling_params)
-            sampling_params.max_tokens = 1
-            logprobs_only = True
-
-        if is_trajectory:
-            if self.template is None:
-                raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
-            encoded_inputs = [
-                self.template.encode_prompt(traj, backend='vllm', add_generation_prompt=not logprobs_only)
-                for traj in inputs_list
-            ]
-        else:
-            encoded_inputs = inputs_list
-        multi_modal_data_list = [self._extract_multi_modal_data(feat) for feat in encoded_inputs]
-
-        if adapter_paths is not None:
-            lora_requests = [await self._aload_lora(path) for path in adapter_paths]
-        else:
-            lora_requests = [await self._aload_lora(adapter_path)] * len(encoded_inputs)
-
-        # ``request_id`` addresses this exact generation for an abort: taken from the raw inputs before
-        # encoding (the encoder does not carry it) and handed to the engine as the request id.
-        request_ids = [input.get('request_id') for input in inputs_list]
-
-        return await self._gather_generation_tasks(
-            self._sample_single(
-                feat,
-                sampling_params,
-                lora_request=lora_request,
-                multi_modal_data=multi_modal_data,
-                logprobs_only=logprobs_only,
-                disable_lora=use_base_model,
-                token_only=token_only,
-                request_id=request_id,
-            ) for feat, multi_modal_data, lora_request, request_id in zip(encoded_inputs, multi_modal_data_list,
-                                                                          lora_requests, request_ids))
-
-    async def _encode_single(
-        self,
-        feat: Dict[str, Any],
-        pooling_params: PoolingParams,
-        lora_request: Optional[Any] = None,
-        *,
-        multi_modal_data: Optional[Dict[str, Any]] = None,
-    ) -> PoolingResponse:
-        """Run a single pooling forward asynchronously, the counterpart of ``_sample_single``."""
+        ``task='decision'`` takes its own route: the engine's native decision head is scored without a LoRA
+        request and its raw logits come back untouched."""
+        if pooling_params.task == 'decision':
+            return await self._encode_decision_single(feat, pooling_params)
+        lora_request, _disable_lora = lora
         return await self.engine.encode(
             prompt=engine_input_ids(feat),
             pooling_params=pooling_params,
@@ -372,81 +170,51 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
             mm_processor_kwargs=feat.get('mm_processor_kwargs'),
         )
 
-    @remote_function(enable_continous_work=True)
-    @timed
-    def encode(
-        self,
-        inputs: Union[Trajectory, List[Trajectory]],
-        pooling_params: Optional[Union[PoolingParams, Dict[str, Any]]] = None,
-        adapter_name: str = '',
-        adapter_path: Optional[str] = None,
-        *,
-        adapter_paths: Optional[List[Optional[str]]] = None,
-    ) -> List[PoolingResponse]:
-        """Run a pooling forward (embedding / classify) for each input.
+    async def _encode_batch(self, pooling_params, encoded_inputs, loras):
+        """``task='decision'`` is scored record by record on the engine's native decision head, so this
+        only validates the route and returns ``None`` to send every input through ``_encode_single``."""
+        if pooling_params.task != 'decision':
+            return None
+        from .decision import VLLM_DECISION_FAMILIES
 
-        Requires the engine to have been built as a pooling runner (``runner='pooling'`` in
-        ``engine_args``); against a generation engine vLLM raises.
+        if pooling_params.decision_family not in VLLM_DECISION_FAMILIES:
+            raise NotImplementedError(
+                f'vLLM has no native pooler for decision family {pooling_params.decision_family!r}; the '
+                f'families it serves natively are {", ".join(VLLM_DECISION_FAMILIES)}. Use the SGLang '
+                'sampler for kev, or the transformers forward.')
+        if any(lora_request for lora_request, _disable_lora in loras):
+            raise ValueError("task 'decision' takes no adapter: the engine scores the decision head it "
+                             'loaded with the checkpoint and serves no per-request LoRA on this route. '
+                             'Merge the adapter first.')
+        return None
 
-        Args:
-            inputs: Either InputFeature(s) or Trajectory(s). Trajectories are encoded with
-                ``add_generation_prompt=False`` -- a pooling forward scores the whole sequence, so it
-                must not end on a generation prompt.
-            pooling_params: Which head to run and how to post-process it. Defaults to a plain embedding.
-            adapter_name: Optional LoRA adapter name.
-            adapter_path: Optional LoRA adapter path, applied to every input in this call.
-            adapter_paths: Per-input LoRA paths, one entry per input, routed in lockstep with ``inputs``.
+    async def _encode_decision_single(self, feat, pooling_params):
+        """Score one decision record on the engine's native decision head.
 
-        Returns:
-            One PoolingResponse per input, in input order.
+        The record's ``decision_meta`` drives the request: clef rides as a token_classify
+        joint-schema read, d3 as a plain classify read of the raw answer-code logits. Either way
+        the raw logits come back untouched -- the caller masks and softmaxes them.
         """
-        if pooling_params is None:
-            pooling_params = PoolingParams()
-        elif isinstance(pooling_params, dict):
-            pooling_params = PoolingParams.from_dict(pooling_params)
-        if pooling_params.task == 'decision':
-            # Only SGLang serves the decision pooler; a generation/classify engine has no such head.
-            raise NotImplementedError("vLLMSampler does not serve task 'decision'; use the SGLang sampler.")
+        from .decision import DECISION_META_MISSING, decision_n_options, joint_schema
 
-        with self._gate().read():
-            # Same gate contract as sample(): a pause waits for in-flight work and holds new calls.
-            raw_inputs = self._normalize_inputs(inputs)
-            inputs_list = [copy_trajectory(item) for item in raw_inputs]
-            generation.check_adapter_arguments(adapter_paths, adapter_path, len(inputs_list))
-
-            if not inputs_list:
-                return []
-            is_trajectory = 'input_ids' not in inputs_list[0]
-
-            if is_trajectory:
-                if self.template is None:
-                    raise ValueError('Pass template= to the sampler to input an unencoded Trajectory')
-                encoded_inputs = [
-                    self.template.encode_prompt(traj, backend='vllm', add_generation_prompt=False)
-                    for traj in inputs_list
-                ]
-            else:
-                encoded_inputs = inputs_list
-            multi_modal_data_list = [self._extract_multi_modal_data(feat) for feat in encoded_inputs]
-
-            if adapter_paths is not None:
-                lora_requests = [self._load_lora(path) for path in adapter_paths]
-            else:
-                lora_requests = [self._load_lora(adapter_path)] * len(encoded_inputs)
-
-            async def _encode_all():
-                tasks = [
-                    self._encode_single(
-                        feat,
-                        pooling_params,
-                        lora_request=lora_request,
-                        multi_modal_data=multi_modal_data,
-                    ) for feat, multi_modal_data, lora_request in zip(encoded_inputs, multi_modal_data_list,
-                                                                      lora_requests)
-                ]
-                return await self._gather_samples(tasks)
-
-            return self._run_in_loop(_encode_all())
+        meta = feat.get('decision_meta') if isinstance(feat, dict) else None
+        if meta is None:
+            raise ValueError(DECISION_META_MISSING)
+        prompt = engine_input_ids(feat)
+        kwargs: Dict[str, Any] = {}
+        if pooling_params.decision_family == 'clef':
+            kwargs['extra_kwargs'] = {'joint_schema': joint_schema(meta, len(prompt))}
+        response = await self.engine.encode(prompt=prompt, pooling_params=pooling_params, **kwargs)
+        counts = decision_n_options(meta)
+        needed = sum(counts)
+        scored = len(response.data)
+        # clef returns exactly one logit per option of the record; d3 returns the raw logits of
+        # every answer code, of which the record's own codes are a prefix.
+        if (scored != needed if pooling_params.decision_family == 'clef' else scored < needed):
+            raise RuntimeError(f'the decision head scored {scored} options, but the record has {needed} '
+                               f'({counts}); the backend dropped part of the schema.')
+        response.meta = {'n_options': counts}
+        return response
 
     async def _aload_lora(self, adapter_path: Optional[str]):
         """Async :meth:`_load_lora`: resolve an adapter path to a ``LoRARequest`` on the event loop;
@@ -461,63 +229,25 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         """Resolve an adapter path to a vLLM ``LoRARequest``, or None for the base model; cached by path."""
         return self._run_in_loop(self._aload_lora(adapter_path))
 
-    def sample_stream(
-        self,
-        inputs: Union[InputFeature, Trajectory, Dict[str, Any]],
-        sampling_params: Optional[Union[SamplingParams, Dict[str, Any]]] = None,
-        adapter_name: str = '',
-        adapter_path: Optional[str] = None,
-    ):
-        """Stream token deltas as they are generated by the vLLM engine.
+    async def _resolve_loras(self, adapter_path, adapter_name, adapter_paths, use_base_model, count):
+        """``disable_lora`` is vLLM's switch for sampling from the base model while an adapter is loaded."""
+        if adapter_paths is not None:
+            lora_requests = [await self._aload_lora(path) for path in adapter_paths]
+        else:
+            lora_requests = [await self._aload_lora(adapter_path)] * count
+        return [(lora_request, use_base_model) for lora_request in lora_requests]
 
-        Yields:
-            (delta_text: str, finish_reason: str | None) tuples.
-        """
-        if sampling_params is None:
-            sampling_params = SamplingParams()
-        elif isinstance(sampling_params, dict):
-            sampling_params = SamplingParams.from_dict(sampling_params)
-
-        feat = copy_trajectory(inputs)
-        if 'input_ids' not in feat:
-            if self.template is None:
-                raise ValueError('Template not set; pass template= to the sampler')
-            feat = self.template.encode_prompt(feat, backend='vllm')
-
-        with self._gate().read():
-            lora_request = self._load_lora(adapter_path)
-
-            prompt = engine_input_ids(feat)
-            # Mirrors the batched sample() seam: the media bundle travels alongside the
-            # token ids, or the placeholders never expand and the model answers blind.
-            multi_modal_data = self._extract_multi_modal_data(feat)
-
-            yield from self._iter_in_loop(
-                self.engine.generate_stream(
-                    prompt=prompt,
-                    sampling_params=sampling_params,
-                    lora_request=lora_request,
-                    multi_modal_data=multi_modal_data,
-                    mm_processor_kwargs=feat.get('mm_processor_kwargs') if isinstance(feat, dict) else None,
-                ))
-
-    def sample_stream_to_queue(self, queue, inputs, sampling_params=None, adapter_name='', adapter_path=None):
-        """Push streaming deltas to a cross-process Ray queue."""
-        from twinkle.utils.streaming import stream_to_queue
-        stream_to_queue(self, queue, inputs, sampling_params, adapter_name, adapter_path)
-
-    @remote_function(dispatch='all', collect='first', lazy_collect=False)
-    @timed
-    def sleep(self, level: int = 1) -> None:
-        """Release GPU memory for colocate mode."""
-        self._run_in_loop(self.engine.sleep(level))
-
-    @remote_function(dispatch='all', collect='first', lazy_collect=False)
-    @timed
-    def wake_up(self, tags: List[str] = None) -> None:
-        """Resume engine state (weights / kv cache) BEFORE the caller proceeds; eagerly collected so
-        the next ``sample`` never reaches a sleeping engine."""
-        self._run_in_loop(self.engine.wake_up(tags=tags))
+    def _engine_stream(self, feat, sampling_params, adapter_name, adapter_path):
+        lora_request = self._load_lora(adapter_path)
+        # Mirrors the batched sample() seam: the media bundle travels alongside the token ids, or the
+        # placeholders never expand and the model answers blind.
+        return self.engine.generate_stream(
+            prompt=engine_input_ids(feat),
+            sampling_params=sampling_params,
+            lora_request=lora_request,
+            multi_modal_data=self._extract_media(feat),
+            mm_processor_kwargs=feat.get('mm_processor_kwargs') if isinstance(feat, dict) else None,
+        )
 
     def _pause_engine(self) -> bool:
         """vLLM's own pause: ``keep`` freezes running requests in place (their KV stays), older builds
@@ -537,6 +267,10 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         return True
 
     def _resume_engine(self) -> None:
+        if getattr(self.engine, 'is_sleeping', False):
+            # KV-cache/weight cumem pages still asleep: resuming now runs queued generates against
+            # unmapped VA. EngineCore.wake_up resumes the scheduler once all tags are resident.
+            return
         self._run_in_loop(self.engine.engine.resume_generation())
 
     def _pressure(self) -> float:
@@ -544,10 +278,6 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         if not capacity:
             return 0.0
         return len(self._inflight_request_ids) / capacity
-
-    @remote_function(dispatch='all', collect='first')
-    def reset_prefix_cache(self):
-        self._run_in_loop(self.engine.reset_prefix_cache())
 
     @remote_function(dispatch='all', collect='first')
     def reset_mm_cache(self):
@@ -591,52 +321,20 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
                     'base_sync_done': base_sync_done,
                     'peft_config': peft_config
                 })
-            if not base_sync_done:
+            if base_sync_done and peft_config:
+                await self.engine.refresh_synced_lora()
+            elif not base_sync_done:
                 self.engine.invalidate_synced_lora()
 
         self._run_in_loop(receive())
 
-    @remote_function(dispatch='all', lazy_collect=True, offload_blocking=True)
-    @timed
-    def receive_weights(
-        self,
-        base_sync_done: bool = False,
-        peft_config: dict = None,
-        weights=None,
-    ):
-        """Receive weights from the trainer and stream them into vLLM.
-
-        The weight iterator is consumed one tensor at a time into a GPU IPC bucket, so peak GPU
-        overhead is ~1 bucket rather than a full model copy.
-
-        Args:
-            base_sync_done: If True, this is a LoRA-only sync.
-            peft_config: PEFT config dict for LoRA adapter loading.
-            weights: Optional synchronous/asynchronous weight iterator. If
-                omitted, weights are received from the checkpoint engine.
-        """
-        if weights is None:
-            engine = self._get_or_create_checkpoint_engine()
-            weights = engine.receive_weights()
-
-        async def _receive_and_load():
-            # Stream tensors directly into vLLM via IPC; update_weights handles bucket packing
-            # and ZMQ transfer internally.
-            await self.engine.update_weights(
-                weights,  # async/sync generator — not materialised
-                peft_config=peft_config,
-                base_sync_done=base_sync_done,
-            )
-
-            # After a LoRA sync, refresh the cached LoRARequest in engine
-            # so that sample() can use it without per-request list_loras RPC.
-            if base_sync_done and peft_config:
-                await self.engine.refresh_synced_lora()
-            elif not base_sync_done:
-                # Base-model sync invalidates any previously synced LoRA.
-                self.engine.invalidate_synced_lora()
-
-        self._run_in_loop(_receive_and_load())
+    async def _after_receive_weights(self, base_sync_done, peft_config):
+        # After a LoRA sync, refresh the cached LoRARequest in engine so that sample() can use it
+        # without per-request list_loras RPC. A base-model sync invalidates any previously synced LoRA.
+        if base_sync_done and peft_config:
+            await self.engine.refresh_synced_lora()
+        elif not base_sync_done:
+            self.engine.invalidate_synced_lora()
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def unload_adapter_paths(self, adapter_paths: list[str]) -> None:
@@ -683,39 +381,3 @@ class vLLMSampler(Sampler, CheckpointEngineMixin, VLLMDeltaSamplerMixin):
         self._loaded_full_weights_path = resolved
         logger.info(f'Reloaded base weights from {resolved} ({len(shards)} shard(s))')
         return 1
-
-    @remote_function(dispatch='all', collect='first', lazy_collect=False)
-    def shutdown(self):
-        """Gracefully shutdown the vLLM engine and background event loop; registered via atexit,
-        idempotent."""
-        if self._shutdown_called:
-            return
-        # Mark BEFORE the cleanup steps: a failure below must leave the terminal state, so a retried
-        # shutdown is a no-op instead of resubmitting work to an already-stopped loop.
-        self._shutdown_called = True
-        failures = []
-        # Transfer participants must release their contexts while the engine loop is still available.
-        try:
-            if getattr(self, '_delta_receivers', None) or getattr(self, '_delta_endpoint', None) is not None:
-                self.close_delta_sampler()
-        except BaseException as error:
-            failures.append(error)
-            logger.exception('vLLMSampler delta shutdown failed.')
-        try:
-            if hasattr(self, 'engine') and self.engine is not None:
-                self._run_in_loop(self.engine.shutdown())
-        except BaseException as error:
-            failures.append(error)
-            logger.exception('vLLMSampler engine shutdown failed.')
-        try:
-            if hasattr(self, '_async_loop') and self._async_loop.is_running():
-                self._async_loop.call_soon_threadsafe(self._async_loop.stop)
-            if hasattr(self, '_async_thread') and self._async_thread.is_alive():
-                self._async_thread.join(timeout=5)
-                if self._async_thread.is_alive():
-                    raise TimeoutError('vLLMSampler event loop did not stop within 5 seconds.')
-        except BaseException as error:
-            failures.append(error)
-            logger.exception('vLLMSampler event loop shutdown failed.')
-        if failures:
-            raise BaseExceptionGroup('vLLMSampler shutdown is incomplete', failures)

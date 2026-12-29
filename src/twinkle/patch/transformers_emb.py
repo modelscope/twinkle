@@ -42,11 +42,11 @@ def get_lm_head_model(module, lm_heads=None):
 
 
 def _output_features_hook(module, args, kwargs, output):
-    # Replaces the model's structured output entirely; downstream HF utilities
-    # (generate, loss, past_key_values, ...) won't work until ``unpatch``.
-    # Pooling + L2-normalize is deferred to ``InputProcessor._postprocess_embedding``
-    # so the hook stays pooling-agnostic (last-token / mean / CLS all work uniformly).
-    hidden_states = output.logits
+    # Replaces the structured output (HF utilities need ``unpatch``); pooling and L2-normalize stay in
+    # ``InputProcessor._postprocess_embedding``. Causal LM rides ``logits``, encoder-only emits hidden states.
+    hidden_states = getattr(output, 'logits', None)
+    if hidden_states is None:
+        hidden_states = output.last_hidden_state
     return {'features': hidden_states.contiguous()}
 
 
@@ -66,12 +66,13 @@ class TransformersEmbeddingPatch(Patch):
             if hasattr(lm_head_model, name):
                 head = getattr(lm_head_model, name)
                 break
-        assert head is not None, 'Cannot find the proper lm_head name'
 
-        # Save originals BEFORE mutation so unpatch can restore them verbatim.
+        # Save originals before mutation so unpatch restores them verbatim. An encoder-only backbone has no
+        # head and already emits hidden states, so only the feature hook is installed.
         self._head = head
-        self._origin_forward = head.forward
-        head.forward = MethodType(_identity_forward, head)
+        self._origin_forward = head.forward if head is not None else None
+        if head is not None:
+            head.forward = MethodType(_identity_forward, head)
         self._hook_handle = lm_head_model.register_forward_hook(_output_features_hook, with_kwargs=True)
         return module
 

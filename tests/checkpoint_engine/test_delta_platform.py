@@ -90,20 +90,20 @@ def actors():
 
 def test_manager_gpu_still_constructs(monkeypatch):
     fake_platform(monkeypatch, 'GPU')
-    manager = CheckpointEngineManager(*actors(), platform='GPU', mode='standalone', sync_backend='delta_sharded')
+    manager = CheckpointEngineManager(*actors(), platform='GPU', transport='channel', sync_backend='delta_sharded')
     assert manager.delta_engine_cls is DeltaShardedCheckpointEngine
 
 
 def test_manager_full_sync_does_not_resolve_delta(monkeypatch):
     fake_platform(monkeypatch, 'GPU')
-    manager = CheckpointEngineManager(*actors(), platform='GPU', mode='standalone')
+    manager = CheckpointEngineManager(*actors(), platform='GPU', transport='channel')
     assert manager.delta_engine_cls is None
 
 
 def test_manager_npu_constructs_with_hccl_engine(monkeypatch):
     fake_platform(monkeypatch, 'NPU')
     from twinkle.checkpoint_engine.delta.transport.hccl_engine import DeltaHCCLCheckpointEngine
-    manager = CheckpointEngineManager(*actors(), platform='NPU', mode='standalone', sync_backend='delta_sharded')
+    manager = CheckpointEngineManager(*actors(), platform='NPU', transport='channel', sync_backend='delta_sharded')
     assert manager.delta_engine_cls is DeltaHCCLCheckpointEngine
 
 
@@ -111,7 +111,7 @@ def test_manager_npu_module_missing_fails_early(monkeypatch):
     fake_platform(monkeypatch, 'NPU')
     monkeypatch.setitem(sys.modules, HCCL_MODULE, None)
     with pytest.raises(NotImplementedError, match=NOT_IMPLEMENTED):
-        CheckpointEngineManager(*actors(), platform='NPU', mode='standalone', sync_backend='delta_sharded')
+        CheckpointEngineManager(*actors(), platform='NPU', transport='channel', sync_backend='delta_sharded')
 
 
 def test_manager_npu_resolves_when_engine_available(monkeypatch):
@@ -119,7 +119,7 @@ def test_manager_npu_resolves_when_engine_available(monkeypatch):
     module = types.ModuleType(HCCL_MODULE)
     module.DeltaHCCLCheckpointEngine = type('DeltaHCCLCheckpointEngine', (), {})
     monkeypatch.setitem(sys.modules, HCCL_MODULE, module)
-    manager = CheckpointEngineManager(*actors(), platform='NPU', mode='standalone', sync_backend='delta_sharded')
+    manager = CheckpointEngineManager(*actors(), platform='NPU', transport='channel', sync_backend='delta_sharded')
     assert manager.delta_engine_cls is module.DeltaHCCLCheckpointEngine
 
 
@@ -127,7 +127,7 @@ def test_manager_non_standalone_still_rejected(monkeypatch):
     fake_platform(monkeypatch, 'NPU')
     local = lambda: SimpleNamespace(
         checkpoint_transfer_capabilities=lambda: {'direct_stream': True, 'device_type': 'NPU'})
-    with pytest.raises(ValueError, match='standalone'):
+    with pytest.raises(ValueError, match='channel transport'):
         CheckpointEngineManager(local(), local(), platform='NPU', sync_backend='delta_sharded')
 
 
@@ -135,7 +135,7 @@ def test_manager_unknown_platform(monkeypatch):
     fake_platform(monkeypatch, 'CPU')
     # standalone backend selection rejects it first; either way construction fails early
     with pytest.raises((ValueError, NotImplementedError)):
-        CheckpointEngineManager(*actors(), platform='CPU', mode='standalone', sync_backend='delta_sharded')
+        CheckpointEngineManager(*actors(), platform='CPU', transport='channel', sync_backend='delta_sharded')
 
 
 # ---- trainer ----

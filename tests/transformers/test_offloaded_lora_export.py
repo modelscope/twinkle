@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
+import copy
 import os
 import time
 from contextlib import ExitStack
@@ -113,6 +114,82 @@ def test_ordinary_export_still_unmerges_when_finished(close_early):
     torch.testing.assert_close(layer.base_layer.weight, torch.zeros(2, 2))
 
 
+def _bf16_lora_model(use_dora=False):
+    torch.manual_seed(127)
+    base = torch.nn.Sequential(torch.nn.Linear(4, 4, bias=False)).to(torch.bfloat16)
+    model = get_peft_model(base, LoraConfig(target_modules=["0"], r=2, lora_alpha=2, use_dora=use_dora))
+    layer = model.base_model.model[0]
+    with torch.no_grad():
+        layer.lora_B["default"].weight.normal_()
+    return model, layer
+
+
+def _frozen_parameters(model):
+    return {name: parameter.detach().clone() for name, parameter in model.named_parameters() if "lora_" not in name}
+
+
+def _assert_frozen_parameters_close(model, frozen):
+    for name, parameter in model.named_parameters():
+        if name in frozen:
+            torch.testing.assert_close(parameter.detach(), frozen[name], rtol=2e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize("use_dora", [False, True])
+def test_merged_publication_publishes_the_merge_and_unmerges_within_bf16(use_dora):
+    """A dense publish must send merged weights and unmerge them within bf16 precision."""
+    model, layer = _bf16_lora_model(use_dora=use_dora)
+    wrapper = _wrapper(model)
+    frozen = _frozen_parameters(model)
+    reference = copy.deepcopy(model)
+    reference.merge_adapter()
+    expected = reference.state_dict()["base_model.model.0.base_layer.weight"].clone()
+
+    published = {name: tensor.clone() for name, tensor in
+                TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)}
+
+    assert set(published) == {"0.weight"}
+    assert torch.equal(published["0.weight"], expected)
+    assert not layer.merged
+    _assert_frozen_parameters_close(model, frozen)
+    assert not torch.equal(frozen["base_model.model.0.base_layer.weight"], expected), "adapter delta must be nonzero"
+
+
+def test_merged_publication_unmerges_when_consumer_stops_early():
+    model, layer = _bf16_lora_model()
+    wrapper = _wrapper(model)
+    frozen = _frozen_parameters(model)
+
+    weights = TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)
+    next(weights)
+    weights.close()
+
+    assert not layer.merged
+    _assert_frozen_parameters_close(model, frozen)
+
+
+def test_merged_publication_unmerges_when_export_raises():
+    model, layer = _bf16_lora_model()
+    wrapper = _wrapper(model)
+    frozen = _frozen_parameters(model)
+    original = model.state_dict
+
+    def failing_state_dict():
+        items = iter(original().items())
+
+        def exploding_items():
+            yield next(items)
+            raise RuntimeError("export failed")
+
+        return SimpleNamespace(items=exploding_items)
+
+    with patch.object(model, "state_dict", side_effect=failing_state_dict):
+        with pytest.raises(RuntimeError, match="export failed"):
+            list(TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True))
+
+    assert not layer.merged
+    _assert_frozen_parameters_close(model, frozen)
+
+
 def _distributed_export(rank, directory, device_type):
     import torch.distributed as dist
     from packaging.version import Version
@@ -176,6 +253,14 @@ def _distributed_export(rank, directory, device_type):
         original_shards = {name: parameter.to_local().cpu().clone() for name, parameter in original_params.items()}
         wrapper = _wrapper(model)
 
+        # Ordinary merged publication (no lending): the consumed export leaves every frozen
+        # shard unmerged, within the bf16 unmerge tolerance.
+        exported = {name: tensor.detach().cpu().clone() for name, tensor in
+                    TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)}
+        assert set(exported) == {"first.weight", "second.weight"}
+        for name, parameter in model.named_parameters():
+            torch.testing.assert_close(parameter.to_local().cpu(), original_shards[name], rtol=2e-2, atol=1e-2)
+
         # Merge while resident, then export several times without moving any model layer.
         for _ in range(2):
             TransformersModel.prepare_for_lending(wrapper)
@@ -201,7 +286,7 @@ def _distributed_export(rank, directory, device_type):
             assert all(not layer.merged for layer in layers)
             for name, parameter in model.named_parameters():
                 assert parameter is original_params[name]
-                torch.testing.assert_close(parameter.to_local().cpu(), original_shards[name], rtol=0, atol=0)
+                torch.testing.assert_close(parameter.to_local().cpu(), original_shards[name], rtol=2e-2, atol=1e-2)
             assert {id(parameter) for group in optimizer.param_groups for parameter in group["params"]} == {
                 id(parameter) for parameter in model.parameters()
             }

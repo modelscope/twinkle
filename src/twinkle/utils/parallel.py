@@ -36,11 +36,10 @@ _LOCK_DIR = os.path.abspath(
 # a collision surfaces as a bind error at store creation, not silent misbehaviour.
 _COORD_PORT_OFFSET = int(os.environ.get('TWINKLE_COORD_PORT_OFFSET', 10091))
 _COORD_TIMEOUT = timedelta(seconds=int(os.environ.get('TWINKLE_COORD_TIMEOUT', 21600)))
-# Client connect retry MUST be bounded: if the master's bind failed it falls back to the file
-# lock and no server will exist, so an unbounded retry deadlocks the group.
+# Client connect retry MUST be bounded: if the master's bind failed no server will exist, so an
+# unbounded retry would hang the group on the first flag instead of failing here.
 _COORD_CONNECT_TIMEOUT = timedelta(seconds=int(os.environ.get('TWINKLE_COORD_CONNECT_TIMEOUT', 120)))
 _store = None
-_store_failed = False
 # One sequence per lock name: each repeated round under the same key needs its own flags,
 # or round 2 would find round 1's flag set and every rank charges in at once.
 _seq = defaultdict(int)
@@ -189,33 +188,37 @@ def _node_index() -> int:
 
 
 def _get_store():
-    """Join the coordination store, or return None to fall back to the file lock.
+    """Join the coordination store; a failed join raises.
 
     Rank 0 serves it; avoids torch.distributed's default process group so the store works long
     before any backend init. Rank 0 must outlive every other user of the store.
+
+    Raising is deliberate: the port is derived from MASTER_PORT, so a rank 0 that cannot bind
+    leaves the other ranks reaching another run's server, and degrading only one side to the
+    file lock would leave those readers waiting for a flag nobody publishes.
     """
-    global _store, _store_failed
-    if _store is not None or _store_failed:
+    global _store
+    if _store is not None:
         return _store
     rank, _ = _coord_ranks()
     try:
         from torch.distributed import TCPStore
 
         # world_size=None: nobody blocks waiting for peers; a client retries until rank 0's
-        # server is up, bounded by _COORD_CONNECT_TIMEOUT, then degrades to the file lock.
+        # server is up, bounded by _COORD_CONNECT_TIMEOUT.
         _store = TCPStore(
             os.environ.get('MASTER_ADDR', '127.0.0.1'),
             int(os.environ.get('MASTER_PORT', 29500)) + _COORD_PORT_OFFSET,
             world_size=None,
             is_master=(rank == 0),
-            # The master only binds (no peer wait); a client bounds its connect retry so a failed
-            # master bind degrades BOTH sides to the file lock instead of deadlocking the group.
+            # The master only binds (no peer wait); a client bounds its connect retry so a missing
+            # server surfaces here instead of hanging on the first flag.
             timeout=_COORD_TIMEOUT if rank == 0 else _COORD_CONNECT_TIMEOUT,
             wait_for_workers=False)
-    except Exception:
-        # Port taken, torch too old, no network -- degrade to the file lock rather than fail a run
-        # over a coordination detail.
-        _store_failed = True
+    except Exception as e:
+        raise RuntimeError(
+            f'rank {rank} could not join the coordination store ({e}). Its port is MASTER_PORT + '
+            f'{_COORD_PORT_OFFSET}, so another run already holds it; start this run with a free MASTER_PORT.') from e
     return _store
 
 

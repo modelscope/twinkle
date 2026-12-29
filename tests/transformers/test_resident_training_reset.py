@@ -126,7 +126,13 @@ def test_megatron_reload_resets_optimizer_state_only_when_requested(reload_kwarg
         assert fresh.adapter_name == '' and fresh.optimizer is None and fresh.cur_step == 0
 
 
-def _megatron_dpo_loss_callback(*, forward_only, disable_lora, kwargs=None, ref_logps=None, return_logits=False):
+def _megatron_dpo_loss_callback(*,
+                                forward_only,
+                                disable_lora,
+                                kwargs=None,
+                                ref_logps=None,
+                                return_logits=False,
+                                micro_batch_scales=None):
     from twinkle.loss import DPOLoss
 
     path = Path(__file__).resolve().parents[2] / 'src/twinkle/model/megatron/megatron.py'
@@ -143,6 +149,7 @@ def _megatron_dpo_loss_callback(*, forward_only, disable_lora, kwargs=None, ref_
         'Platform': SimpleNamespace(get_local_device=lambda: 'cpu'),
         'forward_only': forward_only, 'disable_lora': disable_lora, 'kwargs': dict(kwargs or {}),
         '_mb_counter': [0], 'return_logits': return_logits, 'loss_instance': DPOLoss(),
+        'micro_batch_scales': micro_batch_scales,
         'loss_extra_kwargs_per_mb': [{} if ref_logps is None else {'ref_logps': ref_logps}],
         'self': SimpleNamespace(strategy=SimpleNamespace(
             reduce_loss=lambda loss, count, logits, logps: [loss, count, {'logits': logits, 'logps': logps}])),

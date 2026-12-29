@@ -23,6 +23,139 @@ _FSDP_EFFICIENT_LOADING_ENV = {
 }
 
 
+def resolve_frozen_towers(model, paths) -> list[tuple[str, Any]]:
+    """``(path, module)`` for every tower ``path`` the model actually has.
+
+    ``paths`` are the ``fsdp_config['ignored_modules']`` entries. A model family declares them
+    against the base model, while a PEFT wrapper prefixes ``base_model.model.`` and would
+    mis-traverse ``model`` (gemma4_unified LoRA), so resolve against the base model; its tower
+    parameters are the same objects FSDP must ignore. A family-declared tower can be absent on a
+    specific checkpoint (gemma-4-31B leaves audio_tower=None): such paths are skipped.
+    """
+    base = model.get_base_model() if hasattr(model, 'get_base_model') else model
+    towers = []
+    for path in paths or ():
+        try:
+            towers.append((path, base.get_submodule(path)))
+        except AttributeError:
+            continue
+    return towers
+
+
+def settle_frozen_tower(tower, *, device, param_dtype) -> None:
+    """Place an FSDP-ignored (unsharded) tower and align it with the compute dtype.
+
+    FSDP2 neither shards nor device-places ``ignored_params``, and they escape its mixed-precision
+    cast, while ``cast_forward_inputs`` still hands the tower bf16 activations. ``param_dtype``
+    is the ``MixedPrecisionPolicy.param_dtype`` the sharded modules run with (``None`` leaves the
+    tower weights as loaded).
+    """
+    import torch
+
+    tower.to(device=device)
+    if param_dtype is None:
+        return
+    # Parameters only: a Module.to(dtype) would also round float buffers such as the rotary
+    # inv_freq to bf16, and the large rotation angles lose all precision there.
+    for param in tower.parameters():
+        param.data = param.data.to(param_dtype)
+    # The tower escapes cast_forward_inputs on its own inputs too: an upstream tower may hand it fp32
+    # activations, so cast floating inputs to the compute dtype to keep weight and input aligned.
+
+    def _cast_tower_inputs(module, args, kwargs, _dt=param_dtype):
+        args = tuple(a.to(_dt) if isinstance(a, torch.Tensor) and a.is_floating_point() else a for a in args)
+        kwargs = {
+            k: v.to(_dt) if isinstance(v, torch.Tensor) and v.is_floating_point() else v
+            for k, v in kwargs.items()
+        }
+        return args, kwargs
+
+    tower.register_forward_pre_hook(_cast_tower_inputs, with_kwargs=True)
+
+    # The tower escapes FSDP's output cast too: under bf16 autocast its LayerNorm runs in fp32 and the fp32
+    # residual reaches the output, so cast a floating tensor output back to the compute dtype.
+
+    def _cast_tower_output(module, args, output, _dt=param_dtype):
+        if isinstance(output, torch.Tensor) and output.is_floating_point():
+            return output.to(_dt)
+        return output
+
+    tower.register_forward_hook(_cast_tower_output)
+
+
+def enable_moe_unused_param_sync(model) -> None:
+    """Let FSDP2 reduce-scatter zero gradients for the parameters MoE routing left unused.
+
+    Conditional routing uses different trainable parameters (e.g. expert LoRA) on each data
+    parallel rank; without the zero gradients the ranks' reduce-scatter collectives mismatch.
+    """
+    from torch.distributed.fsdp import FSDPModule
+
+    if not isinstance(model, FSDPModule) or not hasattr(model, 'set_reduce_scatter_unused_params'):
+        return
+    from ..moe.expert_parallel import find_moe_blocks_with_names
+    if find_moe_blocks_with_names(model):
+        model.set_reduce_scatter_unused_params(True)
+
+
+@contextmanager
+def lora_merge_placements(model):
+    """Make peft's in-place ``base += B @ A`` placement-legal under FSDP2, then restore.
+
+    DTensor rejects an in-place add unless the delta carries the base's own placement, so
+    replicating both factors is not enough (it yields a Replicate delta onto a Shard(0) base).
+    A is replicated to keep the contracted rank dim whole and B takes the base's dim-0
+    sharding, which makes the product come out sharded exactly like the base. A base dim
+    shorter than the mesh cannot shard at all, so that module's base is replicated instead;
+    its merged value is redistributed back onto the original placement on exit, since the
+    in-place add lands on the replicated copy.
+    """
+    from torch.distributed.tensor import DTensor, Replicate, Shard
+    saved = []
+
+    def _place(layer, placements, keep_result):
+        weight = layer.weight
+        if isinstance(weight, DTensor) and list(weight.placements) != list(placements):
+            saved.append((layer, weight, keep_result))
+            # FSDP2 stores the DTensor AS the parameter: assigning .data would leave the
+            # outer DTensor's placements untouched, so replace the parameter itself.
+            layer._parameters['weight'] = weight.redistribute(placements=placements)
+
+    for module in model.modules():
+        base_layer = getattr(module, 'base_layer', None)
+        base_weight = getattr(base_layer, 'weight', None)
+        if not isinstance(base_weight, DTensor) or base_weight.ndim != 2:
+            continue
+        if not all(isinstance(p, Replicate) or (isinstance(p, Shard) and p.dim == 0) for p in base_weight.placements):
+            continue
+        mesh = base_weight.device_mesh
+        # A dim shorter than the mesh cannot carry a real shard: the product collapses to Replicate, so the
+        # base must follow. The mesh axis is the placement's position, not the tensor dim it shards.
+        degenerate = any(
+            isinstance(p, Shard) and base_weight.shape[p.dim] < mesh.size(i)
+            for i, p in enumerate(base_weight.placements))
+        if degenerate:
+            _place(base_layer, [Replicate()] * mesh.ndim, keep_result=True)
+            factor_placements = [Replicate()] * mesh.ndim
+        else:
+            factor_placements = list(base_weight.placements)
+        for attr, placements in (('lora_A', [Replicate()] * mesh.ndim), ('lora_B', factor_placements)):
+            bank = getattr(module, attr, None)
+            if bank is None:
+                continue
+            for layer in bank.values():
+                _place(layer, placements, keep_result=False)
+    try:
+        yield
+    finally:
+        for layer, weight, keep_result in reversed(saved):
+            if keep_result:
+                layer._parameters['weight'] = layer._parameters['weight'].redistribute(
+                    placements=list(weight.placements))
+            else:
+                layer._parameters['weight'] = weight
+
+
 @contextmanager
 def fsdp_pretrained_load_context(enabled: bool):
     """Enable the env flags required for transformers FSDP-aware loading when needed.
@@ -247,6 +380,10 @@ class TransformerStrategyBase(ABC):
         """
         return nullcontext()
 
+    def read_chunk_bytes(self) -> int | None:
+        """Byte budget of one read scope; None reads a whole publication in a single scope."""
+        return None
+
     def readout_forward(self, model, inputs):
         """Run the wrapped ``model`` on ``inputs`` for a forward whose outputs are only read,
         letting the strategy undo training-only wrapper behavior. The default is the plain call."""
@@ -272,6 +409,34 @@ class TransformerStrategyBase(ABC):
         raise NotImplementedError(
             f'{type(self).__name__} does not support weight offload, which the colocation '
             'flow requires. Use a strategy with offload support (accelerate / native FSDP / deepspeed / megatron).')
+
+    def reload_params(self, model, params) -> None:
+        """Bring back only ``params`` from an offload; the rest stays offloaded, so is the offload record.
+
+        ZeRO-3 moves the parameter's shard (``ds_tensor``), everyone else its storage. A parameter already
+        on the device, and a strategy that never offloaded, need nothing.
+        """
+        import torch
+
+        device = getattr(self, '_offload_device', None)
+        if device is None:
+            return
+        wanted = {id(param) for param in params}
+        for param in self.unwrap_model(model).parameters():
+            if id(param) not in wanted:
+                continue
+            target = getattr(param, 'ds_tensor', None)
+            if not torch.is_tensor(target):
+                target = param
+            if hasattr(target, 'to_local'):
+                # A sharded tensor stays where its module placed it; the export stages its copy onto the device.
+                continue
+            if target.numel() > 0 and target.device.type == 'cpu':
+                target.data = target.data.to(device, non_blocking=False)
+            grad = getattr(param, 'grad', None)
+            if torch.is_tensor(grad) and grad.numel() > 0 and grad.device.type == 'cpu':
+                # Rebind storage: assigning a device tensor to a parameter that still sits on the host is rejected.
+                grad.data = grad.data.to(device, non_blocking=False)
 
     def optimizer_checkpoint_exists(self, output_dir: str) -> bool:
         """Whether this strategy's optimizer checkpoint is present in ``output_dir``.

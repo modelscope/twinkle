@@ -81,7 +81,8 @@ async def test_token_only_sampling_needs_no_template(template, logprobs_only):
         prompt_logprobs=[-.2],
     )))
     result = await sampler._sample_single(
-        {'input_ids': [7]}, SamplingParams(max_tokens=1), token_only=True, logprobs_only=logprobs_only)
+        {'input_ids': [7]}, SamplingParams(max_tokens=1), None, (None, False), token_only=True,
+        logprobs_only=logprobs_only)
     assert sampler.engine.sample.call_args.kwargs['prompt'] == [7]
     assert result.prompt_token_ids == [7] and result.prompt_logprobs == [-.2]
     assert result.sequences[0].tokens == ([] if logprobs_only else [8])

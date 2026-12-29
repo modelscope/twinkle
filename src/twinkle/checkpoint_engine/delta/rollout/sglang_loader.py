@@ -12,14 +12,14 @@ Wire contract per flush:
 """
 from __future__ import annotations
 
-import logging
 import torch
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
+from twinkle import get_logger
 from ..protocol.decode import DeltaPatch, decode_delta_wire
 
-logger = logging.getLogger(__name__)
+logger = get_logger()
 
 # Cap on the densified tensors handed to one model.load_weights call, matching SGLang's own
 # delta-apply chunking default.

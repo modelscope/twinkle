@@ -72,6 +72,11 @@ class SGLangEngine(BaseSamplerEngine):
         self._memory_saver_enabled = enable_memory_saver
         # Which memory regions sleep() gave up, so wake_up() can ask for exactly those back.
         self._offloaded_tags: List[str] = []
+        # The adapter a LoRA-only weight sync installed; sample()/encode() fall back to it when the
+        # caller names none. None once a base sync invalidated it.
+        self.synced_lora_name: Optional[str] = None
+        # Tensors of an in-flight LoRA-only sync, handed to the sampler through take_pending_lora_tensors.
+        self._pending_lora_tensors: Optional[Dict[str, torch.Tensor]] = None
 
         kwargs = dict(
             model_path=model_id,
@@ -141,6 +146,7 @@ class SGLangEngine(BaseSamplerEngine):
         *,
         image_data: Optional[Any] = None,
         lora_name: Optional[str] = None,
+        disable_lora: bool = False,
         **kwargs,
     ) -> SampleResponse:
         """Sample completions for one prompt.
@@ -152,7 +158,9 @@ class SGLangEngine(BaseSamplerEngine):
             request_id: Passed to sglang as ``rid``.
             image_data: Images for multimodal models, in any form sglang accepts (path, URL, base64,
                 PIL object), one entry per image.
-            lora_name: Name of a LoRA adapter already registered by ``load_lora_adapter``.
+            lora_name: Name of a LoRA adapter already registered by ``load_lora_adapter``; defaults to
+                the adapter a LoRA-only weight sync installed.
+            disable_lora: Serve the base weights even when a LoRA-only weight sync installed an adapter.
             **kwargs: Extra sampling parameters, merged into the dict sglang receives.
         """
         if isinstance(sampling_params, dict):
@@ -174,6 +182,7 @@ class SGLangEngine(BaseSamplerEngine):
         request['logprob_start_len'] = 0 if sampling_params.prompt_logprobs is not None else -1
         if image_data is not None:
             request['image_data'] = image_data
+        lora_name = self._served_lora_name(lora_name, disable_lora)
         if lora_name:
             request['lora_path'] = lora_name
         if request_id is not None:
@@ -220,6 +229,7 @@ class SGLangEngine(BaseSamplerEngine):
         *,
         image_data: Optional[Any] = None,
         lora_name: Optional[str] = None,
+        disable_lora: bool = False,
         **kwargs,
     ) -> PoolingResponse:
         """Run a pooling forward on sglang and return the pooled output.
@@ -235,6 +245,7 @@ class SGLangEngine(BaseSamplerEngine):
             request_id: Passed to sglang as ``rid``.
             image_data: Images for a multimodal embedding model, in any form sglang accepts.
             lora_name: Name of a LoRA adapter already registered by ``load_lora_adapter``.
+            disable_lora: Serve the base weights even when a LoRA-only weight sync installed an adapter.
         """
         from sglang.srt.managers.io_struct import EmbeddingReqInput
 
@@ -259,6 +270,7 @@ class SGLangEngine(BaseSamplerEngine):
                 req['image_data'] = image_data
             if pooling_params.dimensions is not None:
                 req['dimensions'] = pooling_params.dimensions
+            lora_name = self._served_lora_name(lora_name, disable_lora)
             if lora_name:
                 req['lora_path'] = lora_name
             if request_id is not None:
@@ -318,6 +330,7 @@ class SGLangEngine(BaseSamplerEngine):
                               sampling_params: Union[SamplingParams, Dict[str, Any]],
                               lora_name: Optional[str] = None,
                               image_data: Optional[Any] = None,
+                              disable_lora: bool = False,
                               **kwargs):
         """Yield ``(delta_text, finish_reason)`` as sglang produces tokens.
 
@@ -334,6 +347,7 @@ class SGLangEngine(BaseSamplerEngine):
             request['prompt'] = prompt
         else:
             request['input_ids'] = list(prompt)
+        lora_name = self._served_lora_name(lora_name, disable_lora)
         if lora_name:
             request['lora_path'] = lora_name
         if image_data is not None:
@@ -457,19 +471,25 @@ class SGLangEngine(BaseSamplerEngine):
 
         Args:
             weights: The new weights.
-            peft_config: PEFT config, for a LoRA-only sync. Not supported here; see below.
+            peft_config: PEFT config, for a LoRA-only sync.
             base_sync_done: Whether the base model has already been synced.
             bucket_size_mb: How much to accumulate before handing a bucket to sglang.
 
-        Raises:
-            NotImplementedError: For a LoRA-only sync; sglang loads adapters from a path, not tensors.
-                Use ``sync_weights(merge_and_sync=True)`` to send merged base weights instead.
+        A LoRA-only sync (``base_sync_done`` with a ``peft_config``) installs no base weights: sglang
+        registers adapters from a path, so the tensors are collected here and the sampler takes them
+        with :meth:`take_pending_lora_tensors` to write and register them.
         """
         if base_sync_done and peft_config:
-            raise NotImplementedError(
-                'SGLangEngine cannot apply a LoRA-only weight sync: sglang loads adapters from a path '
-                'via load_lora_adapter, not from tensors. Call sync_weights(merge_and_sync=True) to '
-                'send merged base weights instead.')
+            collected: Dict[str, torch.Tensor] = {}
+            async for name, tensor in self._as_async_iter(weights):
+                # Checkpoint transports yield views into a reusable receive buffer; own the values.
+                collected[name] = tensor.detach().clone()
+            if not collected:
+                raise RuntimeError('LoRA-only weight sync delivered no adapter tensors; the engine would keep '
+                                   'serving the previous adapter.')
+            self._pending_lora_tensors = collected
+            logger.info(f'Collected {len(collected)} adapter tensors for sglang registration')
+            return
 
         weight_aiter = self._as_async_iter(weights)
         bucket_limit = int(bucket_size_mb) << 20
@@ -585,12 +605,16 @@ class SGLangEngine(BaseSamplerEngine):
             return
         from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE, GPU_MEMORY_TYPE_WEIGHTS
         from sglang.srt.managers.io_struct import ReleaseMemoryOccupationReqInput
-
         tags = [GPU_MEMORY_TYPE_KV_CACHE]
         if level >= 2:
             tags.append(GPU_MEMORY_TYPE_WEIGHTS)
+        # Only release what this level asks for and is still resident: a level-1 sleep must not
+        # skip a later level-2 weight release, and re-releasing would touch freed memory.
+        tags = [tag for tag in tags if tag not in self._offloaded_tags]
+        if not tags:
+            return
         await self._manager.release_memory_occupation(ReleaseMemoryOccupationReqInput(tags=tags), None)
-        self._offloaded_tags = tags
+        self._offloaded_tags = self._offloaded_tags + tags
 
     async def wake_up(self, tags: Optional[List[str]] = None, **kwargs) -> None:
         """Take the memory back; defaults to resuming exactly what :meth:`sleep` gave up.
@@ -614,11 +638,33 @@ class SGLangEngine(BaseSamplerEngine):
     async def reset_prefix_cache(self) -> None:
         await self._manager.flush_cache()
 
+    def _served_lora_name(self, lora_name: Optional[str], disable_lora: bool) -> Optional[str]:
+        """The adapter a request serves: the one it names, else the one a LoRA-only weight sync installed
+        unless the caller asked for the base weights."""
+        if lora_name or disable_lora:
+            return lora_name
+        return self.synced_lora_name
+
+    def take_pending_lora_tensors(self) -> Optional[Dict[str, torch.Tensor]]:
+        """The tensors a LoRA-only sync collected, or None; handed over once."""
+        tensors, self._pending_lora_tensors = self._pending_lora_tensors, None
+        return tensors
+
     async def load_lora_adapter(self, lora_name: str, lora_path: str, pinned: bool = False) -> None:
-        await self.engine.async_load_lora_adapter(lora_name=lora_name, lora_path=lora_path, pinned=pinned)
+        result = await self.engine.async_load_lora_adapter(lora_name=lora_name, lora_path=lora_path, pinned=pinned)
+        self._raise_for_lora_result(result, 'load', lora_name)
 
     async def unload_lora_adapter(self, lora_name: str) -> None:
-        await self.engine.async_unload_lora_adapter(lora_name=lora_name)
+        result = await self.engine.async_unload_lora_adapter(lora_name=lora_name)
+        self._raise_for_lora_result(result, 'unload', lora_name)
+
+    @staticmethod
+    def _raise_for_lora_result(result, action: str, lora_name: str) -> None:
+        """sglang reports a refused control call in the payload instead of raising; sampling would then
+        fail with an unrelated 'adapter never loaded'."""
+        if getattr(result, 'success', True) is False:
+            raise RuntimeError(f'sglang refused to {action} LoRA adapter {lora_name!r}: '
+                               f'{getattr(result, "error_message", "")}')
 
     async def shutdown(self) -> None:
         try:

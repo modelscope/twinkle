@@ -15,6 +15,10 @@ class TensorMeta(TypedDict):
     offset: int
 
 
+#: ZMQ topic every full-sync engine publishes its bucket manifests under.
+BUCKET_METADATA_TOPIC = 'bucket_metadata'
+
+
 class CheckpointEngine(ABC):
     """Abstract base class for cross-process checkpoint engines.
 
@@ -24,7 +28,8 @@ class CheckpointEngine(ABC):
     workflow is:
 
     In trainer process (rank 0):
-    >>> engine = CheckpointEngineRegistry.new('nccl', bucket_size=512<<20)
+    >>> from twinkle.checkpoint_engine import NCCLCheckpointEngine
+    >>> engine = NCCLCheckpointEngine(bucket_size=512 << 20)
     >>> engine.is_master = True  # set before prepare()
     >>> engine.prepare()
     >>> engine.init_process_group(rank=0, world_size=5, master_metadata=metadata)
@@ -32,7 +37,7 @@ class CheckpointEngine(ABC):
     >>> engine.finalize()
 
     In rollout process:
-    >>> engine = CheckpointEngineRegistry.new('nccl', bucket_size=512<<20)
+    >>> engine = NCCLCheckpointEngine(bucket_size=512 << 20)
     >>> engine.prepare()
     >>> engine.init_process_group(rank=1, world_size=5, master_metadata=metadata)
     >>> async for name, tensor in engine.receive_weights():

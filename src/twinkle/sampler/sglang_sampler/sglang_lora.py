@@ -3,7 +3,8 @@
 user's checkpoint or dropping any trained delta: regex ``target_modules`` become the concrete trained
 suffixes in sglang's fused vocabulary, and Qwen3.5 GDN split projections (``in_proj_qkv``/``in_proj_z``,
 ``in_proj_b``/``in_proj_a``) are re-laid out into sglang's natively stacked forms bit-for-bit.
-``in_proj_ba`` targets additionally need the ``sglang_ext_models`` package, activated by the sampler."""
+The ``sglang_ext_models`` package (activated by the sampler whenever LoRA is on) teaches sglang the module
+geometry these forms need (``in_proj_ba``, Qwen4's fused projections)."""
 from __future__ import annotations
 
 import hashlib
@@ -129,14 +130,47 @@ def normalized_config(adapter_config: dict[str, Any], state_dict_keys) -> dict[s
     return cfg
 
 
-def materialize_normalized_adapter(src_dir: str, model_config: dict[str, Any], cache_root: str) -> str:
-    """Write a normalized copy of ``src_dir`` under ``cache_root`` and return its path.
+def _json_default(obj: Any) -> Any:
+    if isinstance(obj, set):
+        return sorted(obj, key=str)
+    raise TypeError(f'Object of type {type(obj).__name__} is not JSON serializable')
 
-    The source is never modified; the copy is content-hash keyed, and files other than
-    adapter_config.json / adapter_model.safetensors are symlinked from the source.
+
+def write_adapter(dst: str,
+                  state_dict: dict[str, Any],
+                  adapter_config: dict[str, Any],
+                  link_from: str | None = None) -> None:
+    """Write ``state_dict`` and ``adapter_config`` as a peft adapter directory under ``dst``.
+
+    Other files of ``link_from`` (tokenizer, readme) are symlinked in instead of copied.
+    """
+    from safetensors.torch import save_file
+
+    os.makedirs(dst, exist_ok=True)
+    save_file({
+        k: v.contiguous()
+        for k, v in state_dict.items()
+    },
+              os.path.join(dst, 'adapter_model.safetensors'),
+              metadata={'format': 'pt'})
+    with open(os.path.join(dst, 'adapter_config.json'), 'w', encoding='utf-8') as f:
+        json.dump(adapter_config, f, indent=2, ensure_ascii=False, default=_json_default)
+    for entry in os.listdir(link_from) if link_from else ():
+        if entry in ('adapter_config.json', 'adapter_model.safetensors'):
+            continue
+        link = os.path.join(dst, entry)
+        if not os.path.exists(link):
+            os.symlink(os.path.join(link_from, entry), link)
+
+
+def materialize_normalized_adapter(src_dir: str, model_config: dict[str, Any], cache_root: str) -> str:
+    """Write a normalized copy of the adapter directory ``src_dir`` under ``cache_root`` and return its path.
+
+    The source is never modified; the copy is keyed by the source path, the normalized config and the
+    weight names and shapes, which is a content fingerprint only for a directory that never changes. An
+    adapter rewritten in place on every sync is normalized by the caller instead.
     """
     from safetensors import safe_open
-    from safetensors.torch import save_file
 
     with safe_open(os.path.join(src_dir, 'adapter_model.safetensors'), framework='pt') as f:
         keys = list(f.keys())
@@ -155,19 +189,5 @@ def materialize_normalized_adapter(src_dir: str, model_config: dict[str, Any], c
     dst = os.path.join(cache_root, digest.hexdigest()[:32])
     if os.path.isfile(os.path.join(dst, 'adapter_model.safetensors')):
         return dst
-    os.makedirs(dst, exist_ok=True)
-    save_file({
-        k: v.contiguous()
-        for k, v in new_state.items()
-    },
-              os.path.join(dst, 'adapter_model.safetensors'),
-              metadata={'format': 'pt'})
-    with open(os.path.join(dst, 'adapter_config.json'), 'w', encoding='utf-8') as f:
-        json.dump(new_config, f, indent=2, ensure_ascii=False)
-    for entry in os.listdir(src_dir):
-        if entry in ('adapter_config.json', 'adapter_model.safetensors'):
-            continue
-        link = os.path.join(dst, entry)
-        if not os.path.exists(link):
-            os.symlink(os.path.join(src_dir, entry), link)
+    write_adapter(dst, new_state, new_config, link_from=src_dir)
     return dst

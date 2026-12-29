@@ -1,9 +1,8 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 """HCCL backend: a ``ProcessGroupHCCL`` over its own ``TCPStore``, outside the default world.
 
-One rank per device: HCCL refuses two ranks of one group on the same device. Every rank must
-share the HCCL socket port layout: pass ``socket_env`` whenever any rank may have pinned one,
-or ranks with different layouts time out in the group's first collective.
+Every rank must share the HCCL socket port layout: pass ``socket_env`` whenever any rank may have
+pinned one, or ranks with different layouts time out in the group's first collective.
 """
 from __future__ import annotations
 
@@ -12,7 +11,8 @@ import torch.distributed as dist
 import uuid
 from datetime import timedelta
 
-from ..base import Communicator, ReduceOp, Rendezvous, Work, normalize_device
+from ..base import Rendezvous, normalize_device
+from .base import StoreProcessGroupCommunicator
 
 #: TCPStore key rank 0 publishes this group's communicator name under.
 _GROUP_ID_KEY = '__twinkle_hccl_group_id__'
@@ -45,23 +45,13 @@ def _bind_layout(pg: dist.ProcessGroup, device: torch.device) -> None:
     Torch.synchronize(device)
 
 
-class HCCLCommunicator(Communicator):
+class HCCLCommunicator(StoreProcessGroupCommunicator):
     """Device collectives through HCCL. The HCCL communicator is built by the first collective,
     which ``_create`` runs itself so the socket layout can be scoped to it."""
 
     backend_name = 'hccl'
     #: ``socket_env``: HCCL socket env every rank of this group must share (see module docstring).
     supported_options = frozenset({'socket_env'})
-
-    def __init__(self, rank: int, world_size: int, device: torch.device | str, store: dist.Store,
-                 pg: dist.ProcessGroup) -> None:
-        super().__init__(rank, world_size, device)
-        self._store = store
-        self._pg = pg
-
-    @property
-    def native(self) -> dist.ProcessGroup:
-        return self._pg
 
     @classmethod
     def _create(cls,
@@ -85,14 +75,7 @@ class HCCLCommunicator(Communicator):
 
         from twinkle.utils.platforms import hccl_socket_env_scope
 
-        store = dist.TCPStore(
-            host_name=rendezvous.host,
-            port=rendezvous.port,
-            world_size=world_size,
-            is_master=rank == 0,
-            timeout=timeout,
-            wait_for_workers=True,
-        )
+        store = cls._tcp_store(rendezvous, rank, world_size, timeout)
         options = ProcessGroupHCCL.Options()
         options._timeout = timeout
         options.is_high_priority_stream = False
@@ -103,33 +86,3 @@ class HCCLCommunicator(Communicator):
             pg = ProcessGroupHCCL(dist.PrefixStore(rendezvous.group_name, store), rank, world_size, options)
             _bind_layout(pg, device)
         return cls(rank, world_size, device, store, pg)
-
-    @staticmethod
-    def _complete(work: Work, async_op: bool) -> Work | None:
-        if async_op:
-            return work
-        # HCCL's wait() orders the caller's current stream after the collective; it does not
-        # block the host (that is what synchronize() is for).
-        work.wait()
-        return None
-
-    def _broadcast(self, tensor: torch.Tensor, src: int, async_op: bool) -> Work | None:
-        opts = dist.BroadcastOptions()
-        opts.rootRank = src
-        return self._complete(self._pg.broadcast([tensor], opts), async_op)
-
-    def _all_reduce(self, tensor: torch.Tensor, op: ReduceOp, async_op: bool) -> Work | None:
-        opts = dist.AllreduceOptions()
-        opts.reduceOp = getattr(dist.ReduceOp, op.name)
-        return self._complete(self._pg.allreduce([tensor], opts), async_op)
-
-    # No _barrier override: ProcessGroupHCCL.barrier() picks its device from the calling thread's
-    # current device, which the contract forbids; the base all_reduce barrier uses self.device.
-
-    def _destroy(self) -> None:
-        # Let queued collectives drain before the HCCL communicator goes away; the group is not
-        # registered with the default world, so destroy_process_group does not apply.
-        self.synchronize()
-        pg, self._pg, self._store = self._pg, None, None
-        if pg is not None and hasattr(pg, 'shutdown'):
-            pg.shutdown()

@@ -77,12 +77,20 @@ def test_sender_failure_propagates_and_leaves_base_sync_open():
 @pytest.mark.parametrize('devices,targets', [
     (['gpu0', 'gpu0'], [{'device_uuid': 'gpu0'}]),
     (['gpu0'], [{'device_uuid': 'gpu0'}, {'device_uuid': 'gpu0'}]),
-    (['gpu0'], [{'device_uuid': 'other_gpu'}]),
+    (['gpu0'], [{'device_uuid': 'other_gpu'}, {'device_uuid': 'gpu0'}]),
 ])
 def test_invalid_physical_pairings_are_rejected_before_any_send(devices, targets):
     state, events = manager(devices, targets)
     with pytest.raises(ValueError):
         state._sync_weights_direct_vllm(True)
+    assert not events
+
+
+def test_disjoint_devices_leave_the_transfer_to_the_channel():
+    # Standalone placement: no receiver shares a trainer device, so there is nothing to hand
+    # over device-to-device and the direct path yields without touching either side.
+    state, events = manager(targets=[{'device_uuid': 'other_gpu', 'endpoint': 'a'}])
+    assert not state._sync_weights_direct_vllm(True)
     assert not events
 
 
@@ -165,33 +173,19 @@ def test_sorted_npu_tp_masks_pair_every_worker_by_physical_uuid():
 
 
 @pytest.mark.parametrize('direct', [False, True])
-def test_colocate_releases_trainer_cache_before_waking_sampler(direct):
-    """A sampler process cannot allocate from blocks still cached by the trainer."""
+def test_sync_weights_picks_the_transport_and_holds_generation_for_it(direct):
+    """The manager moves weights only: a channel or device-direct transfer runs under a paused
+    sampler; offloading the trainer and waking the sampler are the training loop's business."""
+    import threading
+
     state, _ = manager()
     events = []
-    memory = {'free': 1, 'cached': 7}
-    state.sleep_level = 1
-    state.offload_kwargs = {'offload_model': True, 'offload_optimizer': True}
-
-    def empty_cache():
-        events.append('release_submitted')
-
-        def collect():
-            memory['free'] += memory.pop('cached', 0)
-            events.append('release_completed')
-
-        return collect  # The manager must wait for every rank's lazy call.
-
-    def wake_up(*, tags):
-        if tags == ['weights']:
-            if memory['free'] < 4:
-                raise RuntimeError('sampler OOM on wake_up')
-            memory['free'] -= 4
-        events.append(tuple(tags))
-
-    state.model.empty_cache = empty_cache
-    state.model.offload_to_cpu = lambda **kwargs: events.append('offload')
-    state.sampler.wake_up = wake_up
+    state._sync_lock = threading.RLock()
+    state.sync_backend = 'full'
+    state.transport = 'channel'
+    state._version = 0
+    state.sampler.pause_generation = lambda: events.append('pause')
+    state.sampler.resume_generation = lambda: events.append('resume')
 
     def sync(merge):
         events.append('direct' if direct else 'fallback')
@@ -199,11 +193,9 @@ def test_colocate_releases_trainer_cache_before_waking_sampler(direct):
 
     state._sync_weights_direct_vllm = sync
     state._sync_channel = lambda merge: events.append('channel')
-    state._sync_colocate(True)
-    assert events == [
-        'release_submitted', 'release_completed', ('weights',),
-        'direct' if direct else 'fallback', *([] if direct else ['channel']),
-        'offload', ('kv_cache',)]
+    state.sync_weights(True)
+    assert events == ['pause', 'direct' if direct else 'fallback', *([] if direct else ['channel']), 'resume']
+    assert state.version() == 1
 
 
 # ── warm(): colocated replicas must use IPC, not NCCL ──
@@ -216,7 +208,7 @@ def warm_state(devices=None, replicas=None, merge=True, base_done=False):
     replicas = replicas if replicas is not None else [[{'device_uuid': 'gpu0', 'endpoint': 'a'},
                                                        {'device_uuid': 'gpu1', 'endpoint': 'b'}]]
     state, events = manager(devices=devices, targets=replicas)
-    state.mode = 'standalone'
+    state.transport = 'channel'
     state.backend = 'nccl'
     state._sync_lock = threading.RLock()
     state.sync_backend = 'full'

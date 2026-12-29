@@ -42,19 +42,19 @@ def _child(rank: int, store_port: int, reverse: bool, q: mp.Queue) -> None:
         store = dist.TCPStore('127.0.0.1', store_port, _WORLD, is_master=(rank == 0),
                               wait_for_workers=True)
         # Real Gloo group over the same store: cross-rank barriers between the sync rounds.
-        dist.init_process_group('gloo', store=dist.PrefixStore('f15_gloo', store),
+        dist.init_process_group('gloo', store=dist.PrefixStore('relay_gloo', store),
                                 rank=rank, world_size=_WORLD)
 
-        engine = XCCLCheckpointEngine(bucket_size=4096, group_name='f15', rebuild_group=False)
+        engine = XCCLCheckpointEngine(bucket_size=4096, group_name='relay', rebuild_group=False)
         engine.rank = rank
         engine.world_size = _WORLD
         # Degenerate relay shape: same (host, dev0) collision -> members=[0], excluded=[1],
         # pg=None (len(members) == 1).
         relay = _RelayPG(rank, _WORLD, [0], [1], None, torch.device('cpu'))
-        relay.setup_sockets(store, 'f15')
+        relay.setup_sockets(store, 'relay')
         # The relay lives on the XCCL communicator: the engine holds one `_comm`, and
         # `_pg`/`_relay`/`_store` live on it.
-        comm = XCCLCommunicator(rank, _WORLD, torch.device('cpu'), store, 'f15', timedelta(seconds=60))
+        comm = XCCLCommunicator(rank, _WORLD, torch.device('cpu'), store, 'relay', timedelta(seconds=60))
         comm._relay = relay
         comm._pg = relay
         engine._comm = comm
@@ -65,7 +65,7 @@ def _child(rank: int, store_port: int, reverse: bool, q: mp.Queue) -> None:
 
             def _old_finalize(self):
                 nonlocal token
-                token = f'F15_REV_MARK pid={os.getpid()} ns={time.time_ns()}'
+                token = f'RELAY_REV_MARK pid={os.getpid()} ns={time.time_ns()}'
                 print(token, flush=True)
                 # Pre-fix behaviour: close the relay unconditionally, keep _pg under reuse.
                 if self._comm is not None and self._comm._relay is not None:
@@ -159,5 +159,5 @@ def test_reverse_unconditional_close_breaks_round_two():
     results = _run_two_ranks(reverse=True)
     # Both ranks must fail on the closed relay, and each patched finalize emitted its marker.
     for status, rank, detail, token in results:
-        assert token and token.startswith('F15_REV_MARK pid='), (rank, token)
+        assert token and token.startswith('RELAY_REV_MARK pid='), (rank, token)
         assert detail and not detail.startswith('round2 unexpectedly'), (rank, detail)

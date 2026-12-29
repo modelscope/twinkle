@@ -16,8 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from twinkle import remote_class, remote_function
 from twinkle.data_format.message import Tool as ToolInfo
 from twinkle.utils import get_logger
-from .base import (DEFAULT_TOOLS, ENV_MAX_CONCURRENCY, TIMEOUT_EXIT_CODE, Env, StepResult, format_command_output,
-                   truncate_observation)
+from .base import (DEFAULT_TOOLS, ENV_MAX_CONCURRENCY, TIMEOUT_EXIT_CODE, Env, StepResult, _upsert_tool,
+                   format_command_output, truncate_observation)
 
 logger = get_logger()
 
@@ -256,12 +256,7 @@ class AgentEnv(Env):
         Replicas added later are built from constructor arguments only; growing deployments
         should declare tools in a subclass.
         """
-        name = tool_info.get('function', {}).get('name')
-        if not name:
-            raise ValueError(f'tool_info must contain function.name, got: {tool_info!r}')
-        self._custom_tools = [t for t in self._custom_tools if t['function']['name'] != name]
-        self._custom_tools.append(tool_info)
-        self._custom_handlers[name] = handler
+        _upsert_tool(self._custom_tools, self._custom_handlers, tool_info, handler)
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def register_command_tool(self, tool_info: ToolInfo, command_template: str) -> None:
@@ -278,12 +273,7 @@ class AgentEnv(Env):
                 return f'Error: missing required argument {e} for this tool.'
             return sandbox.run_command({'command': command})
 
-        name = tool_info.get('function', {}).get('name')
-        if not name:
-            raise ValueError(f'tool_info must contain function.name, got: {tool_info!r}')
-        self._custom_tools = [t for t in self._custom_tools if t['function']['name'] != name]
-        self._custom_tools.append(tool_info)
-        self._custom_handlers[name] = handler
+        _upsert_tool(self._custom_tools, self._custom_handlers, tool_info, handler)
 
     # --- Session hooks ---
 

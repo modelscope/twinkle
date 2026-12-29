@@ -32,6 +32,7 @@ class FailureResponse:
             'startup_failed': cls(error_code=500, category=ErrorCategory.Server),
             'startup_timeout': cls(error_code=504, category=ErrorCategory.Server),
             'invalid_request': cls(error_code=400, category=ErrorCategory.User),
+            'missing_gradients': cls(error_code=400, category=ErrorCategory.User),
             'request_rejected': cls(error_code=400, category=ErrorCategory.User),
             'resource_not_found': cls(error_code=404, category=ErrorCategory.User),
             'full_mode_busy': cls(error_code=409, category=ErrorCategory.User),

@@ -427,3 +427,91 @@ def test_slotless_subclass_keeps_the_head_lifecycle_quiet():
     assert MultiLoraTransformersModel._task_head_state(host, 'a') == {}
     MultiLoraTransformersModel._restore_task_head_state(host, 'a', {})  # no raise
 
+
+def _head_host(monkeypatch, host, build):
+    """A TransformersModel shell with the real ``_add_task_head`` bound; ``build`` stands in for the
+    worker-side head construction, which needs a real model path and tokenizer."""
+    from twinkle import Platform
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: 'cpu')
+    model = SimpleNamespace(
+        model=host, _model_wrapped=False, _build_task_head=build,
+        strategy=SimpleNamespace(unwrap_model=lambda inner: inner))
+    model._add_task_head = TransformersModel._add_task_head.__get__(model)
+    return model
+
+
+def test_add_task_head_keeps_a_loader_attached_head(monkeypatch):
+    """A loader attaches the head and overlays a trained checkpoint before the adapter is added;
+    rebuilding over it would drop those weights, so the head must be registered as it is."""
+    from torch import nn
+
+    host = nn.Module()
+    loader_head = nn.Linear(2, 2)
+    with torch.no_grad():
+        loader_head.weight.fill_(3.0)
+    host.task_head = host.scoring_head = loader_head
+    built = []
+
+    def build(task, task_head_loader=None, num_labels=None):
+        built.append(task)
+        return nn.Linear(2, 2)
+
+    _head_host(monkeypatch, host, build)._add_task_head('a', 'decision', ('family', 'Loader'), None)
+
+    assert built == []
+    assert host.task_heads['a'] is loader_head
+    assert torch.equal(host.task_head.weight, torch.full((2, 2), 3.0))
+
+
+def test_add_task_head_attaches_a_fresh_head(monkeypatch):
+    """A model with no head of its own gets one built and mounted under both names."""
+    from torch import nn
+
+    host, fresh = nn.Module(), nn.Linear(2, 2)
+    _head_host(monkeypatch, host, lambda *args, **kwargs: fresh)._add_task_head('a', 'seq_cls', None, 2)
+
+    assert host.task_heads['a'] is fresh
+    assert host.task_head is fresh and host.scoring_head is fresh
+
+
+def test_add_task_head_gives_later_adapters_their_own_head(monkeypatch):
+    """Once the dictionary exists every adapter trains its own head, never a shared one."""
+    from torch import nn
+
+    host = nn.Module()
+    heads = iter([nn.Linear(2, 2), nn.Linear(2, 2)])
+    model = _head_host(monkeypatch, host, lambda *args, **kwargs: next(heads))
+    model._add_task_head('a', 'seq_cls', None, 2)
+    model._add_task_head('b', 'seq_cls', None, 2)
+
+    assert set(host.task_heads) == {'a', 'b'}
+    assert host.task_heads['a'] is not host.task_heads['b']
+
+
+def test_add_task_head_does_not_adopt_a_head_of_another_task(monkeypatch):
+    """A head on the model belongs to the task whose loader attached it: without that loader name
+    the adapter must build its own instead of scoring through a foreign head."""
+    from torch import nn
+
+    host = nn.Module()
+    host.task_head = nn.Linear(2, 2)
+    fresh = nn.Linear(2, 2)
+    _head_host(monkeypatch, host, lambda *args, **kwargs: fresh)._add_task_head('a', 'seq_cls', None, 2)
+
+    assert host.task_heads['a'] is fresh
+
+
+def test_native_classification_head_covers_every_head_name():
+    """The head-name list is the single source for 'does this model build its own head'; a missing
+    name (megatron's ``output_layer``) would attach a second head beside the native one."""
+    from torch import nn
+
+    from twinkle.model.tasks import NATIVE_HEAD_MODULE_NAMES, has_native_classification_head
+
+    assert NATIVE_HEAD_MODULE_NAMES == ('score', 'classifier', 'output_layer')
+    for name in NATIVE_HEAD_MODULE_NAMES:
+        assert has_native_classification_head(SimpleNamespace(**{name: nn.Linear(2, 2)}))
+    assert not has_native_classification_head(nn.Module())
+

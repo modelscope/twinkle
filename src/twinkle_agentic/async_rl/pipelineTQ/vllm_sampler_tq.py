@@ -492,7 +492,7 @@ class VLLMSamplerTQ(vLLMSampler, GenerationSubmissionMixin):
             states = [None] * len(sources)
             encoded_inputs = sources
         multi_modal_data_list = [
-            self._extract_multi_modal_data(state.media if state is not None else feat)
+            self._extract_media(state.media if state is not None else feat)
             for feat, state in zip(encoded_inputs, states, strict=False)
         ]
         tasks = [

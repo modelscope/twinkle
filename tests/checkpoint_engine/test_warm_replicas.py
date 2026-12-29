@@ -13,7 +13,7 @@ from twinkle.checkpoint_engine.manager import CheckpointEngineManager
 def _manager(monkeypatch, *, shared=True, prefix="npu", fail=False):
     events = []
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
-    manager.mode = "standalone"
+    manager.transport = "channel"
     manager.rpc_timeout = None
     manager.backend = "hccl" if prefix == "npu" else "nccl"
     manager.backend_cls = NS(backend_name=manager.backend)
@@ -79,7 +79,7 @@ def _manager(monkeypatch, *, shared=True, prefix="npu", fail=False):
 
 def _assert_main_unchanged(manager, sampler, backend):
     assert manager.sampler is sampler
-    assert manager.mode == "standalone"
+    assert manager.transport == "channel"
     assert manager.backend == backend
     assert manager.backend_cls.backend_name == backend
     assert manager.channel == "main"

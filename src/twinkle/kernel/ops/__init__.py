@@ -13,9 +13,10 @@ references + availability checks only, no optional-dependency imports).
 """
 # Trigger built-in op registration (must happen before the first kernelize() call)
 from . import dsv4_sas_li, fla, geglu, moe, rms_norm, rotary, sdpa_attention, swiglu  # noqa: F401,E402
-from .ep import EpExpertsGmm, ep_forward
+from .ep import EpExpertsGmm, ep_forward, preserve_empty_experts_grad
 
 __all__ = [
     'EpExpertsGmm',
     'ep_forward',
+    'preserve_empty_experts_grad',
 ]

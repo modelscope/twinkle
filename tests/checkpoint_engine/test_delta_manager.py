@@ -34,7 +34,7 @@ def driver_proxy_manager():
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
     manager.model = nn.Module.__new__(nn.Module)
     manager.sampler = SimpleNamespace()
-    manager.mode = 'standalone'
+    manager.transport = 'channel'
     manager.rpc_timeout = 30
     return manager
 
@@ -75,9 +75,9 @@ def test_rpc_timeout_restores_existing_proxy_value(driver_proxy_manager, previou
     assert driver_proxy_manager.model._ray_get_timeout == previous_timeout
 
 
-@pytest.mark.parametrize('mode, timeout', [('naive', 30), ('standalone', None)])
+@pytest.mark.parametrize('mode, timeout', [('local', 30), ('channel', None)])
 def test_rpc_timeout_leaves_proxies_alone_without_a_bound(driver_proxy_manager, mode, timeout):
-    driver_proxy_manager.mode, driver_proxy_manager.rpc_timeout = mode, timeout
+    driver_proxy_manager.transport, driver_proxy_manager.rpc_timeout = mode, timeout
     with driver_proxy_manager._rpc_timeouts():
         pass
     assert '_ray_get_timeout' not in vars(driver_proxy_manager.model)
@@ -104,7 +104,7 @@ def test_delta_rejects_local_deployment():
     # still requires standalone, so the rejection fires.
     local = lambda: SimpleNamespace(
         checkpoint_transfer_capabilities=lambda: {'direct_stream': True, 'device_type': 'GPU'})
-    with pytest.raises(ValueError, match='standalone'):
+    with pytest.raises(ValueError, match='channel transport'):
         CheckpointEngineManager(local(), local(), sync_backend='delta_sharded')
 
 

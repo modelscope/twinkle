@@ -12,7 +12,7 @@ from twinkle.checkpoint_engine.manager import CheckpointEngineManager, FULL_SYNC
 
 def _manager(devices, replicas):
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
-    manager.mode = 'standalone'
+    manager.transport = 'channel'
     manager.rpc_timeout = None
     manager.backend = 'nccl'
     manager.backend_cls = NS(backend_name='nccl')
@@ -51,7 +51,7 @@ def test_rpc_narrowing_never_touches_the_creation_timeout():
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
     manager.model = nn.Module.__new__(nn.Module)
     manager.sampler = NS()
-    manager.mode = 'standalone'
+    manager.transport = 'channel'
     manager.rpc_timeout = 30
     for actor in (manager.model, manager.sampler):
         actor._ray_get_timeout = 5

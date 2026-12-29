@@ -101,15 +101,14 @@ async def test_step_and_metrics_share_one_task_and_training_handle(mode):
 
     management = _SchedulingManagement()
     calls = []
-    management.clip_grad_and_step = lambda **kwargs: calls.append(('step', kwargs))
 
-    def metrics(**kwargs):
-        calls.append(('metric', kwargs))
+    def step(**kwargs):
+        calls.append(('step', kwargs))
         if mode == 'metric_failure':
             raise RuntimeError('metric failed')
-        return {'loss': 1.25}
+        return {'loss': 1.25} if kwargs.get('return_metrics') else None
 
-    management.calculate_metric = metrics
+    management.clip_grad_and_step = step
     app = FastAPI()
     _register_model_twinkle_routes(app, lambda: management)
     route = next(r for r in app.routes if getattr(r, 'path', None) == '/twinkle/clip_grad_and_step')
@@ -139,7 +138,7 @@ async def test_step_and_metrics_share_one_task_and_training_handle(mode):
         assert response.result == (None if mode == 'legacy' else {'result': {'loss': 1.25}})
     expected = [('step', dict(adapter_name='owned', max_grad_norm=1.0, norm_type=2, optim_params={'lr': 0.01}))]
     if mode != 'legacy':
-        expected.append(('metric', dict(adapter_name='owned', is_training=True)))
+        expected[0][1]['return_metrics'] = True
     assert calls == expected
     assert len(management.scheduled) == 1
 

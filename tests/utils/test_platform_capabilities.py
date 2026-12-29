@@ -22,6 +22,16 @@ def test_gpu_uses_base_defaults():
     assert GPU.bootstrap() is None
 
 
+def test_npu_determinism_sets_valid_hccl_value(monkeypatch):
+    monkeypatch.delenv('HCCL_DETERMINISTIC', raising=False)
+    monkeypatch.delenv('ASCEND_LAUNCH_BLOCKING', raising=False)
+
+    NPU.apply_determinism()
+
+    assert os.environ['HCCL_DETERMINISTIC'] == 'true'
+    assert os.environ['ASCEND_LAUNCH_BLOCKING'] == '1'
+
+
 def test_npu_overrides_device_capability_hooks():
     """NPU device-capability hooks live on the platform, not in components."""
     assert NPU.requires_gloo_subgroups() is True

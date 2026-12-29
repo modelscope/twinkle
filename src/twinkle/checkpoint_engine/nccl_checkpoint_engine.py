@@ -13,7 +13,8 @@ from typing import Any, AsyncGenerator, Callable, Generator
 from twinkle import get_logger
 from twinkle.comm import Communicator, Rendezvous, create_communicator
 from twinkle.utils.network import find_free_port, find_node_ip
-from .base import CheckpointEngine, TensorMeta
+from .base import BUCKET_METADATA_TOPIC, CheckpointEngine, TensorMeta
+from .chunk_assembler import ChunkAssembler
 from .zmq_auth import generate_auth_key, recv_auth_pyobj, send_auth_pyobj
 from .zmq_pubsub import connect_subscriber, start_publisher
 
@@ -121,7 +122,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
 
         # Set by Manager before prepare() via attribute assignment
         self.is_master = False
-        self.topic = 'bucket_metadata'
+        self.topic = BUCKET_METADATA_TOPIC
 
         # Will be set during prepare / init_process_group
         self.rank = None
@@ -616,7 +617,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # mirrors mixin._fingerprint_published so reconciliation can pair send/recv by (name, occurrence).
         from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
         fp_seq = 0
-        partials: dict[str, dict] = {}
+        assembler = ChunkAssembler('cpu')
 
         def _emit(items):
             nonlocal fp_seq
@@ -624,24 +625,12 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 dtype, shape = meta['dtype'], meta['shape']
                 shape = shape if isinstance(shape, torch.Size) else torch.Size(shape)
                 if 'total_nbytes' in meta:
-                    # Chunk of a tensor larger than the bucket: copy it out to host memory before
-                    # the receive buffer is swapped, and yield only once every chunk has arrived.
-                    total_nbytes = int(meta['total_nbytes'])
-                    chunk_offset = int(meta['chunk_offset'])
-                    nbytes = int(meta['nbytes'])
-                    part = partials.get(name)
-                    if part is None:
-                        part = partials[name] = {
-                            'buf': torch.empty(total_nbytes, dtype=torch.uint8, device='cpu'),
-                            'received': 0,
-                        }
-                    part['buf'][chunk_offset:chunk_offset + nbytes].copy_(send_buf[meta['offset']:meta['offset']
-                                                                                   + nbytes])
-                    part['received'] += nbytes
-                    if part['received'] < total_nbytes:
+                    # Chunk of a tensor larger than the bucket: copied out to host memory before the
+                    # receive buffer is swapped, and yielded only once every chunk has arrived.
+                    tensor = assembler.add(name, dtype, shape, int(meta['nbytes']), int(meta['chunk_offset']),
+                                           int(meta['total_nbytes']), send_buf, meta['offset'])
+                    if tensor is None:
                         continue
-                    tensor = part['buf'].view(dtype=dtype).view(shape)
-                    del partials[name]
                 else:
                     size = dtype.itemsize * shape.numel()
                     tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
@@ -695,6 +684,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
         # Yield tensors from final bucket
         for name, tensor in _emit(metadata['bucket_meta'].items()):
             yield name, tensor
+        assembler.check_complete()
 
         elapsed = time.time() - start_time
         bandwidth = total_bytes / elapsed / (1024 * 1024 * 1024)

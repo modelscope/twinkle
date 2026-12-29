@@ -3,6 +3,7 @@
 across rebuilds, and stage checkpoint-layout buffers so kernel post-processing can fold results back
 into the storage a CUDA graph captured. refer: verl (``verl/utils/vllm/vllm_fp8_utils.py``)."""
 import contextlib
+import importlib
 import inspect
 import math
 import torch
@@ -188,14 +189,14 @@ def stage_fp8_params_for_loading(model) -> List[torch.nn.Module]:
             continue
 
         live = {}
-        for name, (shape, dtype) in pristine.items():
-            param = getattr(layer, name, None)
+        for param_name, (shape, dtype) in pristine.items():
+            param = getattr(layer, param_name, None)
             if not isinstance(param, torch.nn.Parameter):
                 continue
-            live[name] = param
+            live[param_name] = param
             staged = torch.nn.Parameter(_fp8_staging_data(param, shape, dtype), requires_grad=False)
             copy_param_subclass_attrs(staged, param)
-            setattr(layer, name, staged)
+            setattr(layer, param_name, staged)
 
         setattr(layer, _FP8_LIVE_ATTR, live)
         staged_layers.append(layer)
@@ -341,6 +342,34 @@ def _build_online_fp8_patchers(wrap) -> list:
     return patchers
 
 
+def _build_modelopt_linear_patchers(wrap) -> list:
+    """Patchers for vLLM's ModelOpt MXFP8 linear method (DeepSeek-V4.1 dense linears)."""
+    try:
+        from vllm.model_executor.layers.quantization.modelopt import ModelOptLinearMethod  # lazy: optional vLLM
+    except ImportError:
+        return []
+    replace_param_modules = []
+    for module_path in (
+            'vllm.model_executor.layers.quantization.modelopt',
+            'vllm.model_executor.kernels.linear.mxfp8.flashinfer',
+            'vllm.model_executor.kernels.linear.mxfp8.pytorch',
+            'vllm.model_executor.kernels.linear.mxfp8.b12x',
+            'vllm.model_executor.layers.quantization.utils.marlin_utils_fp8',
+    ):
+        try:
+            module = importlib.import_module(module_path)
+        except Exception:
+            continue
+        if hasattr(module, 'replace_parameter'):
+            replace_param_modules.append(module_path)
+    if not replace_param_modules:
+        return []
+    return [
+        patch('vllm.model_executor.layers.quantization.modelopt.ModelOptLinearMethod.process_weights_after_loading',
+              wrap(ModelOptLinearMethod.process_weights_after_loading, tuple(replace_param_modules)))
+    ]
+
+
 def build_fp8_method_patchers(vllm_ge_020: bool) -> list:
     """Patchers that make the FP8 quant methods survive a refit, not yet started.
 
@@ -359,7 +388,7 @@ def build_fp8_method_patchers(vllm_ge_020: bool) -> list:
         return [
             patch(linear_path, wrap(Fp8LinearMethod.process_weights_after_loading)),
             patch(moe_path, wrap(Fp8MoEMethod.process_weights_after_loading)),
-        ] + _build_online_fp8_patchers(wrap)
+        ] + _build_online_fp8_patchers(wrap) + _build_modelopt_linear_patchers(wrap)
 
     from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 

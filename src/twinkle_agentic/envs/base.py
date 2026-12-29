@@ -4,7 +4,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from twinkle import remote_function
 from twinkle.data_format import Trajectory
@@ -14,6 +14,17 @@ from twinkle.utils.probe import append_probe
 from .snapshot import list_workspace
 
 logger = get_logger()
+
+
+def _upsert_tool(tool_infos: List[ToolInfo], handlers: Dict[str, Callable[..., Any]], tool_info: ToolInfo,
+                 handler: Callable[..., Any]) -> None:
+    """Bind ``handler`` to ``tool_info``'s name, replacing an earlier tool registered under that name."""
+    name = tool_info.get('function', {}).get('name')
+    if not name:
+        raise ValueError(f'tool_info must contain function.name, got: {tool_info!r}')
+    tool_infos[:] = [t for t in tool_infos if t['function']['name'] != name]
+    tool_infos.append(tool_info)
+    handlers[name] = handler
 
 
 def _record_tool_exec(episode_id: str, n: int) -> None:

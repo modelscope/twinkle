@@ -358,7 +358,7 @@ class _Episode:
         self.truncated = False
         self.stop_reason: Optional[str] = None
         self.error: Optional[str] = None
-        # The agent program: see ``MultiTurnRollout._harness_step``.
+        # The agent program: see ``_AgentProgramMixin``.
         self.requests: Optional[queue.Queue] = None
         self.exit: Optional[tuple] = None
         self.deadline = 0.0
@@ -377,8 +377,297 @@ class _Episode:
         self.closed_rows: list = []
 
 
+class _AgentProgramMixin:
+    """Requests of an agent program (``harness`` + ``env``), answered one per step.
+
+    The other half of :class:`MultiTurnRollout`, whose tool loop stays in the rollout class; reads the
+    rollout's ``harness``, ``env``, ``template`` and ``scorers``.
+    """
+
+    def _endpoint(self) -> PolicyEndpoint:
+        # Under a lock: two episodes finding the endpoint down at once would race to bind it.
+        with self._endpoint_lock:
+            if self._policy_endpoint is None:
+                protocol = self.harness.protocol if self.harness is not None else 'chat'
+                endpoint = ENDPOINTS[protocol](
+                    # ``path``: a name may hold ``/`` (a model id).
+                    routes={
+                        '/v1/rewards/{name:path}': self._score
+                    } if self.scorers else None)
+                endpoint.start()
+                self._policy_endpoint = endpoint
+            return self._policy_endpoint
+
+    def _score(self, episode_id: str, path: dict[str, str], payload: dict) -> dict:
+        """One sandbox scoring request: the named scorer over the row it sent; the score joins the episode's reward."""
+        name = path['name']
+        if name not in self.scorers:
+            raise KeyError(f'reward {name!r}')
+        score = self.scorers[name]([payload]).result()[0]
+        if score is None:
+            raise ValueError(f'reward {name!r} returned no score for this request.')
+        with self._lock:
+            episode = self._episodes.get(episode_id)
+            if episode is None:
+                raise KeyError(f'episode {episode_id!r}')
+            episode.sandbox_reward = (episode.sandbox_reward or 0.0) + score
+        return {'score': score}
+
+    def _start_agent(self, ep: _Episode) -> None:
+        """Start the program in the episode's session; its requests arrive on ``ep.requests``."""
+        endpoint = self._endpoint()
+        # The API key IS the episode id: it is how a request finds its episode.
+        ep.requests = endpoint.open(ep.episode_id)
+        command = self.harness.command(
+            task=self.harness.task(ep.trajectory),
+            base_url=endpoint.base_url,
+            api_key=ep.episode_id,
+            workspace=self.env.workspace(ep.episode_id) or '',
+        )
+        ep.deadline = time.monotonic() + self.harness.timeout + _AGENT_GRACE
+        requests = ep.requests
+
+        def run() -> None:
+            try:
+                # A full third-party runtime, not a model-written tool script: skip the tool-script
+                # memory cap; containment is the harness timeout passed here.
+                ep.exit = self.env.run_script(
+                    ep.episode_id, command, interpreter='shell', timeout=self.harness.timeout, cap_memory=False)
+            except BaseException as error:  # noqa # reported by the step that reads the exit
+                ep.exit = (None, f'{type(error).__name__}: {error}')
+            finally:
+                requests.put(_AGENT_EXITED)
+
+        threading.Thread(target=run, name=f'agent-{ep.episode_id[:8]}', daemon=True).start()
+
+    def _harness_step(self, ep: _Episode) -> tuple[list, RolloutStatus]:
+        """Answer the agent's next request, or end the episode when the program exited."""
+        wait = max(ep.deadline - time.monotonic(), 0.0)
+        _record_dispatch_probe('harness_wait', ep.episode_id, wait=wait)
+        try:
+            item = ep.requests.get(timeout=wait)
+        except queue.Empty:
+            _record_dispatch_probe('harness_timeout', ep.episode_id)
+            raise EpisodeError(f'episode {ep.episode_id!r}: the agent did not finish within '
+                               f'{self.harness.timeout:.0f}s.') from None
+        _record_dispatch_probe('harness_item', ep.episode_id, exited=item is _AGENT_EXITED)
+        if item is _AGENT_EXITED:
+            return self._agent_exited(ep)
+        try:
+            result = self._serve(ep, item)
+            _record_dispatch_probe('harness_served', ep.episode_id)
+            return result
+        except BaseException as error:
+            _record_dispatch_probe('harness_serve_error', ep.episode_id, error=f'{type(error).__name__}: {error}')
+            if not item.reply.done():
+                item.reply.set_exception(error)
+            raise
+
+    def _agent_exited(self, ep: _Episode) -> tuple[list, RolloutStatus]:
+        code, output = ep.exit or (None, '')
+        tail = (output or '')[-_OUTPUT_TAIL:]
+        if ep.ledger is None:
+            # Wrong config, a crash before the first call, or a config that overrode the key.
+            raise EpisodeError(f'episode {ep.episode_id!r}: the agent exited ({code}) without calling the '
+                               f'endpoint:\n{tail}')
+        if code != 0:
+            raise EpisodeError(f'episode {ep.episode_id!r}: the agent exited with {code}:\n{tail}')
+        ep.stop_reason = STOP_NO_TOOL
+        return self._finish(ep, segments=ep.segments, agent_exit_code=code)
+
+    def _open_segment(self, ep: _Episode, request: EndpointRequest):
+        """Start a fresh segment from what the agent sent; freeze the old one under collect (a rewritten history admits
+        no append).
+        """
+        if self.segment_policy == 'collect' and ep.ledger is not None:
+            # The written-out segment freezes here: merge it into its own row now; the
+            # episode's other rows join it when the episode ends.
+            ep.closed_rows.append(
+                ep.ledger.merge(
+                    ep.trajectory, turns=ep.ledger.turns, truncated=False, segment_index=len(ep.closed_rows)))
+        ledger = self._new_ledger(f'{ep.episode_id}#{ep.segments}')
+        ledger.open({'messages': list(request.messages)}, tools=list(request.tools))
+        return ledger
+
+    def _serve(self, ep: _Episode, request: EndpointRequest) -> tuple[list, RolloutStatus]:
+        """Sample one reply to the agent's request, record it, and answer the request."""
+        canonical = [_canonical(message) for message in request.messages]
+        tools_key = json.dumps(request.tools, sort_keys=True, ensure_ascii=False)
+        ledger = ep.ledger
+        if (ep.last_reply is not None and tools_key == ep.tools_key and canonical and canonical == ep.sent[:-1]):
+            # A retry re-sending the same request: answer with the reply it never saw,
+            # without sampling, recording or swapping the ledger.
+            request.reply.set_result(dict(ep.last_reply))
+            return self._continue(ep)
+        if (ledger is not None and ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
+                and tools_key == ep.tools_key and canonical and canonical == ep.sent):
+            # Continue-on-length: detect against the WIRE view (ep.sent), not ledger.messages
+            # (the agent echoes marker-stripped content); extend the open turn, never re-encode.
+            return self._continue_generation(ep, request, canonical, tools_key)
+        merged_extends = False
+        if ep.merged_content is not None and ledger is not None and tools_key == ep.tools_key and canonical:
+            # Reconstruct the agent's merged view of a split turn; canonicalise it with the same
+            # whitespace strip _canonical applies, or a merge reads as a rewrite.
+            merged_view = ep.sent[:ep.split_start] + [('assistant', ep.merged_content.strip(), ep.sent[-1][2], '')]
+            if (ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
+                    and canonical == merged_view):
+                # Still truncated after the merge: continue the same turn again.
+                return self._continue_generation(ep, request, canonical, tools_key)
+            if len(canonical) > len(merged_view) and canonical[:len(merged_view)] == merged_view:
+                # Merged turn plus environment additions: append onto the SAME ledger so the
+                # banked assistant turn keeps its sampled tokens.
+                if not ledger.observe(request.messages[len(merged_view):]):
+                    return self._end_agent_truncated(ep, request)
+                ep.merged_content = None
+                merged_extends = True
+        noise = None
+        if self.harness is not None and not merged_extends:
+            noise = self.harness.noise_reply(request.messages, request.tools, request.params)
+        extends = merged_extends or (ledger is not None and tools_key == ep.tools_key and len(canonical) > len(ep.sent)
+                                     and canonical[:len(ep.sent)] == ep.sent)
+        if noise is not None:
+            # Housekeeping traffic: the harness's reply answers verbatim, costs no sampling,
+            # and rides the account masked.
+            message = noise.get('message') or {'role': 'assistant', 'content': ''}
+            if extends:
+                if not ledger.observe(request.messages[len(ep.sent):] + [message]):
+                    return self._end_agent_truncated(ep, request)
+            else:
+                # A rewrite the harness's filter caught: swap the segment as a generation request
+                # would and record the reply onto the fresh segment.
+                ledger = self._open_segment(ep, request)
+                ep.ledger = ledger
+                ep.segments += 1
+                if not ledger.observe([message]):
+                    return self._end_agent_truncated(ep, request)
+            ep.sent = canonical + [_canonical(message)]
+            ep.tools_key = tools_key
+            ep.last_reply = noise
+            request.reply.set_result(dict(noise))
+            return self._continue(ep)
+        if extends:
+            # Token-in: what the agent added since our last reply is the environment's,
+            # appended masked; a merged continuation already observed its suffix above.
+            if not merged_extends and not ledger.observe(request.messages[len(ep.sent):]):
+                return self._end_agent_truncated(ep, request)
+        else:
+            # The first request, or a history the agent rewrote (compacted, dropped a
+            # turn): no append expresses it, so a fresh segment starts from what it sent.
+            ledger = self._open_segment(ep, request)
+
+        # Same length rule as the tool loop: a segment with turns banked ends truncated, a
+        # fresh one gets its first budget capped to the room left.
+        params = self._request_params(ep, request.params)
+        if ledger.unfit(params):
+            capped = None if ledger.turns else ledger.capped_turn_params(params)
+            if capped is None:
+                if ep.ledger is None:
+                    raise EpisodeError(f'episode {ep.episode_id!r}: the prompt leaves no room for a generated token.')
+                # Ends on the last recorded segment (a rewritten history with no room never became one).
+                return self._end_agent_truncated(ep, request)
+            params = capped
+
+        prompt_tokens = len(ledger.input_feature.get('input_ids') or [])
+        try:
+            seq = self._generate(ep, ledger, params)
+        except APIGenerationError as error:
+            raise EpisodeError(f'episode {ep.episode_id!r}: generation failed: {error}') from error
+        ledger.record(seq)
+        if ledger is not ep.ledger:
+            ep.ledger = ledger
+            ep.segments += 1
+        ep.stop_reason = seq.stop_reason
+        if seq.stop_reason in ('abort', 'error'):
+            ep.truncated = True
+            request.reply.set_exception(APIGenerationError(f'generation terminated with {seq.stop_reason}'))
+            return self._finish(ep, segments=ep.segments)
+
+        # Decoded off the sampled ids rather than taken from ``seq.decoded``, which keeps
+        # the template's end-of-turn marker -- a marker the agent would write into its files.
+        text = ledger.decode_tokens(seq)
+        parsed = ledger.parse_tool_call(text)
+        message = assistant_message(text, parsed, self.template.clean_tool_call(text) if parsed else text)
+        return self._answer(ep, request, ledger, canonical, tools_key, message, parsed, seq, prompt_tokens)
+
+    def _answer(self, ep: _Episode, request: EndpointRequest, ledger, canonical: list, tools_key: str, message: dict,
+                parsed: list, seq: SampledSequence, prompt_tokens: int) -> tuple[list, RolloutStatus]:
+        """Hand one sampled reply to the agent, then continue the episode, or end it once the ledger is full."""
+        ep.sent = canonical + [_canonical(message)]
+        ep.tools_key = tools_key
+        ep.last_reply = {
+            'message': message,
+            'finish_reason': 'tool_calls' if parsed else ('length' if seq.stop_reason == 'length' else 'stop'),
+            'usage': {
+                'prompt_tokens': prompt_tokens,
+                'completion_tokens': len(seq.tokens or []),
+            },
+        }
+        request.reply.set_result(dict(ep.last_reply))
+        if ledger.full():
+            ep.truncated = True
+            return self._finish(ep, segments=ep.segments)
+        return self._continue(ep)
+
+    def _fold_merged(self, text: str) -> str:
+        """Fold one piece of a split turn the way the agent folds its merged view (``CliAgent.echo_fold``; raw
+        concatenation without a harness).
+        """
+        return self.harness.echo_fold(text) if self.harness is not None else text
+
+    def _continue_generation(self, ep: _Episode, request: EndpointRequest, canonical: list,
+                             tools_key: str) -> tuple[list, RolloutStatus]:
+        """Extend the open assistant turn: the agent asked for more of a length-truncated reply.
+
+        Generates from the ledger's current state (no re-encode, no new segment); the reply
+        carries only the continuation. Tool calls parse on the merged text since a call may
+        complete across the boundary.
+        """
+        ledger = ep.ledger
+        params = self._request_params(ep, request.params)
+        if ledger.unfit(params):
+            # The turn is already banked: no room ends the episode truncated, as in _serve.
+            return self._end_agent_truncated(ep, request)
+        prompt_tokens = len(ledger.input_feature.get('input_ids') or [])
+        prev_wire = ep.last_reply['message']
+        # Parse on the ledger's RAW contiguous text: the model generated it as one token
+        # stream, and a call completing across the boundary must read as it was sampled.
+        prev_raw = ledger.messages[-1].get('content') or ''
+        try:
+            seq = self._generate(ep, ledger, params)
+        except APIGenerationError as error:
+            raise EpisodeError(f'episode {ep.episode_id!r}: generation failed: {error}') from error
+        ledger.record_continuation(seq)
+        ep.stop_reason = seq.stop_reason
+        if seq.stop_reason in ('abort', 'error'):
+            ep.truncated = True
+            request.reply.set_exception(APIGenerationError(f'generation terminated with {seq.stop_reason}'))
+            return self._finish(ep, segments=ep.segments)
+        text = ledger.decode_tokens(seq)
+        parsed = ledger.parse_tool_call(prev_raw + text)
+        message = assistant_message(text, parsed, self.template.clean_tool_call(text) if parsed else text)
+        if ep.merged_content is None:
+            ep.split_start = len(ep.sent) - 1
+            ep.merged_content = self._fold_merged(prev_wire.get('content') or '')
+        # The fold applies the agent's own rule that _serve's recognition reads -- one rule
+        # on both sides.
+        ep.merged_content = self._fold_merged(ep.merged_content + (message.get('content') or ''))
+        return self._answer(ep, request, ledger, canonical, tools_key, message, parsed, seq, prompt_tokens)
+
+    def _end_agent_truncated(self, ep: _Episode, request: EndpointRequest) -> tuple[list, RolloutStatus]:
+        """No room for the request: end on what is recorded (closing the session ends the agent)."""
+        request.reply.set_exception(RuntimeError(f'episode {ep.episode_id!r} reached its length limit'))
+        ep.truncated = True
+        return self._finish(ep, segments=ep.segments)
+
+    def _request_params(self, ep: _Episode, overrides: dict[str, Any]) -> SamplingParams:
+        """The agent may adjust decoding, but not what is trainable (logprobs stay forced)."""
+        if not overrides:
+            return ep.params
+        return self._params(replace(ep.params, **overrides))
+
+
 @remote_class(max_concurrency=ROLLOUT_MAX_CONCURRENCY)
-class MultiTurnRollout:
+class MultiTurnRollout(_AgentProgramMixin):
     """Agentic multi-turn rollout, one step per call.
 
     Two modes: a tool loop (no ``harness``) where each step is one generation plus its
@@ -715,6 +1004,16 @@ class MultiTurnRollout:
         ep.budget = self.max_turns
         return False
 
+    @staticmethod
+    def _with_rewards(row: dict, env_reward: Optional[float], check_score: Optional[float]) -> dict:
+        """The row's rewards plus ``env`` (only when close scored; None is no reward, not a zero) and ``check``."""
+        rewards = dict(row.get('rewards') or {})
+        if env_reward is not None:
+            rewards['env'] = float(env_reward)
+        if check_score is not None:
+            rewards['check'] = check_score
+        return rewards
+
     def _finish(self, ep: _Episode, **fields: Any) -> tuple[list, RolloutStatus]:
         """Merge the trajectory, run ``on_episode_end``, close the session, release the episode.
 
@@ -758,25 +1057,14 @@ class MultiTurnRollout:
             # Scores the sandbox asked for are env rewards too, folded the same way.
             env_reward = float(env_reward or 0.0) + ep.sandbox_reward
         self._discard(ep.episode_id)
-        # rewards.env / rewards.check are the rollout's own keys; rewards.env lands only when
-        # close actually scored (None means "no reward", not a zero score).
-        rewards = dict(traj.get('rewards') or {})
-        if env_reward is not None:
-            rewards['env'] = float(env_reward)
-        if check_score is not None:
-            rewards['check'] = check_score
-        traj['rewards'] = rewards
+        # rewards.env / rewards.check are the rollout's own keys.
+        traj['rewards'] = self._with_rewards(traj, env_reward, check_score)
         if episode_end is not None:
             traj['episode_end'] = episode_end
+        # The frozen rows carry the episode's env reward too: the reward keys belong to
+        # the episode, and every row of it carries the same ones.
         for row in ep.closed_rows:
-            # The frozen rows carry the episode's env reward too: the reward keys belong to
-            # the episode, and every row of it carries the same ones.
-            row_rewards = dict(row.get('rewards') or {})
-            if env_reward is not None:
-                row_rewards['env'] = float(env_reward)
-            if check_score is not None:
-                row_rewards['check'] = check_score
-            row['rewards'] = row_rewards
+            row['rewards'] = self._with_rewards(row, env_reward, check_score)
         rows = list(ep.closed_rows) + [traj]
         _dump_rollout_rows(ep.episode_id, rows)
         extra = {
@@ -1103,298 +1391,6 @@ class MultiTurnRollout:
         if next_params is not None:
             ep.params = self._params(next_params)
         return True
-
-    # ------------------------------------------------------------ agent program
-
-    def _endpoint(self) -> PolicyEndpoint:
-        # Under a lock: two episodes finding the endpoint down at once would race to bind it.
-        with self._endpoint_lock:
-            if self._policy_endpoint is None:
-                protocol = self.harness.protocol if self.harness is not None else 'chat'
-                endpoint = ENDPOINTS[protocol](
-                    # ``path``: a name may hold ``/`` (a model id).
-                    routes={
-                        '/v1/rewards/{name:path}': self._score
-                    } if self.scorers else None)
-                endpoint.start()
-                self._policy_endpoint = endpoint
-            return self._policy_endpoint
-
-    def _score(self, episode_id: str, path: dict[str, str], payload: dict) -> dict:
-        """One sandbox scoring request: the named scorer over the row it sent; the score joins the episode's reward."""
-        name = path['name']
-        if name not in self.scorers:
-            raise KeyError(f'reward {name!r}')
-        score = self.scorers[name]([payload]).result()[0]
-        if score is None:
-            raise ValueError(f'reward {name!r} returned no score for this request.')
-        with self._lock:
-            episode = self._episodes.get(episode_id)
-            if episode is None:
-                raise KeyError(f'episode {episode_id!r}')
-            episode.sandbox_reward = (episode.sandbox_reward or 0.0) + score
-        return {'score': score}
-
-    def _start_agent(self, ep: _Episode) -> None:
-        """Start the program in the episode's session; its requests arrive on ``ep.requests``."""
-        endpoint = self._endpoint()
-        # The API key IS the episode id: it is how a request finds its episode.
-        ep.requests = endpoint.open(ep.episode_id)
-        command = self.harness.command(
-            task=self.harness.task(ep.trajectory),
-            base_url=endpoint.base_url,
-            api_key=ep.episode_id,
-            workspace=self.env.workspace(ep.episode_id) or '',
-        )
-        ep.deadline = time.monotonic() + self.harness.timeout + _AGENT_GRACE
-        requests = ep.requests
-
-        def run() -> None:
-            try:
-                # A full third-party runtime, not a model-written tool script: skip the tool-script
-                # memory cap; containment is the harness timeout passed here.
-                ep.exit = self.env.run_script(
-                    ep.episode_id, command, interpreter='shell', timeout=self.harness.timeout, cap_memory=False)
-            except BaseException as error:  # noqa # reported by the step that reads the exit
-                ep.exit = (None, f'{type(error).__name__}: {error}')
-            finally:
-                requests.put(_AGENT_EXITED)
-
-        threading.Thread(target=run, name=f'agent-{ep.episode_id[:8]}', daemon=True).start()
-
-    def _harness_step(self, ep: _Episode) -> tuple[list, RolloutStatus]:
-        """Answer the agent's next request, or end the episode when the program exited."""
-        wait = max(ep.deadline - time.monotonic(), 0.0)
-        _record_dispatch_probe('harness_wait', ep.episode_id, wait=wait)
-        try:
-            item = ep.requests.get(timeout=wait)
-        except queue.Empty:
-            _record_dispatch_probe('harness_timeout', ep.episode_id)
-            raise EpisodeError(f'episode {ep.episode_id!r}: the agent did not finish within '
-                               f'{self.harness.timeout:.0f}s.') from None
-        _record_dispatch_probe('harness_item', ep.episode_id, exited=item is _AGENT_EXITED)
-        if item is _AGENT_EXITED:
-            return self._agent_exited(ep)
-        try:
-            result = self._serve(ep, item)
-            _record_dispatch_probe('harness_served', ep.episode_id)
-            return result
-        except BaseException as error:
-            _record_dispatch_probe('harness_serve_error', ep.episode_id, error=f'{type(error).__name__}: {error}')
-            if not item.reply.done():
-                item.reply.set_exception(error)
-            raise
-
-    def _agent_exited(self, ep: _Episode) -> tuple[list, RolloutStatus]:
-        code, output = ep.exit or (None, '')
-        tail = (output or '')[-_OUTPUT_TAIL:]
-        if ep.ledger is None:
-            # Wrong config, a crash before the first call, or a config that overrode the key.
-            raise EpisodeError(f'episode {ep.episode_id!r}: the agent exited ({code}) without calling the '
-                               f'endpoint:\n{tail}')
-        if code != 0:
-            raise EpisodeError(f'episode {ep.episode_id!r}: the agent exited with {code}:\n{tail}')
-        ep.stop_reason = STOP_NO_TOOL
-        return self._finish(ep, segments=ep.segments, agent_exit_code=code)
-
-    def _open_segment(self, ep: _Episode, request: EndpointRequest):
-        """Start a fresh segment from what the agent sent; freeze the old one under collect (a rewritten history admits
-        no append).
-        """
-        if self.segment_policy == 'collect' and ep.ledger is not None:
-            # The written-out segment freezes here: merge it into its own row now; the
-            # episode's other rows join it when the episode ends.
-            ep.closed_rows.append(
-                ep.ledger.merge(
-                    ep.trajectory, turns=ep.ledger.turns, truncated=False, segment_index=len(ep.closed_rows)))
-        ledger = self._new_ledger(f'{ep.episode_id}#{ep.segments}')
-        ledger.open({'messages': list(request.messages)}, tools=list(request.tools))
-        return ledger
-
-    def _serve(self, ep: _Episode, request: EndpointRequest) -> tuple[list, RolloutStatus]:
-        """Sample one reply to the agent's request, record it, and answer the request."""
-        canonical = [_canonical(message) for message in request.messages]
-        tools_key = json.dumps(request.tools, sort_keys=True, ensure_ascii=False)
-        ledger = ep.ledger
-        if (ep.last_reply is not None and tools_key == ep.tools_key and canonical and canonical == ep.sent[:-1]):
-            # A retry re-sending the same request: answer with the reply it never saw,
-            # without sampling, recording or swapping the ledger.
-            request.reply.set_result(dict(ep.last_reply))
-            return self._continue(ep)
-        if (ledger is not None and ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
-                and tools_key == ep.tools_key and canonical and canonical == ep.sent):
-            # Continue-on-length: detect against the WIRE view (ep.sent), not ledger.messages
-            # (the agent echoes marker-stripped content); extend the open turn, never re-encode.
-            return self._continue_generation(ep, request, canonical, tools_key)
-        merged_extends = False
-        if ep.merged_content is not None and ledger is not None and tools_key == ep.tools_key and canonical:
-            # Reconstruct the agent's merged view of a split turn; canonicalise it with the same
-            # whitespace strip _canonical applies, or a merge reads as a rewrite.
-            merged_view = ep.sent[:ep.split_start] + [('assistant', ep.merged_content.strip(), ep.sent[-1][2], '')]
-            if (ep.last_reply is not None and ep.last_reply.get('finish_reason') == 'length'
-                    and canonical == merged_view):
-                # Still truncated after the merge: continue the same turn again.
-                return self._continue_generation(ep, request, canonical, tools_key)
-            if len(canonical) > len(merged_view) and canonical[:len(merged_view)] == merged_view:
-                # Merged turn plus environment additions: append onto the SAME ledger so the
-                # banked assistant turn keeps its sampled tokens.
-                if not ledger.observe(request.messages[len(merged_view):]):
-                    return self._end_agent_truncated(ep, request)
-                ep.merged_content = None
-                merged_extends = True
-        noise = None
-        if self.harness is not None and not merged_extends:
-            noise = self.harness.noise_reply(request.messages, request.tools, request.params)
-        extends = merged_extends or (ledger is not None and tools_key == ep.tools_key and len(canonical) > len(ep.sent)
-                                     and canonical[:len(ep.sent)] == ep.sent)
-        if noise is not None:
-            # Housekeeping traffic: the harness's reply answers verbatim, costs no sampling,
-            # and rides the account masked.
-            message = noise.get('message') or {'role': 'assistant', 'content': ''}
-            if extends:
-                if not ledger.observe(request.messages[len(ep.sent):] + [message]):
-                    return self._end_agent_truncated(ep, request)
-            else:
-                # A rewrite the harness's filter caught: swap the segment as a generation request
-                # would and record the reply onto the fresh segment.
-                ledger = self._open_segment(ep, request)
-                ep.ledger = ledger
-                ep.segments += 1
-                if not ledger.observe([message]):
-                    return self._end_agent_truncated(ep, request)
-            ep.sent = canonical + [_canonical(message)]
-            ep.tools_key = tools_key
-            ep.last_reply = noise
-            request.reply.set_result(dict(noise))
-            return self._continue(ep)
-        if extends:
-            # Token-in: what the agent added since our last reply is the environment's,
-            # appended masked; a merged continuation already observed its suffix above.
-            if not merged_extends and not ledger.observe(request.messages[len(ep.sent):]):
-                return self._end_agent_truncated(ep, request)
-        else:
-            # The first request, or a history the agent rewrote (compacted, dropped a
-            # turn): no append expresses it, so a fresh segment starts from what it sent.
-            ledger = self._open_segment(ep, request)
-
-        # Same length rule as the tool loop: a segment with turns banked ends truncated, a
-        # fresh one gets its first budget capped to the room left.
-        params = self._request_params(ep, request.params)
-        if ledger.unfit(params):
-            capped = None if ledger.turns else ledger.capped_turn_params(params)
-            if capped is None:
-                if ep.ledger is None:
-                    raise EpisodeError(f'episode {ep.episode_id!r}: the prompt leaves no room for a generated token.')
-                # Ends on the last recorded segment (a rewritten history with no room never became one).
-                return self._end_agent_truncated(ep, request)
-            params = capped
-
-        prompt_tokens = len(ledger.input_feature.get('input_ids') or [])
-        try:
-            seq = self._generate(ep, ledger, params)
-        except APIGenerationError as error:
-            raise EpisodeError(f'episode {ep.episode_id!r}: generation failed: {error}') from error
-        ledger.record(seq)
-        if ledger is not ep.ledger:
-            ep.ledger = ledger
-            ep.segments += 1
-        ep.stop_reason = seq.stop_reason
-        if seq.stop_reason in ('abort', 'error'):
-            ep.truncated = True
-            request.reply.set_exception(APIGenerationError(f'generation terminated with {seq.stop_reason}'))
-            return self._finish(ep, segments=ep.segments)
-
-        # Decoded off the sampled ids rather than taken from ``seq.decoded``, which keeps
-        # the template's end-of-turn marker -- a marker the agent would write into its files.
-        text = ledger.decode_tokens(seq)
-        parsed = ledger.parse_tool_call(text)
-        message = assistant_message(text, parsed, self.template.clean_tool_call(text) if parsed else text)
-        ep.sent = canonical + [_canonical(message)]
-        ep.tools_key = tools_key
-        ep.last_reply = {
-            'message': message,
-            'finish_reason': 'tool_calls' if parsed else ('length' if seq.stop_reason == 'length' else 'stop'),
-            'usage': {
-                'prompt_tokens': prompt_tokens,
-                'completion_tokens': len(seq.tokens or []),
-            },
-        }
-        request.reply.set_result(dict(ep.last_reply))
-        if ledger.full():
-            ep.truncated = True
-            return self._finish(ep, segments=ep.segments)
-        return self._continue(ep)
-
-    def _fold_merged(self, text: str) -> str:
-        """Fold one piece of a split turn the way the agent folds its merged view (``CliAgent.echo_fold``; raw
-        concatenation without a harness).
-        """
-        return self.harness.echo_fold(text) if self.harness is not None else text
-
-    def _continue_generation(self, ep: _Episode, request: EndpointRequest, canonical: list,
-                             tools_key: str) -> tuple[list, RolloutStatus]:
-        """Extend the open assistant turn: the agent asked for more of a length-truncated reply.
-
-        Generates from the ledger's current state (no re-encode, no new segment); the reply
-        carries only the continuation. Tool calls parse on the merged text since a call may
-        complete across the boundary.
-        """
-        ledger = ep.ledger
-        params = self._request_params(ep, request.params)
-        if ledger.unfit(params):
-            # The turn is already banked: no room ends the episode truncated, as in _serve.
-            return self._end_agent_truncated(ep, request)
-        prompt_tokens = len(ledger.input_feature.get('input_ids') or [])
-        prev_wire = ep.last_reply['message']
-        # Parse on the ledger's RAW contiguous text: the model generated it as one token
-        # stream, and a call completing across the boundary must read as it was sampled.
-        prev_raw = ledger.messages[-1].get('content') or ''
-        try:
-            seq = self._generate(ep, ledger, params)
-        except APIGenerationError as error:
-            raise EpisodeError(f'episode {ep.episode_id!r}: generation failed: {error}') from error
-        ledger.record_continuation(seq)
-        ep.stop_reason = seq.stop_reason
-        if seq.stop_reason in ('abort', 'error'):
-            ep.truncated = True
-            request.reply.set_exception(APIGenerationError(f'generation terminated with {seq.stop_reason}'))
-            return self._finish(ep, segments=ep.segments)
-        text = ledger.decode_tokens(seq)
-        parsed = ledger.parse_tool_call(prev_raw + text)
-        message = assistant_message(text, parsed, self.template.clean_tool_call(text) if parsed else text)
-        if ep.merged_content is None:
-            ep.split_start = len(ep.sent) - 1
-            ep.merged_content = self._fold_merged(prev_wire.get('content') or '')
-        # The fold applies the agent's own rule that _serve's recognition reads -- one rule
-        # on both sides.
-        ep.merged_content = self._fold_merged(ep.merged_content + (message.get('content') or ''))
-        ep.sent = canonical + [_canonical(message)]
-        ep.tools_key = tools_key
-        ep.last_reply = {
-            'message': message,
-            'finish_reason': 'tool_calls' if parsed else ('length' if seq.stop_reason == 'length' else 'stop'),
-            'usage': {
-                'prompt_tokens': prompt_tokens,
-                'completion_tokens': len(seq.tokens or []),
-            },
-        }
-        request.reply.set_result(dict(ep.last_reply))
-        if ledger.full():
-            ep.truncated = True
-            return self._finish(ep, segments=ep.segments)
-        return self._continue(ep)
-
-    def _end_agent_truncated(self, ep: _Episode, request: EndpointRequest) -> tuple[list, RolloutStatus]:
-        """No room for the request: end on what is recorded (closing the session ends the agent)."""
-        request.reply.set_exception(RuntimeError(f'episode {ep.episode_id!r} reached its length limit'))
-        ep.truncated = True
-        return self._finish(ep, segments=ep.segments)
-
-    def _request_params(self, ep: _Episode, overrides: dict[str, Any]) -> SamplingParams:
-        """The agent may adjust decoding, but not what is trainable (logprobs stay forced)."""
-        if not overrides:
-            return ep.params
-        return self._params(replace(ep.params, **overrides))
 
     # ------------------------------------------------------------------ stream
 

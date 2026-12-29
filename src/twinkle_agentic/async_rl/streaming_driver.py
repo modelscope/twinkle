@@ -71,6 +71,18 @@ def _is_episode_error(exc: BaseException) -> bool:
     return isinstance(exc, EpisodeError) or isinstance(getattr(exc, 'cause', None), EpisodeError)
 
 
+class _InterruptSafeCondition(threading.Condition):
+    """Do not leak the lock when an interrupt lands during acquisition."""
+
+    def __enter__(self):
+        try:
+            return super().__enter__()
+        except BaseException:
+            if self._is_owned():
+                self.release()
+            raise
+
+
 def _role_of(traj: Any) -> str:
     """A trajectory's role: the top-level field first, the legacy ``user_data`` spelling second."""
     role = traj.get('role')
@@ -112,11 +124,20 @@ def _sample_facts(samples: Sequence[RolloutStatus], scores: Sequence[dict[str, A
     }
 
 
+def _pending_epoch_row(item: Any, fallback_epoch: int) -> tuple[int, Any]:
+    """A persisted pending row: ``[epoch, row]`` since epochs were recorded, a bare row before that."""
+    if isinstance(item, (list, tuple)) and len(item) == 2 and type(item[0]) is int:
+        return item[0], item[1]
+    return fallback_epoch, item
+
+
 @dataclass
 class _Group:
     """One prompt row's episodes: the current attempt's members and the baseline episodes it waits for."""
     key: str
     row: Any
+    #: The dataloader epoch the row was drawn from; the epoch ends when its last group is delivered.
+    epoch: int = 0
     attempt: int = 0
     #: The current attempt's member trajectories, aligned with ``members`` (a lost one is redone from here).
     source: list[Any] = field(default_factory=list)
@@ -283,7 +304,7 @@ class StreamingDriver:
         #: scheduling delay never spends max_group_regenerations or increments group_attempt.
         self.max_no_slot_wait = max_no_slot_wait
 
-        self._lock = threading.Condition()
+        self._lock = _InterruptSafeCondition()
         self._close_lock = threading.Lock()
         self._close_future: Future | None = None
         self._close_waiting_on = ''
@@ -304,10 +325,12 @@ class StreamingDriver:
         self._exhausted = False
         self._error: BaseException | None = None
         self._rows: Iterator[Any] | None = None
-        self._pending_rows: deque[Any] = deque()
+        self._pending_rows: deque[tuple[int, Any]] = deque()
         self._prompt_seq = 0
         self._skip_prompts = 0
         self._start_epoch = 0
+        # The latest epoch whose every prompt has been admitted; the delivery of its last group reports it.
+        self._epoch_closed: int | None = None
         self._loader_resumed = False
         self._groups: dict[str, _Group] = {}
         #: Member rows admitted and not dropped (baselines excluded): what the version bound caps.
@@ -443,59 +466,8 @@ class StreamingDriver:
                         raise RuntimeError(f'ready group spans {max(versions) - min(versions)} policy versions '
                                            f'({min(versions)}..{max(versions)}), more than max_staleness='
                                            f'{self.max_staleness}; per-member staleness left an over-age member.')
-            trajs: list[Any] = []
-            samples: list[RolloutStatus] = []
-            scores: list[dict[str, Any]] = []
-            version_spans: list[int] = []
-            unacked: dict[str, _Group] = {}
-            while len(trajs) < self.batch_size and self._ready:
-                for episode in self._ready.popleft():
-                    unacked[episode.group.key] = episode.group
-                    episode.sample.version_span = self._version - episode.sample.policy_version
-                    score = self._score_update(episode)
-                    lengths = (episode.sample.extra or {}).get('row_token_lengths')
-                    if len(episode.deliver) == 1 or not lengths:
-                        # The identity path: one row carries the episode's own facts verbatim.
-                        row_samples = [episode.sample] * len(episode.deliver)
-                    else:
-                        if len(lengths) != len(episode.deliver):
-                            raise RuntimeError(
-                                f'episode {episode.sample.episode_id!r}: {len(episode.deliver)} delivered rows '
-                                f'but {len(lengths)} row lengths on its status.')
-                        # A collected episode's rows carry their own length facts: the episode
-                        # totals would repeat on every row and weigh the metrics by row count.
-                        extra = {
-                            key: value
-                            for key, value in (episode.sample.extra or {}).items() if key != 'row_token_lengths'
-                        }
-                        row_samples = [
-                            replace(
-                                episode.sample,
-                                token_lengths=tuple(map(int, pair)),
-                                extra=dict(extra, segment_index=index)) for index, pair in enumerate(lengths)
-                        ]
-                    for row, row_sample in zip(episode.deliver, row_samples):
-                        trajs.append(row)
-                        samples.append(row_sample)
-                        scores.append(score)
-                        version_spans.append(row_sample.version_span)
-            self._ready_rows -= len(trajs)
-            self._handed += 1
-            self._unacked = list(unacked.values())
-            replay_trained_offset = 0
-            if self._replay_skip_rows:
-                # A checkpoint inside this delivery: trained rows are not handed out again; every
-                # column is cut by the same offset so the facts stay row-aligned.
-                skip, self._replay_skip_rows = self._replay_skip_rows, 0
-                if skip >= len(trajs):
-                    raise RuntimeError(f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
-                                       'replayed delivery; the checkpoint does not match this driver.')
-                # Cut at the whole-group boundary at or below the trained row count: advantage and
-                # DP lanes need complete groups; the trainer skips trained rows via replay_trained_offset.
-                group_skip = (skip // self.num_generations) * self.num_generations
-                replay_trained_offset = skip - group_skip
-                trajs, samples, scores = trajs[group_skip:], samples[group_skip:], scores[group_skip:]
-                version_spans = version_spans[group_skip:]
+            trajs, samples, scores, version_spans, replay_trained_offset = self._collect_delivery()
+            epoch_end = self._epoch_end()
             self._lock.notify_all()
         self._returned_at = time.monotonic()
         self._wait_time = self._returned_at - started
@@ -503,7 +475,69 @@ class StreamingDriver:
         facts = _sample_facts(samples, scores, version_spans)
         if replay_trained_offset:
             facts['replay_trained_offset'] = replay_trained_offset
+        if epoch_end is not None:
+            # This delivery hands out the last group of that epoch (for ``save_strategy='epoch'``).
+            facts['epoch_end'] = epoch_end
         return trajs, facts
+
+    def _collect_delivery(self) -> tuple[list, list, list, list, int]:
+        """Take ``batch_size`` rows of ready groups and account them as handed out (under the lock).
+
+        The last element of the result is ``replay_trained_offset``: rows of the replayed delivery already trained.
+        """
+        trajs: list[Any] = []
+        samples: list[RolloutStatus] = []
+        scores: list[dict[str, Any]] = []
+        version_spans: list[int] = []
+        unacked: dict[str, _Group] = {}
+        while len(trajs) < self.batch_size and self._ready:
+            for episode in self._ready.popleft():
+                unacked[episode.group.key] = episode.group
+                episode.sample.version_span = self._version - episode.sample.policy_version
+                score = self._score_update(episode)
+                lengths = (episode.sample.extra or {}).get('row_token_lengths')
+                if len(episode.deliver) == 1 or not lengths:
+                    # The identity path: one row carries the episode's own facts verbatim.
+                    row_samples = [episode.sample] * len(episode.deliver)
+                else:
+                    if len(lengths) != len(episode.deliver):
+                        raise RuntimeError(
+                            f'episode {episode.sample.episode_id!r}: {len(episode.deliver)} delivered rows '
+                            f'but {len(lengths)} row lengths on its status.')
+                    # A collected episode's rows carry their own length facts: the episode
+                    # totals would repeat on every row and weigh the metrics by row count.
+                    extra = {
+                        key: value
+                        for key, value in (episode.sample.extra or {}).items() if key != 'row_token_lengths'
+                    }
+                    row_samples = [
+                        replace(
+                            episode.sample, token_lengths=tuple(map(int, pair)), extra=dict(extra, segment_index=index))
+                        for index, pair in enumerate(lengths)
+                    ]
+                for row, row_sample in zip(episode.deliver, row_samples):
+                    trajs.append(row)
+                    samples.append(row_sample)
+                    scores.append(score)
+                    version_spans.append(row_sample.version_span)
+        self._ready_rows -= len(trajs)
+        self._handed += 1
+        self._unacked = list(unacked.values())
+        replay_trained_offset = 0
+        if self._replay_skip_rows:
+            # A checkpoint inside this delivery: trained rows are not handed out again; every
+            # column is cut by the same offset so the facts stay row-aligned.
+            skip, self._replay_skip_rows = self._replay_skip_rows, 0
+            if skip >= len(trajs):
+                raise RuntimeError(f'StreamingDriver replay_skip_rows={skip} exceeds the {len(trajs)} rows of the '
+                                   'replayed delivery; the checkpoint does not match this driver.')
+            # Cut at the whole-group boundary at or below the trained row count: advantage and
+            # DP lanes need complete groups; the trainer skips trained rows via replay_trained_offset.
+            group_skip = (skip // self.num_generations) * self.num_generations
+            replay_trained_offset = skip - group_skip
+            trajs, samples, scores = trajs[group_skip:], samples[group_skip:], scores[group_skip:]
+            version_spans = version_spans[group_skip:]
+        return trajs, samples, scores, version_spans, replay_trained_offset
 
     def _wait_for_batch(self) -> bool:
         """Wait under the condition lock, rechecking staleness before delivery."""
@@ -544,14 +578,10 @@ class StreamingDriver:
             },
         }
         if sample.baseline is not None:
-            rows = sample.baseline if (sample.baseline and isinstance(sample.baseline[0], (list, tuple))) \
-                else [sample.baseline]
-            if len(rows) != 1:
-                raise RuntimeError(f'episode {episode.episode_id} carries {len(rows)} baseline rows; the named '
-                                   'baseline column carries one. Return a single baseline per group.')
+            # One row per group: ``_settle`` rejects an ``on_group`` that returns several.
             rewards['baseline'] = {
                 name: (None if value is None else float(value))
-                for name, value in zip(self.orm_names, rows[0])
+                for name, value in zip(self.orm_names, sample.baseline)
             }
         score: dict[str, Any] = {'rewards': rewards}
         if episode.prm is not None:
@@ -652,10 +682,14 @@ class StreamingDriver:
                 'unacked_keys': [group.key for group in self._unacked],
                 'unacked_live': self._live_for_groups(self._unacked),
                 'loader_state': loader_state,
-                'pending_rows': list(self._pending_rows),
+                # Pending rows and queries keep the epoch they were drawn from; the closed epoch is the
+                # latest whose every prompt is admitted (its end is reported once its last group is delivered).
+                'epoch_closed': self._epoch_closed,
+                'pending_rows': [[epoch, row] for epoch, row in self._pending_rows],
                 'queries': [{
                     'key': group.key,
                     'row': group.row,
+                    'epoch': group.epoch,
                 } for group in groups],
             }
             return state
@@ -729,7 +763,11 @@ class StreamingDriver:
             pending_rows = state.get('pending_rows') or ()
             if not isinstance(pending_rows, (list, tuple)):
                 raise ValueError('StreamingDriver pending_rows must be a list or tuple')
-            self._pending_rows = deque(pending_rows)
+            # Rows persisted before epochs were recorded belong to the epoch the loader resumes at.
+            loader_position = state.get('loader_state')
+            fallback_epoch = int(loader_position.get('epoch') or 0) if isinstance(loader_position, dict) else 0
+            self._epoch_closed = state.get('epoch_closed')
+            self._pending_rows = deque(_pending_epoch_row(item, fallback_epoch) for item in pending_rows)
 
             seen = set()
             for query in queries:
@@ -740,7 +778,8 @@ class StreamingDriver:
                 if not replayed and key in unacked:
                     continue
                 row = query.get('row')
-                group = _Group(key=key, row=row)
+                epoch = query.get('epoch')
+                group = _Group(key=key, row=row, epoch=fallback_epoch if epoch is None else int(epoch))
                 self._groups[key] = group
                 if not self._exhausted:
                     # _live is derived from the restored queries; persisting it would double count.
@@ -1052,24 +1091,47 @@ class StreamingDriver:
             # A group with missing members keeps its reservation until the group itself is dropped.
             if remaining_groups is not None and len(self._ready) + len(self._groups) >= remaining_groups:
                 return
-            row = self._next_row()
+            drawn = self._next_row()
             if self._closed:
                 return
-            if row is None:
+            if drawn is None:
                 self._exhausted = True
                 return
+            epoch, row = drawn
             key = str(self._prompt_seq)
             self._prompt_seq += 1
-            group = _Group(key=key, row=row)
+            group = _Group(key=key, row=row, epoch=epoch)
             self._groups[key] = group
             self._start_attempt(group, [copy.deepcopy(row) for _ in range(self.num_generations)])
 
-    def _next_row(self) -> Any:
+    def _next_row(self) -> tuple[int, Any] | None:
         if self._rows is None:
             self._rows = self._iter_rows()
         return next(self._rows, None)
 
-    def _iter_rows(self) -> Iterator[Any]:
+    def _epoch_end(self) -> int | None:
+        """The epoch whose last group this delivery hands out, else None (under the lock).
+
+        The cursor closes an epoch when its last prompt is admitted, which is up to the admission
+        window before that prompt's group is delivered. The epoch ends once none of its groups is in
+        flight or ready; groups already handed out count as delivered, dropped groups are gone from
+        both sets. Reported once, so a run ending on the last group is covered by the final save.
+        """
+        closed = self._epoch_closed
+        if closed is None:
+            return None
+        pending = list(self._groups.values()) + [members[0].group for members in self._ready if members]
+        if any(group.epoch <= closed for group in pending):
+            return None
+        self._epoch_closed = None
+        return closed
+
+    def _iter_rows(self) -> Iterator[tuple[int, Any]]:
+        """Yield ``(epoch, row)``: a row travels with the dataloader epoch it was drawn from.
+
+        Admission runs ahead of delivery, so the cursor passing an epoch end says nothing about
+        when that epoch's rows are trained; the epoch is reported by :meth:`_epoch_end` instead.
+        """
         while self._pending_rows:
             yield self._pending_rows.popleft()
         for epoch in range(self._start_epoch, max(1, math.ceil(self.num_epochs))):
@@ -1081,13 +1143,14 @@ class StreamingDriver:
                     rows = batch
                 else:
                     rows = (batch, )
-                self._pending_rows.extend(rows)
+                self._pending_rows.extend((epoch, row) for row in rows)
                 while self._pending_rows:
                     if self._skip_prompts:
                         self._pending_rows.popleft()
                         self._skip_prompts -= 1
                         continue
                     yield self._pending_rows.popleft()
+            self._epoch_closed = epoch
 
     def _start_attempt(self, group: _Group, trajectories: list[Any]) -> None:
         """Submit one attempt's trajectories: the non-baseline ones replace the members (under the lock)."""
@@ -1370,9 +1433,9 @@ class StreamingDriver:
                     group.members[index] = self._submit(group, copy.deepcopy(group.source[index]), '')
             return
         if group.baselines:
-            rows = [list(e.sample.orm_reward) for e in group.baselines]
+            baseline = list(group.baselines[0].sample.orm_reward)
             for episode in group.members:
-                episode.sample.baseline = rows[0] if len(rows) == 1 else rows
+                episode.sample.baseline = baseline
             self._accept(group)
             return
         if self.on_group is not None:
@@ -1391,6 +1454,9 @@ class StreamingDriver:
                 self._start_attempt(group, regenerate)
                 return
             baselines = [t for t in trajectories if _role_of(t) == _BASELINE]
+            if len(baselines) > 1:
+                raise ValueError(f'on_group returned {len(baselines)} baseline trajectories for one group; the named '
+                                 'baseline column carries one. Return a single baseline per group.')
             if baselines:
                 self._start_attempt(group, baselines)
                 return

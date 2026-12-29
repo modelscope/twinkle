@@ -20,6 +20,7 @@ class SeqClsLoss(Loss):
     require_logits = True
     require_entropy = False
     require_logps = False
+    sample_mean_micro_batches = True
 
     def __init__(self, problem_type: str, num_labels: int, **kwargs):
         super().__init__()
@@ -29,8 +30,8 @@ class SeqClsLoss(Loss):
         self.problem_type = problem_type
         self.num_labels = num_labels
 
-    def micro_batch_scale(self, inputs, indices):
-        return len(indices) / len(inputs)
+    def micro_batch_scale(self, inputs, indices, *, batch_size=None):
+        return self.sample_mean_micro_batch_scale(inputs, indices, batch_size=batch_size)
 
     def __call__(self, inputs, outputs, **kwargs) -> LossOutput:
         logits = outputs['logits']

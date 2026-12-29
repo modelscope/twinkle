@@ -28,7 +28,8 @@ if TYPE_CHECKING:
     from .safetensors import LazyTensor, SafetensorLazyLoader, StreamingSafetensorSaver
     from .torch_utils import (clone_state_dict_to_cpu, pad_and_stack_tensors, pad_sequence_to_length,
                               prepare_replayed_selective_log_softmax, replayed_selective_log_softmax,
-                              selective_log_softmax, split_cp_inputs, stateless_init_process_group, to_device)
+                              selective_log_softmax, split_cp_inputs, stateless_init_process_group, to_device,
+                              token_logps_from_logits)
     from .transformers_utils import find_all_linears, find_layers, get_modules_to_not_convert
     from .unsafe import check_unsafe, trust_remote_code
     from .utils import collect, copy_files_by_pattern, deep_getattr, get_runtime_meta, run_sync, seed_from_env
@@ -53,7 +54,7 @@ else:
         'torch_utils': [
             'clone_state_dict_to_cpu', 'pad_and_stack_tensors', 'pad_sequence_to_length',
             'prepare_replayed_selective_log_softmax', 'replayed_selective_log_softmax', 'selective_log_softmax',
-            'split_cp_inputs', 'stateless_init_process_group', 'to_device'
+            'split_cp_inputs', 'stateless_init_process_group', 'to_device', 'token_logps_from_logits'
         ],
         'transformers_utils': ['find_all_linears', 'find_layers', 'get_modules_to_not_convert'],
         'unsafe': ['check_unsafe', 'trust_remote_code'],

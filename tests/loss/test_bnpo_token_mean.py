@@ -8,8 +8,8 @@ before ``backward()``). It is deliberately NOT split-invariant.
 
 'global' is the strict, split-invariant token-mean. It is available but NOT the default:
 with group-relative advantages the token-weighted mean does not cancel (it equals
--cov(len, A)/mean(len)), which on skill2lora E13 produced a ~100x stronger coherent
-"emit fewer tokens" gradient than verl and collapsed the response length. See BNPOLoss's
+-cov(len, A)/mean(len)), which produced a ~100x stronger coherent "emit fewer tokens"
+gradient than verl and collapsed the response length in a LoRA run. See BNPOLoss's
 docstring for the measurements.
 
 The framework combines groups per LossOutput semantics (transformers.py / metric/loss.py):
