@@ -3754,7 +3754,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # vLLM base_layer renaming) lives in twinkle.checkpoint_engine.weight_keys.
         model = self.strategy.unwrap_model(self.model)
 
-        def _checkpoint_tensor(tensor):
+        read_expert = (
+            self.strategy.expert_weight_reader(model, adapter_name)
+            if isinstance(self.strategy, NativeFSDPStrategy) else None)
+
+        def _checkpoint_tensor(name, tensor):
             # Stage a (possibly CPU-offloaded) DTensor or host tensor onto the device before the
             # full_tensor all-gather.
             from torch.distributed.tensor import DTensor
@@ -3763,7 +3767,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             elif tensor.device.type == 'cpu':
                 tensor = tensor.to(Torch.get_device(None))
             # A keep_vars state dict hands over the live parameters; publish them detached, as state_dict() does.
-            return Torch.to_local_tensor(tensor).detach()
+            value = Torch.to_local_tensor(tensor).detach()
+            return read_expert(name, value) if read_expert else value
 
         def _local_tied_names() -> set:
             return _tied_duplicate_names(getattr(self, 'hf_config', None), model)
@@ -3795,14 +3800,32 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         def weight_generator():
             _tied_duplicates = _local_tied_names()
 
+            def _checkpoint_items(state_dict):
+                if read_expert is None:
+                    for name, tensor in convert_weight_keys(state_dict, model).items():
+                        yield name, tensor, False
+                    return
+                # HF reverse conversion can split one packed parameter into many expert
+                # keys. Recover the global expert axis before splitting or renaming it.
+                for chunk, is_expert in self.strategy.expert_publication_chunks(model, state_dict):
+                    if is_expert:
+                        chunk = {
+                            name: _checkpoint_tensor(name, tensor)
+                            for name, tensor in chunk.items()
+                            if not is_lora_key(name) and not is_trainable_tokens_key(name)
+                        }
+                    for name, tensor in convert_weight_keys(chunk, model).items():
+                        yield name, tensor, is_expert
+
             def _publish(state_dict):
                 # The one key-shaping exit for every full-model publication: runtime names go back to
                 # checkpoint keys, adapter and duplicate tied tensors are dropped, PEFT segments stripped.
                 names = []
-                for name, tensor in convert_weight_keys(state_dict, model).items():
+                for name, tensor, gathered in _checkpoint_items(state_dict):
                     if is_lora_key(name) or is_trainable_tokens_key(name) or name in _tied_duplicates:
                         continue
-                    tensor = _checkpoint_tensor(tensor)
+                    if not gathered:
+                        tensor = _checkpoint_tensor(name, tensor)
                     name = normalize_param_name(name, keep_base_layer=False)
                     if not merge_and_sync:
                         # With enable_lora, name the frozen original of a LoRA-wrapped module the
@@ -3840,7 +3863,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                         def buckets():
                             names = []
                             for name, tensor in published.items():
-                                tensor = _checkpoint_tensor(tensor)
+                                tensor = _checkpoint_tensor(name, tensor)
                                 if tensor.numel() == 0:
                                     # An entry peft built instead of taking from the state dict lies
                                     # outside the read scope, so it is still a shard placeholder.
