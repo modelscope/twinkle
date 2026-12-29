@@ -1242,9 +1242,13 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     _outputs = {'logps': logps}
                     if entropies is not None:
                         _outputs['entropies'] = entropies
+                    keep_vocab_parallel_for_loss = (not forward_only and cp_size == 1 and tp_size > 1
+                                                    and not return_logits and 'logits' not in output_fields
+                                                    and getattr(_loss_instance, 'accepts_vocab_parallel_logits', False))
                     if unpacked_logits is not None:
                         _outputs['logits'] = unpacked_logits
-                    elif getattr(_loss_instance, 'require_logits', False) or 'logits' in output_fields:
+                    elif (getattr(_loss_instance, 'require_logits', False)
+                          or 'logits' in output_fields) and not keep_vocab_parallel_for_loss:
                         # Logit readers (score centering, SDAR) need the full sequence, like logps above.
                         logits_tensor = processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q)
                         _outputs['logits'] = logits_tensor if keep_logits_on_device else _gather_vocab_parallel(

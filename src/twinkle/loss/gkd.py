@@ -463,9 +463,7 @@ class GKDLoss(Loss):
         if labels is None:
             raise ValueError('response-framed teacher logits require labels.')
         _, tp_rank, tp_size = vocab_parallel_context()
-        has_wrapped = isinstance(teacher_logits,
-                                 (list, tuple)) and any(isinstance(row, VocabParallelRow) for row in teacher_logits)
-        use_vp = bool((vocab_parallel or has_wrapped) and tp_size > 1)
+        use_vp = bool(vocab_parallel and tp_size > 1)
         mask = labels != ignore_index
         if completion_mask is not None:
             mask &= completion_mask != 0
@@ -493,12 +491,14 @@ class GKDLoss(Loss):
             selected = []
             for row in values:
                 if isinstance(row, VocabParallelRow):
-                    if tp_size <= 1:
-                        selected.append(row.local(0))
-                    else:
-                        if row.tp_size != tp_size:
-                            raise ValueError(f'vocab-parallel row has {row.tp_size} shards, expected {tp_size}.')
-                        selected.append(row.local(tp_rank))
+                    if not use_vp:
+                        raise ValueError(
+                            'vocab-parallel teacher rows require vocab-parallel student logits; '
+                            f'student logits are full-vocab while the teacher row has {row.tp_size} shards '
+                            f'(consumer tp_size={tp_size}).')
+                    if row.tp_size != tp_size:
+                        raise ValueError(f'vocab-parallel row has {row.tp_size} shards, expected {tp_size}.')
+                    selected.append(row.local(tp_rank))
                 else:
                     selected.append(row)
             values = materialize_transport_value(selected, device=student_logits.device, dtype=target_dtype)

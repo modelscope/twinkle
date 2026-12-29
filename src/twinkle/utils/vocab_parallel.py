@@ -11,23 +11,8 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from typing import Any
 
-
-class VocabParallelRow:
-    """One response row whose logits are kept as one shard per TP rank."""
-
-    def __init__(self, shards: list[Any]) -> None:
-        self.shards = tuple(shards)
-
-    @property
-    def tp_size(self) -> int:
-        return len(self.shards)
-
-    def local(self, tp_rank: int) -> Any:
-        if tp_rank < 0 or tp_rank >= len(self.shards):
-            raise ValueError(f'vocab-parallel row has {len(self.shards)} shards, cannot select TP rank {tp_rank}.')
-        return self.shards[tp_rank]
+from twinkle.utils.ipc import VocabParallelRow
 
 
 def vocab_parallel_context():
@@ -60,18 +45,31 @@ class _AllReduceAcrossVocabShards(torch.autograd.Function):
         return grad_output, None
 
 
+def _low_precision(logits) -> bool:
+    return logits.dtype in (torch.float16, torch.bfloat16)
+
+
+def _vocab_parallel_log_softmax_fp32(logits):
+    group, _, size = vocab_parallel_context()
+    if size <= 1:
+        return F.log_softmax(logits, dim=-1)
+
+    compute = logits.float() if _low_precision(logits) else logits
+    with torch.no_grad():
+        logits_max = compute.max(dim=-1, keepdim=True)[0]
+        dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=group)
+    exp_logits = torch.exp(compute - logits_max)
+    sum_exp = _AllReduceAcrossVocabShards.apply(exp_logits.sum(dim=-1, keepdim=True), group)
+    return compute - logits_max - torch.log(sum_exp)
+
+
 def vocab_parallel_log_softmax(logits):
     """Compute log_softmax over the full vocabulary from TP-sharded logits."""
     group, _, size = vocab_parallel_context()
     if size <= 1:
         return F.log_softmax(logits, dim=-1)
-
-    with torch.no_grad():
-        logits_max = logits.max(dim=-1, keepdim=True)[0]
-        dist.all_reduce(logits_max, op=dist.ReduceOp.MAX, group=group)
-    exp_logits = torch.exp(logits - logits_max)
-    sum_exp = _AllReduceAcrossVocabShards.apply(exp_logits.sum(dim=-1, keepdim=True), group)
-    return logits - logits_max - torch.log(sum_exp)
+    result = _vocab_parallel_log_softmax_fp32(logits)
+    return result.to(logits.dtype) if result.dtype != logits.dtype else result
 
 
 def vocab_parallel_gather_logits(logits, indices):
@@ -117,7 +115,7 @@ def vocab_parallel_cross_entropy(labels, logits, ignore_index: int = -100):
         return F.cross_entropy(
             logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=ignore_index, reduction='mean')
 
-    log_probs = vocab_parallel_log_softmax(logits)
+    log_probs = _vocab_parallel_log_softmax_fp32(logits)
     flat_labels = labels.reshape(-1)
     valid = flat_labels != ignore_index
     safe_labels = flat_labels.masked_fill(~valid, 0)
@@ -130,4 +128,4 @@ def vocab_parallel_cross_entropy(labels, logits, ignore_index: int = -100):
     total = local_nll.detach().clone()
     dist.all_reduce(total, op=dist.ReduceOp.SUM, group=group)
     normalized = (local_nll + (total - local_nll.detach())) / valid.sum().float().clamp(min=1)
-    return normalized
+    return normalized.to(logits.dtype) if _low_precision(logits) else normalized

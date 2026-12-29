@@ -492,3 +492,87 @@ def test_gkd_vocab_parallel_matches_full_reference(tmp_path):
             start = rank * local_vocab
             torch.testing.assert_close(
                 actual_grad, expected_grad[..., start:start + local_vocab], atol=1e-5, rtol=1e-4)
+
+
+def test_gkd_rejects_vocab_parallel_teacher_rows_with_full_student_logits(monkeypatch):
+    from twinkle.loss import gkd as gkd_module
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    monkeypatch.setattr(gkd_module, 'vocab_parallel_context', lambda: (None, 0, 1))
+    labels = torch.tensor([[0, 1, -100]])
+    row = VocabParallelRow([torch.zeros(2, 8), torch.zeros(2, 8)])
+    with pytest.raises(ValueError, match='vocab-parallel teacher rows'):
+        GKDLoss(beta=0.5)(
+            {'labels': labels},
+            {'logits': torch.randn(1, 3, 16)},
+            teacher_logits=[row])
+
+
+def _vocab_parallel_precision_worker(rank, init_file, out_prefix):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import torch.distributed as dist
+    import torch.nn.functional as F
+
+    from twinkle.utils.vocab_parallel import vocab_parallel_cross_entropy, vocab_parallel_log_softmax
+
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2)
+    try:
+        if 'megatron.core' not in sys.modules:
+            megatron = ModuleType('megatron')
+            core = ModuleType('megatron.core')
+            megatron.core = core
+            sys.modules['megatron'] = megatron
+            sys.modules['megatron.core'] = core
+        else:
+            import megatron.core as core
+        fake_mpu = SimpleNamespace(
+            get_tensor_model_parallel_world_size=lambda: 2,
+            get_tensor_model_parallel_rank=lambda: rank,
+            get_tensor_model_parallel_group=lambda: None,
+        )
+        core.parallel_state = fake_mpu
+        sys.modules['megatron.core.parallel_state'] = fake_mpu
+
+        torch.manual_seed(2025)
+        vocab = 65536
+        x = torch.randn(2, vocab, dtype=torch.bfloat16)
+        local_vocab = vocab // 2
+        start = rank * local_vocab
+        x_local = x[:, start:start + local_vocab].clone()
+        expected_dense = F.log_softmax(x, dim=-1)
+        log_probs = vocab_parallel_log_softmax(x_local)
+        labels = torch.tensor([3, 65500], dtype=torch.long)
+        ce = vocab_parallel_cross_entropy(labels, x_local)
+        torch.save({
+            'log_probs': log_probs,
+            'ce': ce,
+            'dense_log_probs': expected_dense[:, start:start + local_vocab],
+            'dense_ce': F.cross_entropy(x, labels),
+        }, f'{out_prefix}-{rank}.pt')
+    finally:
+        dist.destroy_process_group()
+
+
+def test_vocab_parallel_low_precision_normalization_matches_dense(tmp_path):
+    import torch.multiprocessing as mp
+
+    out_prefix = str(tmp_path / 'precision')
+    init_file = str(tmp_path / 'gloo')
+    mp.spawn(_vocab_parallel_precision_worker, args=(init_file, out_prefix), nprocs=2, join=True)
+    shards = [torch.load(f'{out_prefix}-{rank}.pt', weights_only=True) for rank in range(2)]
+    torch.manual_seed(2025)
+    vocab = 65536
+    x = torch.randn(2, vocab, dtype=torch.bfloat16)
+    ref_fp32 = torch.log_softmax(x.float(), dim=-1)
+    dense = torch.log_softmax(x, dim=-1)
+    actual = torch.cat([shards[0]['log_probs'], shards[1]['log_probs']], dim=-1)
+    actual_err = (actual.float() - ref_fp32).abs().max().item()
+    dense_err = (dense.float() - ref_fp32).abs().max().item()
+    assert actual_err <= dense_err + 1e-2, (actual_err, dense_err)
+    labels = torch.tensor([3, 65500], dtype=torch.long)
+    ref_ce = torch.nn.functional.cross_entropy(x.float(), labels)
+    dense_ce = shards[0]['dense_ce']
+    actual_ce = shards[0]['ce']
+    assert abs(actual_ce.float().item() - ref_ce.item()) <= abs(dense_ce.float().item() - ref_ce.item()) + 0.15
