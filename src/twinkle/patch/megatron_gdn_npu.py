@@ -1,6 +1,7 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 import inspect
+from importlib import metadata
 
 _ORIGINAL_CHUNK_GATED_DELTA_RULE = None
 
@@ -38,7 +39,19 @@ def chunk_gated_delta_rule(query,
         head_first=head_first)
 
 
-def patch_megatron_gdn():
+def _needs_torch_gdn():
+    """FLA's conv backward fails to compile on this stack; replacing only conv left nonfinite gradients."""
+    import torch
+
+    if not torch.npu.get_device_name().startswith('Ascend950DT'):
+        return False
+    try:
+        return metadata.version('fla-core') == '0.5.2' and metadata.version('triton-ascend') == '3.6.0'
+    except metadata.PackageNotFoundError:
+        return False
+
+
+def patch_megatron_gdn(*, native_gdn: bool = False):
     global _ORIGINAL_CHUNK_GATED_DELTA_RULE
     if _ORIGINAL_CHUNK_GATED_DELTA_RULE is not None:
         return
@@ -48,6 +61,13 @@ def patch_megatron_gdn():
     original = gdn_packed_seq._npu_chunk_gated_delta_rule
     if tuple(inspect.signature(original).parameters) != tuple(inspect.signature(chunk_gated_delta_rule).parameters):
         raise RuntimeError('Unsupported MegatronAdaptor GDN signature for the Twinkle NPU patch.')
+    if native_gdn or _needs_torch_gdn():
+        from twinkle.utils import get_logger
+        get_logger().info('Using MegatronAdaptor torch GDN kernels for mcore-bridge.')
+        from mcore_bridge.model.modules import gated_delta_net
+        gated_delta_net.causal_conv1d = gdn_packed_seq._npu_causal_conv1d
+        gated_delta_net.l2norm = gdn_packed_seq._npu_l2norm
+        gated_delta_net.chunk_gated_delta_rule = chunk_gated_delta_rule
     _ORIGINAL_CHUNK_GATED_DELTA_RULE = original
     # Refresh direct fallback imports as well as the optional FLA dummy export.
     target = 'megatron_adaptor.patches.megatron.gdn_packed_seq._npu_chunk_gated_delta_rule'

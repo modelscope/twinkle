@@ -22,6 +22,7 @@ from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger, seed_from_env
+from twinkle.utils.megatron_adaptor import finalize_megatron_npu_patches, initialize_megatron_adaptor
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from ..base import ModelLoaderProtocol
@@ -30,7 +31,6 @@ from ..tasks import get_task_spec_obj
 from .megatron import MegatronModel, MegatronOptimizerGroup
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
-from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 
 logger = get_logger()
 
@@ -114,6 +114,7 @@ class MultiLoraMegatronModel(MegatronModel):
         task_head_loader: Optional[tuple] = None,
         num_labels: Optional[int] = None,
         max_num_labels: int = 100,
+        megatron_adaptor_config: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         # Set before importing the backend or creating a CUDA context.
@@ -122,6 +123,7 @@ class MultiLoraMegatronModel(MegatronModel):
         else:
             os.environ.setdefault('CUDA_DEVICE_MAX_CONNECTIONS', '1')
         requires('megatron_core')
+        initialize_megatron_adaptor(megatron_adaptor_config)
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
             # Tenants share one frozen base tokenizer/embedding, so the vocab cannot be grown here;
@@ -157,7 +159,6 @@ class MultiLoraMegatronModel(MegatronModel):
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
-        ensure_mindspeed_adaptor_patched()
         requires('mcore_bridge')
         import mcore_bridge  # noqa: F401
         finalize_megatron_npu_patches()

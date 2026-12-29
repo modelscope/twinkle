@@ -363,8 +363,11 @@ class NPU(Platform):
 
     @staticmethod
     def configure_model_config(config) -> None:
-        from twinkle.model.megatron.utils import _mindspeed_runtime
-        _mindspeed_runtime.configure_mindspeed_runtime_args(config)
+        from twinkle.utils.megatron_adaptor import initialize_megatron_adaptor
+
+        if initialize_megatron_adaptor().provider == 'mindspeed':
+            from twinkle.model.megatron.utils import _mindspeed_runtime
+            _mindspeed_runtime.configure_mindspeed_runtime_args(config)
 
     @staticmethod
     def resolve_object_collective_group(device_mesh):

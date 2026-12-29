@@ -108,6 +108,11 @@ class MegatronStrategy:
         **kwargs,
     ):
         from megatron.core import mpu
+
+        # A Ray driver can pass the enum name without importing MCore before worker bootstrap.
+        if isinstance(kwargs.get('attention_backend'), str):
+            from megatron.core.transformer.enums import AttnBackend
+            kwargs['attention_backend'] = AttnBackend[kwargs['attention_backend']]
         self.device_mesh = device_mesh
         self.use_distributed_optimizer = use_distributed_optimizer
         self.mixed_precision = mixed_precision

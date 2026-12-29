@@ -6,7 +6,6 @@ Two phases stay separate: import-time patching via ``mindspeed.megatron_adaptor`
 """
 
 import argparse
-import importlib.util
 import json
 import torch
 from typing import Any, Dict
@@ -16,8 +15,6 @@ from twinkle.utils import get_logger
 
 logger = get_logger()
 
-_MINDSPEED_IMPORTED = False
-_MEGATRON_ADAPTOR_IMPORTED = False
 _LAST_RUNTIME_SIGNATURE = None
 
 
@@ -26,38 +23,10 @@ def _is_npu() -> bool:
 
 
 def ensure_mindspeed_adaptor_patched() -> None:
-    """Import the installed MegatronAdaptor or legacy MindSpeed stack before mcore/TE.
+    """Compatibility entry point for existing NPU launchers."""
+    from twinkle.utils.megatron_adaptor import initialize_megatron_adaptor
 
-    ``mcore_bridge.__init__`` pulls in megatron.core and TE symbols at import time; MindSpeed's
-    patch stack must land before that chain or TE symbols bind too early.
-    """
-    global _MINDSPEED_IMPORTED, _MEGATRON_ADAPTOR_IMPORTED
-    if not _is_npu() or _MINDSPEED_IMPORTED or _MEGATRON_ADAPTOR_IMPORTED:
-        return
-    if importlib.util.find_spec('megatron_adaptor') is not None:
-        import megatron_adaptor  # noqa: F401
-
-        from twinkle.patch.megatron_moe_npu import patch_megatron_moe
-        from twinkle.patch.megatron_norm_npu import patch_megatron_norm
-        from twinkle.patch.megatron_optimizer_npu import patch_megatron_optimizer
-
-        patch_megatron_optimizer()
-        patch_megatron_norm()
-        patch_megatron_moe()
-        _MEGATRON_ADAPTOR_IMPORTED = True
-        return
-    from twinkle.utils.import_utils import requires
-    requires('mindspeed')
-    import mindspeed.megatron_adaptor  # noqa: F401
-    _MINDSPEED_IMPORTED = True
-
-
-def finalize_megatron_npu_patches() -> None:
-    """Refresh packed GDN fallback aliases after the bridge has loaded its consumers."""
-    if _MEGATRON_ADAPTOR_IMPORTED:
-        from twinkle.patch.megatron_gdn_npu import patch_megatron_gdn
-
-        patch_megatron_gdn()
+    initialize_megatron_adaptor()
 
 
 def _jsonable(value: Any) -> Any:
@@ -206,9 +175,6 @@ def configure_mindspeed_runtime_args(config: Any) -> argparse.Namespace:
     if not _is_npu():
         return argparse.Namespace()
 
-    ensure_mindspeed_adaptor_patched()
-    if _MEGATRON_ADAPTOR_IMPORTED:
-        return argparse.Namespace()
     # MindSpeed's TE attention builds its compressed causal mask through this flag.
     config.use_flash_attn = True
 
