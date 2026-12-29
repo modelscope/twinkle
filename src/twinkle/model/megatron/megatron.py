@@ -211,6 +211,7 @@ def _resolve_megatron_fused_logps_target(unwrapped_model):
 
 def _fused_megatron_logps(hidden, labels, context, temperature, return_entropy):
     from megatron.core import mpu
+
     from twinkle.kernel.ops.fused_linear_selective_log_softmax import chunked_fused_linear_selective_log_softmax
     from twinkle.model.fused_log_probs import readable_param
     if labels is None:
@@ -1012,15 +1013,13 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 chunk.train()
 
         loss_require_logits = getattr(loss_instance, 'require_logits', False) or 'logits' in output_fields
-        loss_require_entropy = getattr(loss_instance, 'require_entropy', False) or 'entropies' in output_fields
         loss_require_logps = (
             getattr(loss_instance, 'require_logps', True) or bool({'logps', 'entropies'}.intersection(output_fields)))
         fused_requested = (
             self._fused_log_probs and task == 'causal_lm' and not feed_mtp
             and not getattr(loss_instance, 'fused_lm_head', False)
-            and not getattr(loss_instance, 'require_values', False) and loss_require_logps
-            and not loss_require_logits and not return_logits
-            and not {'logits', 'values'}.intersection(output_fields))
+            and not getattr(loss_instance, 'require_values', False) and loss_require_logps and not loss_require_logits
+            and not return_logits and not {'logits', 'values'}.intersection(output_fields))
         if fused_requested:
             ddp_config = getattr(self.strategy, 'ddp_config', None) or {}
             uses_fsdp = bool(getattr(self.strategy, 'uses_fsdp', None) and self.strategy.uses_fsdp(ddp_config))
@@ -1054,8 +1053,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     logits = None
                 else:
                     logits = unpacked_logits if unpacked_logits is not None else output_tensor
-                    if compute_loss and unpacked_logits is None and getattr(loss_instance,
-                                                                            'requires_full_vocab_logits', False):
+                    if compute_loss and unpacked_logits is None and getattr(loss_instance, 'requires_full_vocab_logits',
+                                                                            False):
                         logits = _gather_vocab_parallel(logits)
                 if getattr(loss_instance, 'require_values', False):
                     # The value task: per-token V(s_t) rides the logits channel internally, but its
@@ -1148,9 +1147,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             model_kwargs = _project_backbone_kwargs(unwrapped_model, model_kwargs)
             wrapper_overlap = bool(getattr(getattr(model, 'ddp_config', None), 'overlap_param_gather', False))
             if fused_requested and wrapper_overlap:
-                logger.warning_once(
-                    'fused_log_probs falls back to materialized logits under overlap_param_gather: the '
-                    'output-layer forward hook that gathers its parameters is bypassed')
+                logger.warning_once('fused_log_probs falls back to materialized logits under overlap_param_gather: the '
+                                    'output-layer forward hook that gathers its parameters is bypassed')
             fused_ctx = None
             if fused_requested and labels is not None and is_last_pp and not wrapper_overlap and not (
                     disable_lora and isinstance(unwrapped_model, PeftModel)):
@@ -1295,8 +1293,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     cu_seqlens_q = getattr(_packed, 'cu_seqlens_q', None) if _packed is not None else None
                     if _loss_require_logps:
                         if fused_ctx is not None:
-                            logps, entropies = _fused_megatron_logps(
-                                output_tensor, labels, fused_ctx, temperature, _loss_require_entropy)
+                            logps, entropies = _fused_megatron_logps(output_tensor, labels, fused_ctx, temperature,
+                                                                     _loss_require_entropy)
                         else:
                             logps, entropies = token_logps_from_logits(
                                 output_tensor, labels, temperature, return_entropy=_loss_require_entropy)

@@ -17,17 +17,16 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Optional
-
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch.autograd.function import once_differentiable
+from typing import Optional
 
 _DEFAULT_CHUNK_BYTES = 128 << 20
 
 
-def _resolve_chunk_rows(rows: int, local_vocab: int, chunk_rows: Optional[int]) -> int:
+def _resolve_chunk_rows(rows: int, local_vocab: int, chunk_rows: int | None) -> int:
     if chunk_rows is not None:
         if not isinstance(chunk_rows, int) or chunk_rows <= 0:
             raise ValueError(f'chunk_rows must be a positive integer, got {chunk_rows!r}')
@@ -43,7 +42,7 @@ def _resolve_chunk_rows(rows: int, local_vocab: int, chunk_rows: Optional[int]) 
     return min(rows_per_chunk, rows) if rows else rows_per_chunk
 
 
-def _tp_info(tp_group, local_vocab: int, vocab_size: Optional[int]):
+def _tp_info(tp_group, local_vocab: int, vocab_size: int | None):
     if tp_group is None or not (dist.is_available() and dist.is_initialized()):
         tp_size, tp_rank = 1, 0
     else:
@@ -66,8 +65,9 @@ class _ChunkedLinearLogps(torch.autograd.Function):
                 valid_cols, vocab_size):
         rows = hidden.shape[0]
         local_vocab = weight.shape[0]
-        tp_size = (dist.get_world_size(tp_group) if tp_group is not None
-                   and dist.is_available() and dist.is_initialized() else 1)
+        tp_size = (
+            dist.get_world_size(tp_group)
+            if tp_group is not None and dist.is_available() and dist.is_initialized() else 1)
         device = hidden.device
         logps = torch.empty(rows, dtype=torch.float32, device=device)
         log_norm = torch.empty(rows, dtype=torch.float32, device=device)
@@ -157,8 +157,8 @@ class _ChunkedLinearLogps(torch.autograd.Function):
         # Accumulate in the weight dtype to match the dense baseline's gradient buffer footprint;
         # measured bf16 relative error is set by chunk GEMM tiling (~0.4%) and is flat in chunk count.
         dw = torch.zeros_like(weight) if need_weight else None
-        db = torch.zeros(bias.shape, dtype=torch.float32, device=bias.device) if (
-            need_bias and bias is not None) else None
+        db = torch.zeros(
+            bias.shape, dtype=torch.float32, device=bias.device) if (need_bias and bias is not None) else None
         use_entropy_grad = return_entropy and grad_entropy is not None
 
         for start in range(0, rows, chunk_rows):
@@ -232,10 +232,10 @@ def chunked_fused_linear_selective_log_softmax(
     temperature: float = 1.0,
     return_entropy: bool = False,
     *,
-    bias: Optional[torch.Tensor] = None,
-    chunk_rows: Optional[int] = None,
+    bias: torch.Tensor | None = None,
+    chunk_rows: int | None = None,
     tp_group=None,
-    vocab_size: Optional[int] = None,
+    vocab_size: int | None = None,
 ):
     """Token-chunked fused linear projection + selective log-softmax / entropy.
 

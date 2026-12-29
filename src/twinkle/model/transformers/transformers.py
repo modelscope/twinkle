@@ -242,8 +242,8 @@ def _fused_logps_head(model):
     return head, None
 
 
-def _use_fused_logps(enabled, model, task, loss_instance, labels, return_logits, output_fields,
-                     enable_sampling_replay, loss_require_logps, loss_require_logits):
+def _use_fused_logps(enabled, model, task, loss_instance, labels, return_logits, output_fields, enable_sampling_replay,
+                     loss_require_logps, loss_require_logits):
     if not enabled or labels is None or getattr(loss_instance, 'fused_lm_head', False):
         return False
     if getattr(loss_instance, 'require_values', False):
@@ -256,8 +256,8 @@ def _use_fused_logps(enabled, model, task, loss_instance, labels, return_logits,
         return False
     head, reason = _fused_logps_head(model)
     if head is None:
-        logger.warning_once('fused_log_probs falls back to materialized logits for %s: %s', type(model).__name__,
-                            reason)
+        logger.warning_once('fused_log_probs falls back to materialized logits for %s: %s',
+                            type(model).__name__, reason)
         return False
     return True
 
@@ -1473,11 +1473,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Per-forward task patches probe attributes DDP-wrapped models do not forward -- resolve on
         # the unwrapped module; hooks registered there still fire through the wrapper's forward.
         unwrapped_model = self.strategy.unwrap_model(self.model)
-        loss_require_logits, loss_require_entropy, loss_require_logps = _derive_logps_flags(loss_instance,
-                                                                                           output_fields)
+        loss_require_logits, loss_require_entropy, loss_require_logps = _derive_logps_flags(
+            loss_instance, output_fields)
         use_fused_logps = _use_fused_logps(self._fused_log_probs, unwrapped_model, task, loss_instance, labels,
-                                           return_logits, output_fields, enable_sampling_replay,
-                                           loss_require_logps, loss_require_logits)
+                                           return_logits, output_fields, enable_sampling_replay, loss_require_logps,
+                                           loss_require_logits)
         # The per-group multimodal pre-forward hook fires on every group's forward; the context tells
         # it which group this call selected (otherwise it falls back to the default group's template).
         with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
@@ -1719,11 +1719,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             lora_ctx = (
                 unwrapped_model.disable_adapter()
                 if disable_lora and isinstance(unwrapped_model, PeftModel) else contextlib.nullcontext())
-            loss_require_logits, loss_require_entropy, loss_require_logps = _derive_logps_flags(loss_instance,
-                                                                                               output_fields)
+            loss_require_logits, loss_require_entropy, loss_require_logps = _derive_logps_flags(
+                loss_instance, output_fields)
             use_fused_logps = _use_fused_logps(self._fused_log_probs, unwrapped_model, task, loss_instance, labels,
-                                               return_logits, output_fields, enable_sampling_replay,
-                                               loss_require_logps, loss_require_logits)
+                                               return_logits, output_fields, enable_sampling_replay, loss_require_logps,
+                                               loss_require_logits)
             # unwrapped on purpose: task patches probe attributes DDP does not forward; the per-group
             # multimodal hook resolves its group from adapter_name just the same.
             with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \

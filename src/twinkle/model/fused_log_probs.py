@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import torch
 from dataclasses import dataclass
 from typing import Any, Optional
-
-import torch
 
 from twinkle.kernel.ops.fused_linear_selective_log_softmax import chunked_fused_linear_selective_log_softmax
 
 
 @contextlib.contextmanager
-def readable_param(param: Optional[torch.Tensor]):
+def readable_param(param: torch.Tensor | None):
     """Yield ``param`` fully readable under DTensor/ZeRO-3 sharding."""
     if param is None:
         yield None
@@ -38,9 +37,9 @@ def fused_log_probs_from_head(
     *,
     temperature: float = 1.0,
     return_entropy: bool = False,
-    chunk_rows: Optional[int] = None,
+    chunk_rows: int | None = None,
     tp_group=None,
-    vocab_size: Optional[int] = None,
+    vocab_size: int | None = None,
 ):
     """Compute per-token logps (and optionally entropy) from hidden states + an ``lm_head``-like module."""
     if labels is None:
@@ -73,7 +72,7 @@ class LMHeadContext:
     """Captures the output layer of one megatron micro-batch from the ``output_processor`` hook."""
 
     output_layer: Any = None
-    output_weight: Optional[torch.Tensor] = None
+    output_weight: torch.Tensor | None = None
 
     def weight(self):
         if self.output_weight is not None:
@@ -91,7 +90,7 @@ class LMHeadContext:
 def hidden_states_output_processor(*,
                                    hidden_states: torch.Tensor,
                                    output_layer: Any,
-                                   output_weight: Optional[torch.Tensor] = None,
+                                   output_weight: torch.Tensor | None = None,
                                    context: LMHeadContext,
                                    **kwargs) -> torch.Tensor:
     """mcore-bridge ``output_processor`` hook: return hidden states ``[b, s, h]`` instead of logits."""
