@@ -126,3 +126,127 @@ def export_cuda_ipc_rows(rows: List[Any]) -> List[CudaIpcRef]:
         _PUBLISHED_ROWS[row_key] = row
         refs.append(CudaIpcRef(reduce_tensor(row), _device_uuid(row.device), row_key=row_key, owner=owner))
     return refs
+
+
+def _transport_device(*values):
+    import torch
+
+    fallback = None
+    for value in values:
+        found = None
+        if isinstance(value, torch.Tensor):
+            if value.device.type != 'cpu':
+                return value.device
+            fallback = fallback or value.device
+        elif isinstance(value, dict):
+            found = _transport_device(*value.values())
+        elif isinstance(value, (list, tuple)):
+            found = _transport_device(*value)
+        if found is not None and found.type != 'cpu':
+            return found
+        fallback = fallback or found
+    return fallback
+
+
+def _collect_transport_refs(value, refs):
+    if isinstance(value, CudaIpcRef):
+        refs.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_transport_refs(item, refs)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_transport_refs(item, refs)
+    return refs
+
+
+def _materialize_transport_value(value, *, device=None, dtype=None, move_tensors: bool = True):
+    import numpy as np
+    import torch
+
+    if isinstance(value, CudaIpcRef):
+        tensor = value.rebuild()
+        if device is not None and tensor.device != device:
+            tensor = tensor.to(device)
+        if dtype is not None and tensor.dtype != dtype:
+            tensor = tensor.to(dtype=dtype)
+        return tensor
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind not in 'biufc':
+            return value
+        try:
+            tensor = torch.from_numpy(value)
+        except (TypeError, ValueError):
+            return value
+        if move_tensors and device is not None and tensor.device != device:
+            if device.type != 'cpu' and tensor.device.type == 'cpu':
+                staged = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+                staged.copy_(tensor)
+                tensor = staged
+            tensor = tensor.to(device)
+        if dtype is not None and tensor.dtype != dtype:
+            tensor = tensor.to(dtype=dtype)
+        return tensor
+    if isinstance(value, torch.Tensor):
+        if not move_tensors:
+            return value
+        if device is not None and value.device != device:
+            if value.device.type == 'cpu' and device.type != 'cpu' and not value.requires_grad:
+                staged = torch.empty(value.shape, dtype=value.dtype, pin_memory=True)
+                staged.copy_(value)
+                value = staged
+            value = value.to(device)
+        if dtype is not None and value.dtype != dtype:
+            value = value.to(dtype=dtype)
+        return value
+    if isinstance(value, list):
+        return [
+            _materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)
+            for item in value
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)
+            for item in value)
+    if isinstance(value, dict):
+        return {
+            key: _materialize_transport_value(item, device=device, dtype=dtype, move_tensors=move_tensors)
+            for key, item in value.items()
+        }
+    return value
+
+
+def materialize_transport_value(value, *, device=None, dtype=None, move_tensors: bool = True):
+    """Turn an encoded response-row transport payload into ordinary tensors.
+
+    CUDA IPC refs are mapped onto the target device and released after materialization, even when
+    materialization fails partway. Only numeric numpy arrays are converted; other values are left
+    untouched.
+    """
+    refs = _collect_transport_refs(value, [])
+    try:
+        return _materialize_transport_value(value, device=device, dtype=dtype, move_tensors=move_tensors)
+    finally:
+        release_cuda_ipc_refs(refs)
+
+
+def materialize_transport_kwargs(kwargs, *contexts):
+    """Materialize response-row transport payloads in loss kwargs before loss dispatch.
+
+    This handles only transport encodings (CUDA IPC row refs and CPU numpy rows); unrelated
+    kwargs are returned as-is. All IPC rows of the batch are released in one batch after
+    materialization, including when an exception interrupts it.
+    """
+    if not kwargs:
+        return kwargs
+    refs = []
+    for value in kwargs.values():
+        _collect_transport_refs(value, refs)
+    device = _transport_device(*contexts)
+    try:
+        return {
+            key: _materialize_transport_value(value, device=device, move_tensors=False)
+            for key, value in kwargs.items()
+        }
+    finally:
+        release_cuda_ipc_refs(refs)

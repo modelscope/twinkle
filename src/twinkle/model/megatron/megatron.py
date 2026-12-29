@@ -50,6 +50,7 @@ from twinkle.template import Template
 from twinkle.template.utils import construct_template
 from twinkle.utils import (construct_class, get_logger, pad_and_stack_tensors, seed_from_env, selective_log_softmax,
                            token_logps_from_logits)
+from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import WriteLease, is_remote_url, to_local
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import unwrap_tokenizer
@@ -955,7 +956,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 zero = torch.zeros((), device=Platform.get_local_device(), dtype=torch.float32)
                 result = {'loss': zero, 'num_tokens': zero.clone()}
             else:
-                current_kwargs = loss_instance.prepare_kwargs(inputs, outputs, current_kwargs)
+                current_kwargs = materialize_transport_kwargs(current_kwargs, outputs, inputs)
                 result = loss_instance(inputs, outputs, **current_kwargs)
             # The value task's readout rides 'values' (see above); report it on the logits
             # channel so callers keep one key for "the model's per-position scores".

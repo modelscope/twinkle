@@ -59,6 +59,7 @@ from twinkle.utils import (construct_class, get_logger, prepare_replayed_selecti
                            replayed_selective_log_softmax, selective_log_softmax, torch_util)
 from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
+from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import (_full_param_shape, convert_weight_keys, ensure_input_embedding_vocab,
@@ -1888,7 +1889,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         inputs = status.inputs
         outputs = status.outputs
         assert inputs is not None and outputs is not None, 'Cannot calculate loss of empty inputs and outputs'
-        kwargs = loss_instance.prepare_kwargs(inputs, outputs, kwargs)
+        kwargs = materialize_transport_kwargs(kwargs, outputs, inputs)
         result = loss_instance(inputs, outputs, **kwargs)
         main_loss = result['loss']
         raw_counts = result['num_tokens']

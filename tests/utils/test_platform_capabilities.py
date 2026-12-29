@@ -281,6 +281,53 @@ def test_cuda_ipc_rebuild_and_batch_release(monkeypatch):
     assert released == [['row-0', 'row-1']]
 
 
+def test_materialize_transport_kwargs_converts_rows_and_keeps_metadata(monkeypatch):
+    import numpy as np
+    import torch
+
+    from twinkle.utils.ipc import CudaIpcRef, materialize_transport_kwargs
+
+    monkeypatch.setattr(CudaIpcRef, 'rebuild', lambda self: torch.ones(2, 3))
+    meta = np.array(['a', 'b'])
+    kwargs = {
+        'teacher_logits': [np.arange(6, dtype=np.float16).reshape(2, 3), CudaIpcRef((None, ()), 'cpu')],
+        'topk': 2,
+        'meta': meta,
+    }
+    prepared = materialize_transport_kwargs(kwargs, {'logits': torch.zeros(1, 2, 3)}, [])
+    assert [type(row) for row in prepared['teacher_logits']] == [torch.Tensor, torch.Tensor]
+    assert prepared['teacher_logits'][0].dtype == torch.float16
+    assert prepared['teacher_logits'][1].shape == (2, 3)
+    assert prepared['topk'] == 2
+    assert prepared['meta'] is meta
+
+
+def test_materialize_transport_kwargs_releases_refs_on_failure(monkeypatch):
+    import torch
+
+    from twinkle.utils.ipc import CudaIpcRef, materialize_transport_kwargs
+
+    released = []
+
+    class _Owner:
+        release_ipc_rows = SimpleNamespace(remote=released.append)
+
+    def fail(self):
+        raise RuntimeError('rebuild failed')
+
+    monkeypatch.setattr(CudaIpcRef, 'rebuild', fail)
+    owner = _Owner()
+    kwargs = {
+        'teacher_logits': [
+            CudaIpcRef((None, ()), 'cpu', row_key='row-0', owner=owner),
+            CudaIpcRef((None, ()), 'cpu', row_key='row-1', owner=owner),
+        ]
+    }
+    with pytest.raises(RuntimeError, match='rebuild failed'):
+        materialize_transport_kwargs(kwargs, {'logits': torch.zeros(1, 2, 3)}, [])
+    assert released == [['row-0', 'row-1']]
+
+
 def test_hccl_socket_env_scope_restores_an_existing_layout(monkeypatch):
     monkeypatch.setenv('HCCL_IF_BASE_PORT', '11111')
     layout = dict(zip(HCCL_SOCKET_ENV_KEYS, ('22222', '42000-42511', '52000-52511'), strict=True))
