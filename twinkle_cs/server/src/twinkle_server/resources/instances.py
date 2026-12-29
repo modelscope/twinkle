@@ -88,6 +88,14 @@ class InstanceLifecycle:
         """Distinguish explicit backend failure from a transient control-plane timeout."""
         try:
             result = await probe()
+        except TimeoutError:
+            # B-009: the identity probe is a queued Serve call that lands behind scoring/generation
+            # on a busy replica, so a control-plane timeout means "alive but busy", not "unreachable".
+            # Reset the unreachable clock and report transient; only confirmed backend failures (actor
+            # died / explicit unhealthy) accumulate toward retirement. Counting every busy timeout as
+            # unreachable retired a continuously scoring RM as orphaned_replica after 30s.
+            self.unreachable_since.pop(identity, None)
+            return None
         except Exception:
             since = self.unreachable_since.setdefault(identity, self.clock())
             return False if self.clock() - since >= unreachable_timeout else None
