@@ -2242,6 +2242,30 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         logger.info(f'Saved mcore optimizer state at iteration {iteration} '
                     f'to {checkpoint_dir}')
 
+    @staticmethod
+    def _restore_opt_param_scheduler(scheduler, state):
+        """Resume under the NEW schedule horizon, as the torch-side ScheduleShapeGuardMixin does."""
+        # Megatron defaults to use_checkpoint_opt_param_scheduler=True, so a finished cosine restores
+        # its old decay horizon and pins every resumed step to min_lr. Rewrite the shape entries to the
+        # live plan rather than dropping them: load_state_dict reads these keys unconditionally, and its
+        # closing step(increment=num_steps) then re-applies lr at the restored point under that plan.
+        shape_aliases = {
+            'lr_decay_steps': ('end_iter', 'decay_steps', 'lr_decay_steps'),
+            'lr_warmup_steps': ('warmup_iter', 'warmup_steps', 'lr_warmup_steps'),
+            'wd_incr_steps': ('wd_incr_steps', ),
+        }
+        sd = dict(state)
+        for attr, aliases in shape_aliases.items():
+            live = getattr(scheduler, attr)
+            for key in aliases:
+                if key not in sd:
+                    continue
+                if sd[key] != live:
+                    logger.warning(f'Resume: checkpoint {key}={sd[key]} is discarded in favour of the new plan '
+                                   f'{attr}={live}; the schedule horizon follows the current max_steps.')
+                sd[key] = live
+        scheduler.load_state_dict(sd)
+
     def _load_mcore_optimizer(
         self,
         checkpoint_dir: str,
@@ -2324,7 +2348,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             with torch.no_grad():
                 optimizer.load_state_dict(state_dict['optimizer'])
             if (opt_param_scheduler is not None and 'opt_param_scheduler' in state_dict):
-                opt_param_scheduler.load_state_dict(state_dict['opt_param_scheduler'], )
+                self._restore_opt_param_scheduler(opt_param_scheduler, state_dict['opt_param_scheduler'])
 
         if not no_load_rng and 'rng_state' in state_dict:
             rng = state_dict['rng_state']
