@@ -85,3 +85,17 @@ def test_missing_explicit_provider(npu, monkeypatch):
     with pytest.raises(ImportError, match='Missing megatron_adaptor'):
         runtime.initialize_megatron_adaptor({'provider': 'ma'})
     npu.assert_not_called()
+
+
+def test_multilora_rejects_tokens_before_bootstrap(monkeypatch):
+    from inspect import unwrap
+    from twinkle.model.megatron import multi_lora_megatron as model
+
+    monkeypatch.setattr(runtime, '_active', None)
+    monkeypatch.setattr(runtime, '_failed', False)
+    monkeypatch.setattr(model, 'requires', lambda _: None)
+    monkeypatch.setenv('CUDA_DEVICE_MAX_CONNECTIONS', '1')
+    with pytest.raises(ValueError, match='new_special_tokens'):
+        unwrap(model.MultiLoraMegatronModel.__init__)(
+            object(), 'unused', new_special_tokens=['extra'], megatron_adaptor_config={'provider': 'none'})
+    assert runtime._active is None

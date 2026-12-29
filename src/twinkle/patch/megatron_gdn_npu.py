@@ -1,42 +1,41 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
 import inspect
+from functools import wraps
 from importlib import metadata
 
 _ORIGINAL_CHUNK_GATED_DELTA_RULE = None
 
 
-def chunk_gated_delta_rule(query,
-                           key,
-                           value,
-                           g,
-                           beta,
-                           scale=None,
-                           chunk_size=64,
-                           initial_state=None,
-                           output_final_state=False,
-                           use_qk_l2norm_in_kernel=False,
-                           cu_seqlens=None,
-                           head_first=False):
-    if cu_seqlens is not None and use_qk_l2norm_in_kernel:
-        # Match FLA's additive epsilon, including near-zero vectors.
-        query_fp32, key_fp32 = query.float(), key.float()
-        query = (query_fp32 * (query_fp32.square().sum(-1, keepdim=True) + 1e-6).rsqrt()).to(query.dtype)
-        key = (key_fp32 * (key_fp32.square().sum(-1, keepdim=True) + 1e-6).rsqrt()).to(key.dtype)
-        use_qk_l2norm_in_kernel = False
-    return _ORIGINAL_CHUNK_GATED_DELTA_RULE(
-        query,
-        key,
-        value,
-        g,
-        beta,
-        scale=scale,
-        chunk_size=chunk_size,
-        initial_state=initial_state,
-        output_final_state=output_final_state,
-        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-        cu_seqlens=cu_seqlens,
-        head_first=head_first)
+def _fla_l2norm(x, eps=1e-6, output_dtype=None):
+    """FLA adds epsilon to the squared norm, even for near-zero vectors."""
+    fp32 = x.float()
+    return (fp32 * (fp32.square().sum(-1, keepdim=True) + eps).rsqrt()).to(output_dtype or x.dtype)
+
+
+def _wrap_delta_rule(original):
+    signature = inspect.signature(original)
+    names = tuple(signature.parameters)
+    # MA core_r0.18 uses query/key/value. Newer MA follows FLA and accepts q/k/v.
+    if (names[:3] not in (('query', 'key', 'value'), ('q', 'k', 'v')) or names[3:5] != ('g', 'beta')
+            or not {'use_qk_l2norm_in_kernel', 'cu_seqlens'}.issubset(names)):
+        raise RuntimeError(f'Unsupported MegatronAdaptor GDN signature {signature} for the Twinkle NPU patch.')
+    flag = 'use_qk_l2norm_in_kernel'
+    flag_index = names.index(flag)
+
+    @wraps(original)
+    def chunk_gated_delta_rule(*args, **kwargs):
+        # The bridge normally normalizes before this call. Avoid binding on that hot path.
+        if len(args) <= flag_index and not kwargs.get(flag):
+            return original(*args, **kwargs)
+        bound = signature.bind(*args, **kwargs)
+        if bound.arguments[flag]:
+            for name in names[:2]:
+                bound.arguments[name] = _fla_l2norm(bound.arguments[name])
+            bound.arguments[flag] = False
+        return original(*bound.args, **bound.kwargs)
+
+    return chunk_gated_delta_rule
 
 
 def _needs_torch_gdn():
@@ -59,14 +58,15 @@ def patch_megatron_gdn(*, native_gdn: bool = False):
     from megatron_adaptor.patches.patch_manager import PatchesManager
 
     original = gdn_packed_seq._npu_chunk_gated_delta_rule
-    if tuple(inspect.signature(original).parameters) != tuple(inspect.signature(chunk_gated_delta_rule).parameters):
-        raise RuntimeError('Unsupported MegatronAdaptor GDN signature for the Twinkle NPU patch.')
-    if native_gdn or _needs_torch_gdn():
+    chunk_gated_delta_rule = _wrap_delta_rule(original)
+    # Without FLA, MA also installs its own normalization under the FLA import path.
+    norm = PatchesManager.patches_info.get('fla.modules.l2norm.l2norm')
+    if native_gdn or _needs_torch_gdn() or (norm is not None and norm.patch_func is gdn_packed_seq._npu_l2norm):
         from twinkle.utils import get_logger
         get_logger().info('Using MegatronAdaptor torch GDN kernels for mcore-bridge.')
         from mcore_bridge.model.modules import gated_delta_net
         gated_delta_net.causal_conv1d = gdn_packed_seq._npu_causal_conv1d
-        gated_delta_net.l2norm = gdn_packed_seq._npu_l2norm
+        gated_delta_net.l2norm = _fla_l2norm
         gated_delta_net.chunk_gated_delta_rule = chunk_gated_delta_rule
     _ORIGINAL_CHUNK_GATED_DELTA_RULE = original
     # Refresh direct fallback imports as well as the optional FLA dummy export.

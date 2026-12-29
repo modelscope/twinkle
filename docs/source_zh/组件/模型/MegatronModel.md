@@ -43,7 +43,7 @@ class MegatronModel:
 - vit_gradient_checkpointing / vit_gradient_checkpointing_kwargs: 单独控制视觉塔的激活重计算，`None` 不改动
 - new_special_tokens: 新增特殊 token，构造时扩展词表
 - bridge_backend: HF 权重与 mcore 之间的转换后端，`'mcore-bridge'`（默认）或 `'megatron-bridge'`，也可以直接传后端实例；名称未注册时报错
-- megatron_adaptor_config: 进程级适配配置。`provider` 可选 `auto`（默认）、`none`、`ma`、`mindspeed`。NPU 自动模式优先使用独立 MegatronAdaptor，缺失时回退到 MindSpeed。请分开安装两者。`none` 跳过自动补丁。使用 MA 时可设置 `gdn_backend="torch"` 选择原生 GDN 回退（卷积、归一化和 Delta Rule）。应在导入 MCore 前初始化，同一进程使用同一配置。 在 Ascend 950DT 搭配 fla-core 0.5.2 和 triton-ascend 3.6.0 时，自动模式会为 mcore-bridge 的 GDN 选择 MA 的 PyTorch 实现。
+- megatron_adaptor_config: 进程级适配配置。`provider` 可选 `auto`（默认）、`none`、`ma`、`mindspeed`。NPU 自动模式优先使用独立 MegatronAdaptor，缺失时回退到 MindSpeed。请分开安装两者。`none` 跳过自动补丁。使用 MA 时可设置 `gdn_backend="torch"` 选择原生 GDN 回退（卷积、归一化和 Delta Rule）。应在导入 MCore 前初始化，同一进程使用同一配置。在 Ascend 950DT 搭配 fla-core 0.5.2 和 triton-ascend 3.6.0 时，自动模式会为 mcore-bridge 的 GDN 选择 MA 的 PyTorch 实现。 请按 MCore 版本选择配套的 MA。torch 回退兼容 MA core_r0.18.0（query/key/value）和 FLA 风格（q/k/v）两种接口，Q/K 归一化与 FLA 一样在平方和上加 epsilon。
 - align_grad_reduce: 默认 `True`，梯度归约按 bucket 对齐并与计算重叠；`False` 时清掉 `grad_sync_func`，退回不对齐的归约
 - nccl_comm_warmup: 默认 `False`；开启后对每个 NCCL 通信组做一次 dummy all-reduce，使首个真实 step 不承担建连开销
 - attn_impl: 注意力实现，`None` 用 Megatron 默认

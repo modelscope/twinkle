@@ -117,6 +117,11 @@ class MultiLoraMegatronModel(MegatronModel):
         megatron_adaptor_config: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
+        new_special_tokens = kwargs.pop('new_special_tokens', None)
+        if new_special_tokens:
+            # Tenants share one frozen base tokenizer/embedding, so the vocab cannot be grown here;
+            # pre-grow the tokenizer or use the single-tenant MegatronModel.
+            raise ValueError('new_special_tokens is not supported on the multi-LoRA model.')
         # Set before importing the backend or creating a CUDA context.
         if MegatronStrategy.uses_fsdp(ddp_config):
             os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '32'
@@ -124,11 +129,6 @@ class MultiLoraMegatronModel(MegatronModel):
             os.environ.setdefault('CUDA_DEVICE_MAX_CONNECTIONS', '1')
         requires('megatron_core')
         initialize_megatron_adaptor(megatron_adaptor_config)
-        new_special_tokens = kwargs.pop('new_special_tokens', None)
-        if new_special_tokens:
-            # Tenants share one frozen base tokenizer/embedding, so the vocab cannot be grown here;
-            # pre-grow the tokenizer or use the single-tenant MegatronModel.
-            raise ValueError('new_special_tokens is not supported on the multi-LoRA model.')
         nn.Module.__init__(self)
         from twinkle.patch.megatron_peft import MegatronPeft
 
