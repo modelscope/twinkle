@@ -237,6 +237,10 @@ def _fused_logps_head(model):
         return None, 'lm_head has no weight'
     if hasattr(head, 'base_layer') or any('lora' in name.lower() for name, _ in head.named_parameters()):
         return None, 'LoRA-wrapped lm_head'
+    if getattr(head, 'quant_state', None) is not None or getattr(weight, 'quant_state', None) is not None:
+        return None, 'quantized lm_head'
+    if weight.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return None, f'unsupported lm_head weight dtype {weight.dtype}'
     if hasattr(weight, 'ds_id') and getattr(weight, 'requires_grad', False):
         return None, 'trainable ZeRO-3 lm_head'
     return head, None

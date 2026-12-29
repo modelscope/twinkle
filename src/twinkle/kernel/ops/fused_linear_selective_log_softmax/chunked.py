@@ -12,6 +12,12 @@ gradients accumulate in fp32 before casting, while weight/bias gradients accumul
 weight/bias dtype (matching the dense path's gradient buffer dtype). Under bf16/fp16, token
 chunking changes the GEMM tiling of the weight gradient, so a multi-chunk call may differ from a
 single dense GEMM by O(dtype epsilon) (~0.4% relative for bf16), independent of the chunk count.
+
+This path is mathematically equivalent to, but not bitwise identical with, the materialized
+``selective_log_softmax`` reference: entropy normalizes with ``max + log(sum(exp(z - max)))``
+while the reference uses ``torch.logsumexp`` / ``torch.softmax``, so fp32 entropy differs by
+about one ulp. Parity tests compare with dtype tolerances; regression legs that require
+bit-identical outputs must keep ``fused_log_probs`` disabled.
 """
 from __future__ import annotations
 
