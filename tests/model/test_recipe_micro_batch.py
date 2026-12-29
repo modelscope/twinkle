@@ -268,3 +268,35 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
         torch.testing.assert_close(internal.weight.grad, baseline.weight.grad)
         expected_reported = sum(losses) if task == 'causal_lm_sum' else expected
         assert result["loss"] == pytest.approx(expected_reported.item())
+
+
+def test_tensor_dict_merges_vocab_parallel_rows():
+    from twinkle.infra.collectors import tensor_dict
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    rows0 = [torch.ones(2, 4), torch.ones(1, 4)]
+    rows1 = [torch.zeros(2, 4), torch.zeros(1, 4)]
+    outputs = [
+        {
+            'logits': rows0,
+            'field_frames': {'logits': 'response'},
+            '_vocab_parallel_logits': {'field': 'logits', 'tp_rank': 0, 'tp_size': 2, 'dp_rank': 0},
+        },
+        {
+            'logits': rows1,
+            'field_frames': {'logits': 'response'},
+            '_vocab_parallel_logits': {'field': 'logits', 'tp_rank': 1, 'tp_size': 2, 'dp_rank': 0},
+        },
+    ]
+    mesh = SimpleNamespace(
+        world_size=2,
+        get_collect_ranks=lambda: [0],
+        get_data_rank_from_global_rank=lambda rank: 0,
+    )
+    result = tensor_dict(outputs, mesh)
+    assert '_vocab_parallel_logits' not in result
+    assert len(result['logits']) == 2
+    assert all(isinstance(row, VocabParallelRow) and row.tp_size == 2 for row in result['logits'])
+    assert torch.equal(result['logits'][0].local(0), rows0[0])
+    assert torch.equal(result['logits'][0].local(1), rows1[0])
+    assert torch.equal(result['logits'][1].local(1), rows1[1])

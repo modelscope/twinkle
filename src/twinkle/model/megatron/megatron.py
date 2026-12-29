@@ -54,6 +54,7 @@ from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import WriteLease, is_remote_url, to_local
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import unwrap_tokenizer
+from twinkle.utils.vocab_parallel import vocab_parallel_context
 from .moe.router_replay import RouterReplay
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
@@ -578,8 +579,20 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
             kwargs['output_fields'] = tuple(output_fields)
         stash_fields = tuple(kwargs.pop('_stash_fields', ()) or ())
-        if kwargs.pop('_keep_logits_on_device', None):
-            logger.warning_once('MegatronModel does not support CUDA IPC logits transport; using host transport.')
+        keep_logits_on_device = bool(kwargs.pop('_keep_logits_on_device', False))
+        if keep_logits_on_device:
+            from twinkle.utils.ipc import cuda_ipc_supported
+
+            cp_size = getattr(self.device_mesh, 'cp_world_size', 1) or 1
+            if not cuda_ipc_supported():
+                logger.warning_once('MegatronModel CUDA IPC logits transport is unavailable on this platform; '
+                                    'using host transport.')
+                keep_logits_on_device = False
+            elif cp_size > 1:
+                logger.warning_once('MegatronModel CUDA IPC logits transport requires CP=1; using host transport.')
+                keep_logits_on_device = False
+        if keep_logits_on_device:
+            kwargs['_keep_logits_on_device'] = True
         response_rows = self._capture_response_rows(inputs)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
@@ -601,15 +614,31 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         try:
             result = self.forward_backward(
                 inputs=inputs, micro_batch_size=micro_batch_size, forward_only=True, **kwargs)
-            if stash_fields:
+            remaining_stash = stash_fields
+            if keep_logits_on_device and result.get('logits'):
+                logits_rows = result['logits']
+                if all(isinstance(row, torch.Tensor) and row.device.type == 'cuda' for row in logits_rows):
+                    from twinkle.utils.ipc import export_cuda_ipc_rows
+
+                    result['logits'] = export_cuda_ipc_rows(logits_rows)
+                    remaining_stash = tuple(field for field in stash_fields if field != 'logits')
+                else:
+                    logger.warning_once('MegatronModel logits were not kept on CUDA; using host transport.')
+            if remaining_stash:
                 from twinkle.infra.dispatch import _stash_channels
-                result = _stash_channels(result, stash_fields)
+                result = _stash_channels(result, remaining_stash)
             return result
         finally:
             for module in changed:
                 module.training = True
 
-    def _project_response_output(self, model_output, inputs, response_rows, optimizer_config):
+    def _project_response_output(self,
+                                 model_output,
+                                 inputs,
+                                 response_rows,
+                                 optimizer_config,
+                                 *,
+                                 keep_logits_on_device=False):
         """Flatten the megatron micro-batch layout to rows, then run the shared projection.
 
         ``inputs`` is the unpacked micro-batch dict list; per micro-batch labels/completion_mask
@@ -635,12 +664,29 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             channel = projected.get(key)
             if isinstance(channel, list):
                 projected[key] = [row for tensor in channel for row in tensor]
-        return self.project_response_frame(
+        projected = self.project_response_frame(
             projected,
             labels=labels_rows,
             completion_mask=completion_mask,
             rows=response_rows,
-            tokenizer=optimizer_config.template)
+            tokenizer=optimizer_config.template,
+            keep_logits_on_device=keep_logits_on_device)
+        if keep_logits_on_device and projected.get('logits') is not None:
+            _, tp_rank, tp_size = vocab_parallel_context()
+            if tp_size > 1:
+                try:
+                    from megatron.core import parallel_state as mpu
+
+                    dp_rank = int(mpu.get_data_parallel_rank())
+                except (ImportError, AttributeError, AssertionError, OSError):
+                    dp_rank = 0
+                projected['_vocab_parallel_logits'] = {
+                    'field': 'logits',
+                    'tp_rank': tp_rank,
+                    'tp_size': tp_size,
+                    'dp_rank': dp_rank,
+                }
+        return projected
 
     def _build_micro_batch_plan(self, inputs, config, processor, mpu):
         """Plan token-budget micro-batches, agreeing on the count across model DP ranks.
@@ -763,6 +809,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         output_frame = kwargs.pop('output_frame', 'sequence')
         output_fields = frozenset(kwargs.pop('output_fields', None) or ())
         response_rows = kwargs.pop('_response_rows', None)
+        keep_logits_on_device = bool(kwargs.pop('_keep_logits_on_device', False))
+        if keep_logits_on_device and getattr(self.device_mesh, 'cp_world_size', 1) > 1:
+            keep_logits_on_device = False
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=not forward_only)
         # Per-call opt-in to skip the configured loss and return logps only (empty-loss probe);
         # megatron's calculate_loss is a raise, so eval_loss depends on forward_only computing it here.
@@ -872,6 +921,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         )
         # Get parallelism settings for sequence padding and splitting
         cp_size = self.device_mesh.cp_world_size
+        _, tp_rank, tp_size = vocab_parallel_context()
         # MoE routing replay orchestration of this call (a null object when disabled or mode-less);
         # the per-microbatch dance lives in forward_step_func (pre_mb / post_mb).
         rr = RouterReplay(
@@ -931,6 +981,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             mb_idx = _mb_counter[0]
             _mb_counter[0] += 1
             current_kwargs = loss_extra_kwargs_per_mb[mb_idx % len(loss_extra_kwargs_per_mb)]
+            vocab_parallel_loss = False
             decision_outputs = inputs.pop('decision_outputs', None)
             if decision_outputs is not None:
                 # The decision readout replaced the whole output: per-question logits plus the
@@ -941,8 +992,11 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 outputs = ModelOutput(embeddings=embeddings)
             else:
                 logits = unpacked_logits if unpacked_logits is not None else output_tensor
+                vocab_parallel_loss = (
+                    compute_loss and unpacked_logits is None and cp_size == 1 and tp_size > 1
+                    and getattr(loss_instance, 'accepts_vocab_parallel_logits', False))
                 if compute_loss and unpacked_logits is None and getattr(loss_instance, 'requires_full_vocab_logits',
-                                                                        False):
+                                                                        False) and not vocab_parallel_loss:
                     logits = _gather_vocab_parallel(logits)
                 if getattr(loss_instance, 'require_values', False):
                     # The value task: per-token V(s_t) rides the logits channel internally, but its
@@ -957,6 +1011,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 zero = torch.zeros((), device=Platform.get_local_device(), dtype=torch.float32)
                 result = {'loss': zero, 'num_tokens': zero.clone()}
             else:
+                if vocab_parallel_loss:
+                    current_kwargs = {**current_kwargs, '_vocab_parallel_logits': True}
                 current_kwargs = materialize_transport_kwargs(current_kwargs, outputs, inputs)
                 result = loss_instance(inputs, outputs, **current_kwargs)
             # The value task's readout rides 'values' (see above); report it on the logits
@@ -1190,8 +1246,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         _outputs['logits'] = unpacked_logits
                     elif getattr(_loss_instance, 'require_logits', False) or 'logits' in output_fields:
                         # Logit readers (score centering, SDAR) need the full sequence, like logps above.
-                        _outputs['logits'] = _gather_vocab_parallel(
-                            processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q))
+                        logits_tensor = processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q)
+                        _outputs['logits'] = logits_tensor if keep_logits_on_device else _gather_vocab_parallel(
+                            logits_tensor)
                     # Token-level losses that accept packed layout skip the per-sequence split;
                     # public outputs and losses that index sequences still need unpacked tensors.
                     keep_packed = (not forward_only and not return_outputs and not return_logits and not output_fields
@@ -1387,7 +1444,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 optimizer_config.eval_status.forward_kwargs = kwargs
                 if output_frame == 'response':
                     # The public return copy only; eval_status.outputs keeps the full-length tensors.
-                    model_output = self._project_response_output(model_output, inputs, response_rows, optimizer_config)
+                    model_output = self._project_response_output(
+                        model_output,
+                        inputs,
+                        response_rows,
+                        optimizer_config,
+                        keep_logits_on_device=keep_logits_on_device)
                 # Under PP > 1 only the last stage produces the payload channels and only its return is
                 # collected; the other stages' empty outputs have no reader.
                 if output_fields and mpu.is_pipeline_last_stage():

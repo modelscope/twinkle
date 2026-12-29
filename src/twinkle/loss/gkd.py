@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Optional
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
 from twinkle.utils.ipc import materialize_transport_value
+from twinkle.utils.vocab_parallel import (VocabParallelRow, vocab_parallel_context, vocab_parallel_cross_entropy,
+                                          vocab_parallel_gather_logits, vocab_parallel_log_softmax, vocab_parallel_topk)
 
 if TYPE_CHECKING:
     import torch
@@ -21,10 +23,14 @@ def _get_chunked_jsd_func():
     import torch
     import torch.nn.functional as F
 
-    def _chunk_jsd_sum(s_chunk, t_chunk, beta, beta_t, log_beta, log_1_minus_beta):
+    def _chunk_jsd_sum(s_chunk, t_chunk, beta, beta_t, log_beta, log_1_minus_beta, vocab_parallel=False):
         """One chunk of the beta-JSD, summed. Identical ops in forward and backward recompute."""
-        s_log_probs = F.log_softmax(s_chunk, dim=-1)
-        t_log_probs = F.log_softmax(t_chunk, dim=-1)
+        if vocab_parallel:
+            s_log_probs = vocab_parallel_log_softmax(s_chunk)
+            t_log_probs = vocab_parallel_log_softmax(t_chunk)
+        else:
+            s_log_probs = F.log_softmax(s_chunk, dim=-1)
+            t_log_probs = F.log_softmax(t_chunk, dim=-1)
         if beta == 0:
             # Forward KL: KL(T || S)
             jsd_chunk = F.kl_div(s_log_probs, t_log_probs, reduction='none', log_target=True)
@@ -52,7 +58,7 @@ def _get_chunked_jsd_func():
         """
 
         @staticmethod
-        def forward(ctx, student_logits, teacher_logits, chunk_size, beta, num_valid):
+        def forward(ctx, student_logits, teacher_logits, chunk_size, beta, num_valid, vocab_parallel):
             if torch.is_tensor(num_valid):
                 ctx.save_for_backward(student_logits, teacher_logits, num_valid)
                 ctx.num_valid = None
@@ -61,6 +67,7 @@ def _get_chunked_jsd_func():
                 ctx.num_valid = num_valid
             ctx.chunk_size = chunk_size
             ctx.beta = beta
+            ctx.vocab_parallel = vocab_parallel
 
             n = student_logits.shape[0]
             if beta not in (0, 1):
@@ -74,10 +81,18 @@ def _get_chunked_jsd_func():
             for start in range(0, n, chunk_size):
                 end = min(start + chunk_size, n)
                 total_loss = total_loss + _chunk_jsd_sum(student_logits[start:end], teacher_logits[start:end], beta,
-                                                         beta_t, log_beta, log_1_minus_beta)
+                                                         beta_t, log_beta, log_1_minus_beta, vocab_parallel)
             # Divide by the ORIGINAL num_valid object: tensor/tensor division casts the divisor to
             # the logits dtype while tensor/scalar keeps it exact; switching forms shifts bf16 by 1 ulp.
-            return total_loss / num_valid
+            loss = total_loss / num_valid
+            if vocab_parallel:
+                group, _, size = vocab_parallel_context()
+                if size > 1:
+                    import torch.distributed as dist
+
+                    loss = loss.detach().clone()
+                    dist.all_reduce(loss, op=dist.ReduceOp.SUM, group=group)
+            return loss
 
         @staticmethod
         def backward(ctx, grad_output):
@@ -86,6 +101,7 @@ def _get_chunked_jsd_func():
             num_valid = saved[2] if len(saved) > 2 else ctx.num_valid
             chunk_size = ctx.chunk_size
             beta = ctx.beta
+            vocab_parallel = ctx.vocab_parallel
 
             n = student_logits.shape[0]
             # Same scalar the single-graph backward propagated through the final division.
@@ -93,7 +109,7 @@ def _get_chunked_jsd_func():
             need_s = student_logits.requires_grad
             need_t = teacher_logits.requires_grad
             if not (need_s or need_t):
-                return None, None, None, None, None
+                return None, None, None, None, None, None
             grad_student = torch.empty_like(student_logits) if need_s else None
             grad_teacher = torch.empty_like(teacher_logits) if need_t else None
 
@@ -116,7 +132,8 @@ def _get_chunked_jsd_func():
                     t_chunk = t_chunk.detach().requires_grad_(True)
                     inputs.append(t_chunk)
                 with torch.enable_grad():
-                    loss_chunk = _chunk_jsd_sum(s_chunk, t_chunk, beta, beta_t, log_beta, log_1_minus_beta)
+                    loss_chunk = _chunk_jsd_sum(s_chunk, t_chunk, beta, beta_t, log_beta, log_1_minus_beta,
+                                                vocab_parallel)
                 grads = torch.autograd.grad(loss_chunk, inputs, grad_outputs=scale, retain_graph=False)
                 gi = 0
                 if need_s:
@@ -125,8 +142,8 @@ def _get_chunked_jsd_func():
                 if need_t:
                     grad_teacher[start:end] = grads[gi]
 
-            # student_logits, teacher_logits, chunk_size, beta, num_valid
-            return grad_student, grad_teacher, None, None, None
+            # student_logits, teacher_logits, chunk_size, beta, num_valid, vocab_parallel
+            return grad_student, grad_teacher, None, None, None, None
 
     _CHUNKED_JSD_FUNC = _ChunkedJSDFunc
     return _CHUNKED_JSD_FUNC
@@ -189,6 +206,7 @@ class GKDLoss(Loss):
 
     require_logits = True
     requires_full_vocab_logits = True
+    accepts_vocab_parallel_logits = True
 
     def __init__(
         self,
@@ -242,6 +260,7 @@ class GKDLoss(Loss):
         """
         assert teacher_logits is not None or (teacher_topk_logprobs is not None and teacher_topk_indices is not None), (
             'Either logits or both topk_logprobs and topk_indices must be provided.')
+        vocab_parallel = bool(kwargs.pop('_vocab_parallel_logits', False))
 
         labels = inputs['labels']
         student_logits = outputs['logits']
@@ -268,18 +287,22 @@ class GKDLoss(Loss):
             topk=topk,
             teacher_topk_logprobs=teacher_topk_logprobs,
             teacher_topk_indices=teacher_topk_indices,
+            vocab_parallel=vocab_parallel,
         )
         if apply_sft_loss and self.sft_alpha > 0:
-            loss = loss + self.sft_alpha * self._supervised_ce(inputs['labels'], outputs['logits'])
+            loss = loss + self.sft_alpha * self._supervised_ce(
+                inputs['labels'], outputs['logits'], vocab_parallel=vocab_parallel)
         return LossOutput(loss=loss, num_tokens=0)
 
-    def _supervised_ce(self, labels, logits):
+    def _supervised_ce(self, labels, logits, vocab_parallel=False):
         """Mean cross-entropy on the labelled rows, the auxiliary SFT term scaled by ``sft_alpha``."""
         import torch.nn.functional as F
 
         # Align the seq dimension the same way the JSD path does: some MLLMs return extra prefix logits.
         if logits.shape[1] != labels.shape[1]:
             logits = logits[:, -labels.shape[1]:]
+        if vocab_parallel:
+            return vocab_parallel_cross_entropy(labels, logits, ignore_index=self.ignore_index)
         return F.cross_entropy(
             logits.reshape(-1, logits.shape[-1]), labels.reshape(-1), ignore_index=self.ignore_index, reduction='mean')
 
@@ -296,6 +319,7 @@ class GKDLoss(Loss):
         topk: Optional[int] = None,
         teacher_topk_logprobs=None,
         teacher_topk_indices=None,
+        vocab_parallel: bool = False,
     ):
         """Core chunked JSD loss computation.
 
@@ -335,7 +359,11 @@ class GKDLoss(Loss):
                 topk=topk,
                 teacher_topk_logprobs=teacher_topk_logprobs,
                 teacher_topk_indices=teacher_topk_indices,
+                vocab_parallel=vocab_parallel,
             )
+
+        _, tp_rank, tp_size = vocab_parallel_context()
+        use_vp = bool(vocab_parallel and tp_size > 1)
 
         # ── Top-k reduction ──────────────────────────────────────────────────
         # Top-k mode: gather/topk first to get small [*, k] tensors, then scale in-place
@@ -344,16 +372,31 @@ class GKDLoss(Loss):
             # Gather student logits at teacher's top-k indices, then scale in-place.
             teacher_topk_indices = teacher_topk_indices.to(student_logits.device)
             teacher_topk_logprobs = teacher_topk_logprobs.to(student_logits.device)
-            student_logits = torch.gather(student_logits, dim=-1, index=teacher_topk_indices)
+            if use_vp:
+                student_logits = vocab_parallel_gather_logits(student_logits, teacher_topk_indices)
+            else:
+                student_logits = torch.gather(student_logits, dim=-1, index=teacher_topk_indices)
             student_logits.div_(temperature)
             teacher_logits = teacher_topk_logprobs / temperature
             temperature = 1.0
         elif topk is not None and teacher_logits is not None:
             # Local teacher: select top-k from teacher, gather corresponding student logits
             teacher_logits = teacher_logits.to(student_logits.device)
-            teacher_logits, topk_idx = torch.topk(teacher_logits, k=topk, dim=-1)
+            if use_vp:
+                local_vocab = student_logits.shape[-1]
+                if teacher_logits.shape[-1] == local_vocab:
+                    teacher_logits, topk_idx = vocab_parallel_topk(teacher_logits, k=topk)
+                elif teacher_logits.shape[-1] == local_vocab * tp_size:
+                    teacher_logits, topk_idx = torch.topk(teacher_logits, k=topk, dim=-1)
+                else:
+                    raise ValueError(
+                        f'vocab-parallel teacher width {teacher_logits.shape[-1]} matches neither local vocab '
+                        f'{local_vocab} nor the full vocab {local_vocab * tp_size}.')
+                student_logits = vocab_parallel_gather_logits(student_logits, topk_idx)
+            else:
+                teacher_logits, topk_idx = torch.topk(teacher_logits, k=topk, dim=-1)
+                student_logits = torch.gather(student_logits, dim=-1, index=topk_idx)
             teacher_logits.div_(temperature)
-            student_logits = torch.gather(student_logits, dim=-1, index=topk_idx)
             student_logits.div_(temperature)
             temperature = 1.0
 
@@ -362,7 +405,17 @@ class GKDLoss(Loss):
 
         # ── Mask valid (response) tokens ──────────────────────────────────────
         if teacher_topk_logprobs is None and topk is None:
-            student_logits, teacher_logits = _align_vocab(student_logits, teacher_logits)
+            if use_vp:
+                local_vocab = student_logits.shape[-1]
+                if teacher_logits.shape[-1] == local_vocab * tp_size:
+                    start = tp_rank * local_vocab
+                    teacher_logits = teacher_logits[..., start:start + local_vocab]
+                elif teacher_logits.shape[-1] != local_vocab:
+                    raise ValueError(
+                        f'vocab-parallel teacher width {teacher_logits.shape[-1]} matches neither local vocab '
+                        f'{local_vocab} nor the full vocab {local_vocab * tp_size}.')
+            else:
+                student_logits, teacher_logits = _align_vocab(student_logits, teacher_logits)
         if labels is not None:
             mask = labels != ignore_index
             student_logits = student_logits[mask]  # [num_valid, vocab/topk]
@@ -384,8 +437,9 @@ class GKDLoss(Loss):
 
         # Per-chunk backward (see _ChunkedJSDFunc): a plain loop would retain every chunk's
         # [chunk, V] intermediates until backward and OOM on long on-policy rounds.
+        full_vocab_vp = use_vp and teacher_topk_logprobs is None and topk is None
         func = _get_chunked_jsd_func()
-        return func.apply(student_logits, teacher_logits, chunk_size, beta, num_valid)
+        return func.apply(student_logits, teacher_logits, chunk_size, beta, num_valid, full_vocab_vp)
 
     @staticmethod
     def _response_generalized_jsd_loss(
@@ -401,12 +455,17 @@ class GKDLoss(Loss):
         topk: Optional[int] = None,
         teacher_topk_logprobs=None,
         teacher_topk_indices=None,
+        vocab_parallel: bool = False,
     ):
         """JSD over response-framed teacher rows, including privileged prompts of different lengths."""
         import torch
 
         if labels is None:
             raise ValueError('response-framed teacher logits require labels.')
+        _, tp_rank, tp_size = vocab_parallel_context()
+        has_wrapped = isinstance(teacher_logits,
+                                 (list, tuple)) and any(isinstance(row, VocabParallelRow) for row in teacher_logits)
+        use_vp = bool((vocab_parallel or has_wrapped) and tp_size > 1)
         mask = labels != ignore_index
         if completion_mask is not None:
             mask &= completion_mask != 0
@@ -417,10 +476,12 @@ class GKDLoss(Loss):
         # Row numbers of the response tokens: the top-k paths gather [N, K] straight from the [batch, seq,
         # vocab] logits when safe, so the masked [N, vocab] rows need not stay saved for gather's backward.
         row_ids = None
-        if _can_index_topk_rows(student_logits, labels):
+        if not use_vp and _can_index_topk_rows(student_logits, labels):
             row_ids = torch.arange(labels.numel(), device=student_logits.device).view_as(labels)[mask]
 
         def _gather(indices):
+            if use_vp:
+                return vocab_parallel_gather_logits(student_logits[mask], indices)
             if row_ids is not None:
                 return _gather_topk_rows(student_logits, row_ids, indices)
             return torch.gather(student_logits[mask], dim=-1, index=indices)
@@ -429,7 +490,18 @@ class GKDLoss(Loss):
             if len(values) != labels.shape[0]:
                 raise ValueError(f'{name} carries {len(values)} rows for {labels.shape[0]} samples.')
             target_dtype = dtype or student_logits.dtype
-            values = materialize_transport_value(values, device=student_logits.device, dtype=target_dtype)
+            selected = []
+            for row in values:
+                if isinstance(row, VocabParallelRow):
+                    if tp_size <= 1:
+                        selected.append(row.local(0))
+                    else:
+                        if row.tp_size != tp_size:
+                            raise ValueError(f'vocab-parallel row has {row.tp_size} shards, expected {tp_size}.')
+                        selected.append(row.local(tp_rank))
+                else:
+                    selected.append(row)
+            values = materialize_transport_value(selected, device=student_logits.device, dtype=target_dtype)
             rows = []
             for row in values:
                 row = row if isinstance(row, torch.Tensor) else torch.as_tensor(row)
@@ -455,10 +527,30 @@ class GKDLoss(Loss):
             if teacher.shape[0] != num_valid:
                 raise ValueError('teacher logits rows do not cover exactly the student response tokens.')
             if topk is not None:
-                teacher, indices = torch.topk(teacher, k=topk, dim=-1)
+                if use_vp and teacher.shape[-1] == student_logits.shape[-1]:
+                    teacher, indices = vocab_parallel_topk(teacher, k=topk)
+                elif use_vp and teacher.shape[-1] == student_logits.shape[-1] * tp_size:
+                    teacher, indices = torch.topk(teacher, k=topk, dim=-1)
+                elif use_vp:
+                    raise ValueError(
+                        f'vocab-parallel teacher width {teacher.shape[-1]} matches neither local vocab '
+                        f'{student_logits.shape[-1]} nor the full vocab {student_logits.shape[-1] * tp_size}.')
+                else:
+                    teacher, indices = torch.topk(teacher, k=topk, dim=-1)
                 student = _gather(indices)
             else:
-                student, teacher = _align_vocab(student_logits[mask], teacher)
+                if use_vp:
+                    local_vocab = student_logits.shape[-1]
+                    if teacher.shape[-1] == local_vocab * tp_size:
+                        start = tp_rank * local_vocab
+                        teacher = teacher[..., start:start + local_vocab]
+                    elif teacher.shape[-1] != local_vocab:
+                        raise ValueError(
+                            f'vocab-parallel teacher width {teacher.shape[-1]} matches neither local vocab '
+                            f'{local_vocab} nor the full vocab {local_vocab * tp_size}.')
+                    student = student_logits[mask]
+                else:
+                    student, teacher = _align_vocab(student_logits[mask], teacher)
             student.div_(temperature)
             teacher.div_(temperature)
             temperature = 1.0
@@ -467,5 +559,6 @@ class GKDLoss(Loss):
                              f'teacher={teacher.shape[-1]}.')
         student.div_(temperature)
         teacher.div_(temperature)
+        full_vocab_vp = use_vp and teacher_topk_logprobs is None and topk is None
         func = _get_chunked_jsd_func()
-        return func.apply(student, teacher, chunk_size, beta, num_valid)
+        return func.apply(student, teacher, chunk_size, beta, num_valid, full_vocab_vp)

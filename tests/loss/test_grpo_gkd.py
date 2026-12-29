@@ -377,3 +377,118 @@ class TestGRPOValidateInputs:
         assert torch.isfinite(result['loss'])
         result['loss'].backward()
         assert torch.isfinite(outputs['logps'].grad).all()
+
+
+def _vocab_parallel_gkd_data():
+    torch.manual_seed(1234)
+    batch, seq, vocab = 2, 4, 16
+    student = torch.randn(batch, seq, vocab)
+    teacher = torch.randn(batch, seq, vocab)
+    labels = torch.tensor([[0, 1, 2, -100], [3, 4, -100, -100]])
+    return student, teacher, labels
+
+
+def _vocab_parallel_gkd_cases():
+    return [
+        {'kind': 'full_wrapped', 'beta': 0.0, 'apply_sft': False},
+        {'kind': 'full_wrapped', 'beta': 0.5, 'apply_sft': False},
+        {'kind': 'full_wrapped', 'beta': 1.0, 'apply_sft': False},
+        {'kind': 'full_wrapped', 'beta': 0.5, 'apply_sft': True},
+        {'kind': 'topk', 'beta': 0.5, 'apply_sft': False, 'topk': 4},
+        {'kind': 'full_fallback', 'beta': 0.5, 'apply_sft': False},
+        {'kind': 'full_tensor', 'beta': 0.5, 'apply_sft': False},
+    ]
+
+
+def _vocab_parallel_gkd_worker(rank, init_file, out_prefix):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import torch.distributed as dist
+
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2)
+    try:
+        if 'megatron.core' not in sys.modules:
+            megatron = ModuleType('megatron')
+            core = ModuleType('megatron.core')
+            megatron.core = core
+            sys.modules['megatron'] = megatron
+            sys.modules['megatron.core'] = core
+        else:
+            import megatron.core as core
+        fake_mpu = SimpleNamespace(
+            get_tensor_model_parallel_world_size=lambda: 2,
+            get_tensor_model_parallel_rank=lambda: rank,
+            get_tensor_model_parallel_group=lambda: None,
+        )
+        core.parallel_state = fake_mpu
+        sys.modules['megatron.core.parallel_state'] = fake_mpu
+
+        student_full, teacher_full, labels = _vocab_parallel_gkd_data()
+        local_vocab = student_full.shape[-1] // 2
+        start = rank * local_vocab
+        teacher_rows_full = [teacher_full[0, :3], teacher_full[1, :2]]
+        teacher_rows = [
+            VocabParallelRow([row[..., :local_vocab], row[..., local_vocab:]])
+            for row in teacher_rows_full
+        ]
+        cases = _vocab_parallel_gkd_cases()
+        results = []
+        for case in cases:
+            kind, beta, apply_sft = case['kind'], case['beta'], case['apply_sft']
+            student_local = student_full[..., start:start + local_vocab].clone().requires_grad_(True)
+            loss_fn = GKDLoss(beta=beta, temperature=1.2, chunk_size=2, sft_alpha=0.25)
+            if kind == 'full_tensor':
+                teacher_arg = teacher_full
+            elif kind == 'full_fallback':
+                teacher_arg = teacher_rows_full
+            else:
+                teacher_arg = teacher_rows
+            loss = loss_fn(
+                {'labels': labels},
+                {'logits': student_local},
+                teacher_logits=teacher_arg,
+                topk=case.get('topk'),
+                apply_sft_loss=apply_sft,
+                _vocab_parallel_logits=True)['loss']
+            loss.backward()
+            results.append((loss.detach().clone(), student_local.grad.detach().clone()))
+        torch.save(results, f'{out_prefix}-{rank}.pt')
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gkd_vocab_parallel_matches_full_reference(tmp_path):
+    import torch.multiprocessing as mp
+
+    student_full, teacher_full, labels = _vocab_parallel_gkd_data()
+    teacher_rows_full = [teacher_full[0, :3], teacher_full[1, :2]]
+    cases = _vocab_parallel_gkd_cases()
+    expected = []
+    for case in cases:
+        student_ref = student_full.clone().requires_grad_(True)
+        loss_fn = GKDLoss(beta=case['beta'], temperature=1.2, chunk_size=2, sft_alpha=0.25)
+        teacher_arg = teacher_full if case['kind'] == 'full_tensor' else teacher_rows_full
+        loss = loss_fn(
+            {'labels': labels},
+            {'logits': student_ref},
+            teacher_logits=teacher_arg,
+            topk=case.get('topk'),
+            apply_sft_loss=case['apply_sft'])['loss']
+        loss.backward()
+        expected.append((loss.detach().clone(), student_ref.grad.detach().clone()))
+
+    out_prefix = str(tmp_path / 'shards')
+    init_file = str(tmp_path / 'gloo')
+    mp.spawn(_vocab_parallel_gkd_worker, args=(init_file, out_prefix), nprocs=2, join=True)
+    shards = [torch.load(f'{out_prefix}-{rank}.pt', weights_only=True) for rank in range(2)]
+    local_vocab = student_full.shape[-1] // 2
+    for case_idx, (expected_loss, expected_grad) in enumerate(expected):
+        for rank in range(2):
+            actual_loss, actual_grad = shards[rank][case_idx]
+            torch.testing.assert_close(actual_loss, expected_loss, atol=1e-5, rtol=1e-4)
+            start = rank * local_vocab
+            torch.testing.assert_close(
+                actual_grad, expected_grad[..., start:start + local_vocab], atol=1e-5, rtol=1e-4)
