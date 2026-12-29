@@ -1,6 +1,9 @@
 import asyncio
 from unittest.mock import MagicMock
 
+import pytest
+import torch
+
 from twinkle.sampler.vllm_sampler.vllm_engine import VLLMEngine
 
 
@@ -63,3 +66,16 @@ def test_unload_lora_removes_a_just_completed_load():
         assert engine._lora_load_tasks == {}
 
     asyncio.run(run())
+
+
+def test_only_gate_up_identifies_packed_expert_lora():
+    from twinkle.sampler.vllm_sampler.moe_lora_layout import has_packed_expert_lora
+
+    def adapter(*projections):
+        return {f'mlp.experts.0.{proj}.lora_{factor}.weight': torch.ones(2, 2)
+                for proj in projections for factor in ('A', 'B')}
+
+    assert not has_packed_expert_lora(adapter('gate_proj', 'up_proj', 'down_proj'))
+    assert has_packed_expert_lora(adapter('gate_up_proj', 'down_proj'))
+    with pytest.raises(ValueError, match='down_proj'):
+        has_packed_expert_lora(adapter('down_proj'))
