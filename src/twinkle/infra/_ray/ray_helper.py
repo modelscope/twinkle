@@ -887,18 +887,18 @@ class RayHelper:
         """
         import ray
         with RayHelper._actor_lifecycle_lock:
-            workers = None
-            try:
-                workers = RayHelper._create_workers(*args, **kwargs)
-                ray.get([worker._twinkle_ready.remote() for worker in workers], timeout=creation_timeout)
-                return workers
-            except BaseException:
-                if workers:
-                    try:
-                        RayHelper.release_workers(list(workers))
-                    except BaseException:
-                        get_logger().exception('Worker-construction rollback is incomplete.')
-                raise
+            workers = RayHelper._create_workers(*args, **kwargs)
+        # Waiting under the lifecycle lock blocks unrelated worker creation and teardown.
+        try:
+            ray.get([worker._twinkle_ready.remote() for worker in workers], timeout=creation_timeout)
+            return workers
+        except BaseException:
+            if workers:
+                try:
+                    RayHelper.release_workers(list(workers))
+                except BaseException:
+                    get_logger().exception('Worker-construction rollback is incomplete.')
+            raise
 
     @staticmethod
     def _create_workers(worker_cls: Type[T],

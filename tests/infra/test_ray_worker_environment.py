@@ -1,4 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from unittest.mock import Mock
 
 import pytest
@@ -6,6 +8,18 @@ import pytest
 pytest.importorskip('ray')
 
 from twinkle.infra._ray.ray_helper import RayHelper
+
+
+def test_create_workers_waits_concurrently(monkeypatch):
+    import ray
+
+    barrier = Barrier(2, timeout=5)
+    workers = [Mock(), Mock()]
+    monkeypatch.setattr(RayHelper, '_create_workers', lambda worker: [worker])
+    monkeypatch.setattr(ray, 'get', lambda refs, timeout: barrier.wait())
+    monkeypatch.setattr(RayHelper, 'release_workers', Mock())
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert list(pool.map(RayHelper.create_workers, workers)) == [[worker] for worker in workers]
 
 
 @pytest.mark.parametrize('device_type,omp_threads,expected_threads', [

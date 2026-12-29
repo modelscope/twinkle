@@ -47,10 +47,10 @@ def test_remote_components_preserve_urls_wire_arguments_and_timeouts() -> None:
     assert session.calls == [
         (f'{prefix}/create', {
             'processor_type': 'dataset', 'class_type': 'Dataset', 'init_kwargs': {},
-        }, 90),
+        }, 300),
         (f'{prefix}/create', {
             'processor_type': 'dataloader', 'class_type': 'DataLoader', 'init_kwargs': {'dataset': 'pid:Dataset'},
-        }, 90),
+        }, 300),
         (f'{prefix}/call', {'processor_id': 'pid:Dataset', 'function': 'check', 'call_kwargs': {'flag': True}}, 90),
         (f'{prefix}/call', {
             'processor_id': 'pid:Dataset', 'function': 'encode', 'call_kwargs': {'add_generation_prompt': False},

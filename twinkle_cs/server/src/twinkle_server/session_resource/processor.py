@@ -35,9 +35,8 @@ class ProcessorManagerMixin(SessionResourceMixin):
             resource_max_lifetime=None,  # No max lifetime for processors
         )
         self._per_token_processor_limit = per_token_processor_limit
-        # The countdown runs every 10 seconds. A 30-second lease tolerates two
-        # missed renewals while still bounding stale reservations after a crash.
-        self._processor_quota_lease_seconds = 30.0
+        # Slow worker teardown can delay the renewal loop beyond its normal 10-second interval.
+        self._processor_quota_lease_seconds = 300.0
 
     async def _on_resource_liveness_confirmed(self, resource_id: str) -> bool:
         """Renew this processor's shared quota lease after a healthy probe."""
@@ -45,19 +44,17 @@ class ProcessorManagerMixin(SessionResourceMixin):
         if info is None:
             return False
         try:
-            renewed = await self.state.renew_processor_quota(
-                info['token'],
-                resource_id,
-                lease_seconds=self._processor_quota_lease_seconds,
-            )
+            for _ in range(2):
+                if await self.state.renew_processor_quota(
+                        info['token'], resource_id, lease_seconds=self._processor_quota_lease_seconds):
+                    return True
         except Exception as exc:
             # Keep the local processor during a transient backend outage; once recovered, a
             # lost/expired reservation returns False and the countdown loop removes it.
             logger.warning('[ProcessorManager] Failed to renew quota lease for %s: %r', resource_id, exc)
             return True
-        if not renewed:
-            logger.warning('[ProcessorManager] Quota lease for %s was lost; expiring local processor', resource_id)
-        return renewed
+        logger.warning('[ProcessorManager] Quota lease for %s was lost; expiring local processor', resource_id)
+        return False
 
     async def _on_resource_expired(self, resource_id: str) -> None:
         """Base-class expiry hook; forwards to the supported extension point
