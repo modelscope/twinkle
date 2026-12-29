@@ -380,12 +380,17 @@ def _messages_with_token_ids(messages: List[dict], response_ids: List[int], enco
     return result
 
 
-def has_privileged_context(traj: Trajectory) -> bool:
-    """Whether this row carries a privileged prompt or image override."""
+def _privileged_context(traj: Trajectory):
     teacher_prompt = ground_truth(traj, 'teacher_prompt') or traj.get('teacher_prompt')
     teacher_images = ground_truth(traj, 'teacher_images')
     if teacher_images is None:
         teacher_images = traj.get('teacher_images')
+    return teacher_prompt, teacher_images
+
+
+def has_privileged_context(traj: Trajectory) -> bool:
+    """Whether this row carries a privileged prompt or image override."""
+    teacher_prompt, teacher_images = _privileged_context(traj)
     return bool(teacher_prompt) or teacher_images is not None
 
 
@@ -410,10 +415,7 @@ class PrivilegedView:
                  **kwargs) -> List[Dict[str, Any]]:
         features = []
         for traj in trajs:
-            teacher_prompt = ground_truth(traj, 'teacher_prompt') or traj.get('teacher_prompt')
-            teacher_images = ground_truth(traj, 'teacher_images')
-            if teacher_images is None:
-                teacher_images = traj.get('teacher_images')
+            teacher_prompt, teacher_images = _privileged_context(traj)
             if not teacher_prompt and teacher_images is None:
                 if require_teacher_prompt:
                     raise ValueError('OPSD requires a per-sample `teacher_prompt` carrying the privileged '
