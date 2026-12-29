@@ -149,6 +149,12 @@ def _project_backbone_kwargs(unwrapped_model, model_kwargs):
     return model_kwargs
 
 
+def _has_lora_or_override(module):
+    return (getattr(module, 'base_layer', None) is not None or getattr(module, 'original_module', None) is not None
+            or hasattr(module, 'lora_A') or 'forward' in vars(module)
+            or any('lora' in name.lower() for name, _ in module.named_parameters()))
+
+
 def _resolve_megatron_fused_logps_target(unwrapped_model):
     """Return ``(target, reason)`` where ``target`` is the eligible GPT/Hybrid chunk or None."""
     from peft import PeftModel
@@ -193,14 +199,17 @@ def _resolve_megatron_fused_logps_target(unwrapped_model):
         return None, 'defer_embedding_wgrad_compute enabled'
     if getattr(cfg, 'fp8', None) or getattr(cfg, 'fp4', None):
         return None, 'low-precision output layer'
+    if getattr(cfg, 'use_mup', False):
+        return None, 'MuP output scaling'
     output_layer = getattr(target, 'output_layer', None)
     if output_layer is None:
         return None, 'output_layer missing'
-    if (getattr(output_layer, 'base_layer', None) is not None
-            or getattr(output_layer, 'original_module', None) is not None or hasattr(output_layer, 'lora_A')
-            or 'forward' in vars(output_layer) or any('lora' in name.lower()
-                                                      for name, _ in output_layer.named_parameters())):
+    if _has_lora_or_override(output_layer):
         return None, 'LoRA or overridden output_layer'
+    if getattr(target, 'share_embeddings_and_output_weights', False):
+        embedding = getattr(target, 'embedding', None)
+        if embedding is not None and _has_lora_or_override(embedding):
+            return None, 'LoRA on tied embedding'
     weight = getattr(output_layer, 'weight', None)
     if weight is None and not getattr(target, 'share_embeddings_and_output_weights', False):
         return None, 'output_layer.weight missing'
@@ -1165,6 +1174,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     from twinkle.model.fused_log_probs import LMHeadContext, hidden_states_output_processor
                     fused_ctx = LMHeadContext()
                     model_kwargs = dict(model_kwargs)
+                    # GPTModel derives MTP targets from a loss_mask-only pass; drop it on fused
+                    # non-MTP forwards so a stray field cannot trigger MTP and bypass the hook.
+                    model_kwargs.pop('loss_mask', None)
                     if isinstance(resolved_target, BridgeHybridModel) and getattr(resolved_target.config,
                                                                                   'mtp_num_layers', 0):
                         # Upstream HybridModel defaults compute_mtp_loss=True even when twinkle does not feed

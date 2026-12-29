@@ -1,4 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -8,10 +9,21 @@ from twinkle.model.megatron.megatron import _resolve_megatron_fused_logps_target
 
 pytest.importorskip('mcore_bridge')
 
-from peft import PeftModel  # noqa: E402
+from peft import LoraConfig, PeftModel, get_peft_model  # noqa: E402
 from mcore_bridge.model.gpt_model import GPTModel as BridgeGPTModel  # noqa: E402
 from mcore_bridge.model.hybrid_model import HybridModel as BridgeHybridModel  # noqa: E402
 from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel  # noqa: E402
+
+
+def _mcore_supports_output_processor():
+    return ('output_processor' in inspect.signature(BridgeGPTModel.forward).parameters
+            and 'output_processor' in inspect.signature(BridgeHybridModel.forward).parameters
+            and hasattr(BridgeHybridModel, 'supports_output_processor'))
+
+
+pytestmark = pytest.mark.skipif(
+    not _mcore_supports_output_processor(),
+    reason='requires mcore-bridge output_processor hook (modelscope/mcore-bridge#310)')
 
 
 def _make_chunk(cls):
@@ -23,7 +35,9 @@ def _make_chunk(cls):
         sequence_parallel=False,
         defer_embedding_wgrad_compute=False,
         fp8=None,
-        fp4=None)
+        fp4=None,
+        use_mup=False,
+        mup_output_mult=1.0)
     model.post_process = True
     model.share_embeddings_and_output_weights = False
     model.output_layer = torch.nn.Linear(8, 16, bias=False)
@@ -104,3 +118,78 @@ def test_resolver_rejects_hybrid_without_output_processor_support():
     resolved, reason = _resolve_megatron_fused_logps_target(hybrid)
     assert resolved is None
     assert reason == 'HybridModel output_processor requires megatron-core >= 0.21'
+
+
+def test_resolver_rejects_mup_output_scaling():
+    target = _make_chunk(BridgeHybridModel)
+    target.config.use_mup = True
+    resolved, reason = _resolve_megatron_fused_logps_target(target)
+    assert resolved is None
+    assert reason == 'MuP output scaling'
+
+
+def test_resolver_checks_lora_on_tied_embedding():
+    class _Embedding(torch.nn.Module):
+
+        def __init__(self, with_lora):
+            super().__init__()
+            self.word_embeddings = torch.nn.Linear(8, 16, bias=False)
+            if with_lora:
+                self.word_embeddings.lora_A = torch.nn.Parameter(torch.zeros(1, 8))
+
+    target = _make_chunk(BridgeGPTModel)
+    target.share_embeddings_and_output_weights = True
+    target.embedding = _Embedding(with_lora=True)
+    resolved, reason = _resolve_megatron_fused_logps_target(target)
+    assert resolved is None
+    assert reason == 'LoRA on tied embedding'
+
+    target.embedding = _Embedding(with_lora=False)
+    resolved, reason = _resolve_megatron_fused_logps_target(target)
+    assert resolved is target
+    assert reason is None
+
+    target.share_embeddings_and_output_weights = False
+    target.embedding = _Embedding(with_lora=True)
+    resolved, reason = _resolve_megatron_fused_logps_target(target)
+    assert resolved is target
+    assert reason is None
+
+
+def test_real_peft_model_forwards_hook_and_supports_disable_adapter():
+
+    class _TinyGPT(BridgeGPTModel):
+
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+            self.linear = torch.nn.Linear(4, 4)
+            self.config = SimpleNamespace(
+                task_type='causal_lm',
+                mtp_num_layers=0,
+                sequence_parallel=False,
+                defer_embedding_wgrad_compute=False,
+                fp8=None,
+                fp4=None,
+                use_mup=False,
+                mup_output_mult=1.0)
+            self.post_process = True
+            self.share_embeddings_and_output_weights = False
+            self.output_layer = torch.nn.Linear(8, 16, bias=False)
+            self.calls = []
+
+        def forward(self, x=None, output_processor=None, output_processor_context=None, **kwargs):
+            self.calls.append((output_processor, output_processor_context, kwargs))
+            return x
+
+    base = _TinyGPT()
+    wrapper = get_peft_model(base, LoraConfig(r=2, target_modules=['linear']))
+    resolved, reason = _resolve_megatron_fused_logps_target(wrapper)
+    assert resolved is base
+    assert reason is None
+
+    hook, context = object(), object()
+    wrapper(torch.ones(1, 4), output_processor=hook, output_processor_context=context, foo=1)
+    assert base.calls[-1] == (hook, context, {'foo': 1})
+    with wrapper.disable_adapter():
+        wrapper(torch.ones(1, 4), output_processor=hook)
+    assert base.calls[-1][0] is hook
