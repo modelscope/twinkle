@@ -690,3 +690,37 @@ def test_decision_head_rides_adapter_modules_to_save_subtree():
     assert set(lifted) == {'weight', 'bias', 'verbalizer_ids'}
     for rel, value in lifted.items():
         torch.testing.assert_close(value, head_state[f'task_head.{rel}'])
+
+
+def test_full_model_save_keeps_the_head_in_the_sidecar(tmp_path, monkeypatch):
+    """A full fine-tune (adapter_name='') owns the model's own key space: the attached head must ride
+    the task_head sidecar, never base_model.model.* adapter keys, which no plain loader can read."""
+    from safetensors.torch import load_file
+
+    from tests.server.integration.cs_tasks.task_models import prepare_models, tiny_backbone
+    from twinkle import Platform, initialize
+    from twinkle.model.state_dict_utils import verify_saved_checkpoint_keys
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    monkeypatch.setenv('ACCELERATE_USE_CPU', 'true')
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: 'cpu')
+    initialize(mode='local')
+    paths = prepare_models(tiny_backbone(tmp_path / 'source'), tmp_path / 'bases')
+    model = TransformersModel(model_id=paths['embedding'], mixed_precision='no', gradient_checkpointing=False,
+                              task='seq_cls', num_labels=3)
+    assert model._attached_head('') is not None
+    saved = model.save('full', output_dir=str(tmp_path))
+    state = {}
+    for name in sorted(os.listdir(saved)):
+        if name.endswith('.safetensors') and name != 'task_head.safetensors':
+            state.update(load_file(os.path.join(saved, name)))
+    assert state, sorted(os.listdir(saved))
+    assert not [key for key in state if key.startswith('base_model.model.')], sorted(state)[:8]
+    assert not verify_saved_checkpoint_keys(saved, set(state))
+    sidecar = os.path.join(saved, 'task_head.safetensors')
+    assert os.path.exists(sidecar), sorted(os.listdir(saved))
+    expected = model._task_head_state('')
+    written = load_file(sidecar)
+    assert set(written) == set(expected), (sorted(written), sorted(expected))
+    for key, value in written.items():
+        torch.testing.assert_close(value, expected[key].detach().cpu())

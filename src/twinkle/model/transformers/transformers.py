@@ -2902,7 +2902,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # Unify the attached classification head into the adapter's modules_to_save keys so the
             # checkpoint matches a native-head adapter (local == remote); the sidecar is then redundant.
             head_adapter_keys, head_module_names = self._task_head_adapter_keys(adapter_name, head_state)
-            if head_adapter_keys:
+            # Those keys are base_model.model.* adapter keys, so they only belong in a PEFT checkpoint;
+            # a full-model save keeps the model's own state_dict plus the task_head sidecar.
+            head_rides_adapter = is_peft and bool(head_adapter_keys)
+            if head_rides_adapter:
                 processed_state_dict = {**processed_state_dict, **head_adapter_keys}
                 if peft_config is not None:
                     peft_config = copy(peft_config)
@@ -2952,7 +2955,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                             f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
                             f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
                 tokenizer.save_pretrained(checkpoint_dir)
-                if not head_adapter_keys:
+                if not head_rides_adapter:
                     write_task_head_checkpoint(checkpoint_dir, head_state)
                 stage_checkpoint_args(output_dir, lease)
                 for write in deferred:
