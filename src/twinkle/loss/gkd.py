@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Optional
 
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
-from twinkle.utils.ipc import materialize_transport_value
+from twinkle.utils.ipc import materialize_transport_value, release_cuda_ipc_refs, transport_refs
 from twinkle.utils.vocab_parallel import (VocabParallelRow, vocab_parallel_context, vocab_parallel_cross_entropy,
                                           vocab_parallel_gather_logits, vocab_parallel_log_softmax, vocab_parallel_topk)
 
@@ -460,105 +460,136 @@ class GKDLoss(Loss):
         """JSD over response-framed teacher rows, including privileged prompts of different lengths."""
         import torch
 
-        if labels is None:
-            raise ValueError('response-framed teacher logits require labels.')
         _, tp_rank, tp_size = vocab_parallel_context()
         use_vp = bool(vocab_parallel and tp_size > 1)
-        mask = labels != ignore_index
-        if completion_mask is not None:
-            mask &= completion_mask != 0
-        num_valid = mask.sum()
-        if num_valid == 0:
-            return student_logits[mask].sum()
 
-        # Row numbers of the response tokens: the top-k paths gather [N, K] straight from the [batch, seq,
-        # vocab] logits when safe, so the masked [N, vocab] rows need not stay saved for gather's backward.
-        row_ids = None
-        if not use_vp and _can_index_topk_rows(student_logits, labels):
-            row_ids = torch.arange(labels.numel(), device=student_logits.device).view_as(labels)[mask]
-
-        def _gather(indices):
-            if use_vp:
-                return vocab_parallel_gather_logits(student_logits[mask], indices)
-            if row_ids is not None:
-                return _gather_topk_rows(student_logits, row_ids, indices)
-            return torch.gather(student_logits[mask], dim=-1, index=indices)
-
-        def _rows(values, name, dtype=None):
-            if len(values) != labels.shape[0]:
-                raise ValueError(f'{name} carries {len(values)} rows for {labels.shape[0]} samples.')
-            target_dtype = dtype or student_logits.dtype
-            selected = []
-            for row in values:
+        def _owned_row_refs(payload):
+            refs = []
+            if not isinstance(payload, (list, tuple)):
+                return refs
+            for row in payload:
                 if isinstance(row, VocabParallelRow):
-                    if not use_vp:
-                        raise ValueError(
-                            'vocab-parallel teacher rows require vocab-parallel student logits; '
-                            f'student logits are full-vocab while the teacher row has {row.tp_size} shards '
-                            f'(consumer tp_size={tp_size}).')
-                    if row.tp_size != tp_size:
-                        raise ValueError(f'vocab-parallel row has {row.tp_size} shards, expected {tp_size}.')
-                    selected.append(row.local(tp_rank))
+                    if use_vp and row.tp_size == tp_size:
+                        refs.extend(transport_refs(row.local(tp_rank)))
                 else:
-                    selected.append(row)
-            values = materialize_transport_value(selected, device=student_logits.device, dtype=target_dtype)
-            rows = []
-            for row in values:
-                row = row if isinstance(row, torch.Tensor) else torch.as_tensor(row)
-                if row.ndim == 1:
-                    row = row.unsqueeze(-1)
-                rows.append(row.to(device=student_logits.device, dtype=target_dtype))
-            return rows
+                    refs.extend(transport_refs(row))
+            return refs
 
-        if teacher_topk_logprobs is not None and teacher_topk_indices is not None:
-            teacher = torch.cat(_rows(teacher_topk_logprobs, 'teacher_topk_logprobs'), dim=0)
-            indices = torch.cat(_rows(teacher_topk_indices, 'teacher_topk_indices', torch.long), dim=0)
-            if teacher.shape != indices.shape:
-                raise ValueError('teacher_topk_logprobs and teacher_topk_indices must have identical shapes.')
-            if teacher.shape[0] != num_valid:
-                raise ValueError('teacher top-k rows do not cover exactly the student response tokens.')
-            student = _gather(indices)
-            student.div_(temperature)
-            teacher = teacher / temperature
-            temperature = 1.0
-        else:
-            teacher_rows = _rows(teacher_logits, 'teacher_logits')
-            teacher = teacher_rows[0] if len(teacher_rows) == 1 else torch.cat(teacher_rows, dim=0)
-            if teacher.shape[0] != num_valid:
-                raise ValueError('teacher logits rows do not cover exactly the student response tokens.')
-            if topk is not None:
-                if use_vp and teacher.shape[-1] == student_logits.shape[-1]:
-                    teacher, indices = vocab_parallel_topk(teacher, k=topk)
-                elif use_vp and teacher.shape[-1] == student_logits.shape[-1] * tp_size:
-                    teacher, indices = torch.topk(teacher, k=topk, dim=-1)
-                elif use_vp:
-                    raise ValueError(
-                        f'vocab-parallel teacher width {teacher.shape[-1]} matches neither local vocab '
-                        f'{student_logits.shape[-1]} nor the full vocab {student_logits.shape[-1] * tp_size}.')
-                else:
-                    teacher, indices = torch.topk(teacher, k=topk, dim=-1)
-                student = _gather(indices)
-            else:
+        pending_refs = []
+        for payload in (teacher_logits, teacher_topk_logprobs, teacher_topk_indices):
+            pending_refs.extend(_owned_row_refs(payload))
+        try:
+            if labels is None:
+                raise ValueError('response-framed teacher logits require labels.')
+            mask = labels != ignore_index
+            if completion_mask is not None:
+                mask &= completion_mask != 0
+            num_valid = mask.sum()
+            if num_valid == 0:
+                return student_logits[mask].sum()
+
+            # Row numbers of the response tokens: the top-k paths gather [N, K] straight from the [batch, seq,
+            # vocab] logits when safe, so the masked [N, vocab] rows need not stay saved for gather's backward.
+            row_ids = None
+            if not use_vp and _can_index_topk_rows(student_logits, labels):
+                row_ids = torch.arange(labels.numel(), device=student_logits.device).view_as(labels)[mask]
+
+            def _gather(indices):
                 if use_vp:
-                    local_vocab = student_logits.shape[-1]
-                    if teacher.shape[-1] == local_vocab * tp_size:
-                        start = tp_rank * local_vocab
-                        teacher = teacher[..., start:start + local_vocab]
-                    elif teacher.shape[-1] != local_vocab:
+                    return vocab_parallel_gather_logits(student_logits[mask], indices)
+                if row_ids is not None:
+                    return _gather_topk_rows(student_logits, row_ids, indices)
+                return torch.gather(student_logits[mask], dim=-1, index=indices)
+
+            def _rows(values, name, dtype=None):
+                if len(values) != labels.shape[0]:
+                    raise ValueError(f'{name} carries {len(values)} rows for {labels.shape[0]} samples.')
+                target_dtype = dtype or student_logits.dtype
+                selected = []
+                for row in values:
+                    if isinstance(row, VocabParallelRow):
+                        if not use_vp:
+                            raise ValueError(
+                                'vocab-parallel teacher rows require vocab-parallel student logits; '
+                                f'student logits are full-vocab while the teacher row has {row.tp_size} shards '
+                                f'(consumer tp_size={tp_size}).')
+                        if row.tp_size != tp_size:
+                            raise ValueError(f'vocab-parallel row has {row.tp_size} shards, expected {tp_size}.')
+                        selected.append(row.local(tp_rank))
+                    else:
+                        selected.append(row)
+                consumed = transport_refs(selected)
+                if consumed and pending_refs:
+                    consumed_ids = {id(ref) for ref in consumed}
+                    pending_refs[:] = [ref for ref in pending_refs if id(ref) not in consumed_ids]
+                values = materialize_transport_value(selected, device=student_logits.device, dtype=target_dtype)
+                rows = []
+                for row in values:
+                    row = row if isinstance(row, torch.Tensor) else torch.as_tensor(row)
+                    if row.ndim == 1:
+                        row = row.unsqueeze(-1)
+                    rows.append(row.to(device=student_logits.device, dtype=target_dtype))
+                return rows
+
+            if teacher_topk_logprobs is not None and teacher_topk_indices is not None:
+                teacher = torch.cat(_rows(teacher_topk_logprobs, 'teacher_topk_logprobs'), dim=0)
+                indices = torch.cat(_rows(teacher_topk_indices, 'teacher_topk_indices', torch.long), dim=0)
+                if teacher.shape != indices.shape:
+                    raise ValueError('teacher_topk_logprobs and teacher_topk_indices must have identical shapes.')
+                if teacher.shape[0] != num_valid:
+                    raise ValueError('teacher top-k rows do not cover exactly the student response tokens.')
+                student = _gather(indices)
+                student.div_(temperature)
+                teacher = teacher / temperature
+                temperature = 1.0
+            else:
+                teacher_rows = _rows(teacher_logits, 'teacher_logits')
+                single_teacher_row = len(teacher_rows) == 1
+                teacher = teacher_rows[0] if single_teacher_row else torch.cat(teacher_rows, dim=0)
+                if teacher.shape[0] != num_valid:
+                    raise ValueError('teacher logits rows do not cover exactly the student response tokens.')
+                if topk is not None:
+                    if use_vp and teacher.shape[-1] == student_logits.shape[-1]:
+                        teacher, indices = vocab_parallel_topk(teacher, k=topk)
+                    elif use_vp and teacher.shape[-1] == student_logits.shape[-1] * tp_size:
+                        teacher, indices = torch.topk(teacher, k=topk, dim=-1)
+                    elif use_vp:
                         raise ValueError(
                             f'vocab-parallel teacher width {teacher.shape[-1]} matches neither local vocab '
-                            f'{local_vocab} nor the full vocab {local_vocab * tp_size}.')
-                    student = student_logits[mask]
+                            f'{student_logits.shape[-1]} nor the full vocab {student_logits.shape[-1] * tp_size}.')
+                    else:
+                        teacher, indices = torch.topk(teacher, k=topk, dim=-1)
+                    student = _gather(indices)
                 else:
-                    student, teacher = _align_vocab(student_logits[mask], teacher)
-            student.div_(temperature)
-            teacher.div_(temperature)
-            temperature = 1.0
-        if student.shape[-1] != teacher.shape[-1]:
-            raise ValueError(f'student/teacher selected-support mismatch: student={student.shape[-1]}, '
-                             f'teacher={teacher.shape[-1]}.')
-        student.div_(temperature)
-        teacher.div_(temperature)
-        full_vocab_vp = use_vp and teacher_topk_logprobs is None and topk is None
-        func = _get_chunked_jsd_func()
-        return func.apply(student, teacher, chunk_size, beta, num_valid, full_vocab_vp)
+                    if use_vp:
+                        local_vocab = student_logits.shape[-1]
+                        if teacher.shape[-1] == local_vocab * tp_size:
+                            start = tp_rank * local_vocab
+                            teacher = teacher[..., start:start + local_vocab]
+                        elif teacher.shape[-1] != local_vocab:
+                            raise ValueError(
+                                f'vocab-parallel teacher width {teacher.shape[-1]} matches neither local vocab '
+                                f'{local_vocab} nor the full vocab {local_vocab * tp_size}.')
+                        student = student_logits[mask]
+                    else:
+                        student, teacher = _align_vocab(student_logits[mask], teacher)
+                if temperature != 1.0:
+                    if single_teacher_row:
+                        teacher = teacher / temperature
+                    else:
+                        teacher.div_(temperature)
+                    student.div_(temperature)
+                temperature = 1.0
+            if student.shape[-1] != teacher.shape[-1]:
+                raise ValueError(f'student/teacher selected-support mismatch: student={student.shape[-1]}, '
+                                 f'teacher={teacher.shape[-1]}.')
+            if temperature != 1.0:
+                student.div_(temperature)
+                teacher.div_(temperature)
+            full_vocab_vp = use_vp and teacher_topk_logprobs is None and topk is None
+            func = _get_chunked_jsd_func()
+            return func.apply(student, teacher, chunk_size, beta, num_valid, full_vocab_vp)
+        finally:
+            if pending_refs:
+                release_cuda_ipc_refs(pending_refs)
+                pending_refs.clear()

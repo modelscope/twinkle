@@ -341,6 +341,7 @@ def test_vocab_parallel_row_transport_materialization_and_release(monkeypatch):
 
     from twinkle.checkpoint_engine import ipc_handle
     from twinkle.utils import ipc
+    from twinkle.utils.vocab_parallel import VocabParallelRow
 
     released = []
 
@@ -355,7 +356,7 @@ def test_vocab_parallel_row_transport_materialization_and_release(monkeypatch):
         ipc.CudaIpcRef((lambda *args: None, [None] * 6 + [0]), 'gpu-uuid', row_key=f'row-{i}', owner=owner)
         for i in range(2)
     ]
-    row = ipc.VocabParallelRow(refs)
+    row = VocabParallelRow(refs)
     prepared = ipc.materialize_transport_kwargs({'teacher_logits': [row]}, {'logits': torch.zeros(1)})
     assert prepared['teacher_logits'][0] is row
     assert released == []

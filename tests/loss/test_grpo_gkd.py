@@ -576,3 +576,32 @@ def test_vocab_parallel_low_precision_normalization_matches_dense(tmp_path):
     dense_ce = shards[0]['dense_ce']
     actual_ce = shards[0]['ce']
     assert abs(actual_ce.float().item() - ref_ce.item()) <= abs(dense_ce.float().item() - ref_ce.item()) + 0.15
+
+
+def test_gkd_releases_local_ipc_refs_on_empty_response_early_exit(monkeypatch):
+    from twinkle.loss import gkd as gkd_module
+    from twinkle.utils.ipc import CudaIpcRef
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    released = []
+    monkeypatch.setattr(gkd_module, 'release_cuda_ipc_refs',
+                        lambda refs: released.append([ref.row_key for ref in refs]))
+    labels = torch.tensor([[-100, -100]])
+    student = torch.randn(1, 2, 16)
+
+    monkeypatch.setattr(gkd_module, 'vocab_parallel_context', lambda: (None, 0, 1))
+    direct = CudaIpcRef((None, ()), 'cpu', row_key='direct-0')
+    loss = GKDLoss(beta=0.5)({'labels': labels}, {'logits': student}, teacher_logits=[direct])['loss']
+    assert loss.item() == 0.0
+    assert released == [['direct-0']]
+
+    released.clear()
+    monkeypatch.setattr(gkd_module, 'vocab_parallel_context', lambda: (None, 0, 2))
+    shards = [CudaIpcRef((None, ()), 'cpu', row_key='shard-0'),
+              CudaIpcRef((None, ()), 'cpu', row_key='shard-1')]
+    row = VocabParallelRow(shards)
+    student_local = torch.randn(1, 2, 8)
+    loss = GKDLoss(beta=0.5)(
+        {'labels': labels}, {'logits': student_local}, teacher_logits=[row], _vocab_parallel_logits=True)['loss']
+    assert loss.item() == 0.0
+    assert released == [['shard-0']]

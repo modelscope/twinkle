@@ -671,7 +671,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             rows=response_rows,
             tokenizer=optimizer_config.template,
             keep_logits_on_device=keep_logits_on_device)
-        if keep_logits_on_device and projected.get('logits') is not None:
+        logits_rows = projected.get('logits')
+        if (keep_logits_on_device and logits_rows is not None
+                and all(isinstance(row, torch.Tensor) and row.device.type == 'cuda' for row in logits_rows)):
             _, tp_rank, tp_size = vocab_parallel_context()
             if tp_size > 1:
                 try:

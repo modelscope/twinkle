@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from twinkle.data_format import SamplingParams
-from twinkle.utils import collect
+from twinkle.utils import collect, resolve_remote_result
 from .alignment import model_scores, sampler_scores, verify_response_alignment, verify_tokenizer
 from .types import TeacherScores
 
@@ -86,15 +86,8 @@ class ModelTeacherScorer(TeacherScorer):
             if self.disable_lora:
                 kwargs['disable_lora'] = True
             outputs = self.model.forward_only(**kwargs)
-            if stash_logits:
-                if hasattr(outputs, 'result'):
-                    outputs = outputs.result()
-                elif type(outputs).__module__ == 'ray' and type(outputs).__name__ == 'ObjectRef':
-                    import ray
-                    outputs = ray.get(outputs)
-            else:
-                outputs = collect(outputs)
-            if return_logits:
+            outputs = resolve_remote_result(outputs) if stash_logits else collect(outputs)
+            if return_logits and self.owns_model and self.logits_ipc:
                 # Full-vocab response logits leave a large cached block and the eval status tensor
                 # on the teacher actor; release both before the trainer restores activation memory.
                 release = getattr(self.model, 'release_eval_cache', None)
@@ -118,7 +111,8 @@ class ModelTeacherScorer(TeacherScorer):
 
     def score_gkd(self, inputs: Sequence[dict[str, Any]], student_features: Sequence[dict[str, Any]], *,
                   topk: int | None) -> TeacherScores:
-        outputs = self._forward(inputs, output_fields=('logits', ), return_logits=True, stash_logits=topk is None)
+        outputs = self._forward(
+            inputs, output_fields=('logits', ), return_logits=True, stash_logits=self.logits_ipc and topk is None)
         logits = model_scores(outputs, student_features, inputs)
         if topk is None:
             return TeacherScores(logits=logits)

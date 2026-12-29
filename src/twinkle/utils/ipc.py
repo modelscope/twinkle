@@ -7,51 +7,6 @@ from typing import Any, Dict, List, Optional
 _PUBLISHED_ROWS: Dict[str, Any] = {}
 
 
-class VocabParallelRow:
-    """One response row whose logits are kept as one shard per TP rank."""
-
-    def __init__(self, shards: List[Any]) -> None:
-        self.shards = tuple(shards)
-
-    @property
-    def tp_size(self) -> int:
-        return len(self.shards)
-
-    def local(self, tp_rank: int) -> Any:
-        if tp_rank < 0 or tp_rank >= len(self.shards):
-            raise ValueError(f'vocab-parallel row has {len(self.shards)} shards, cannot select TP rank {tp_rank}.')
-        return self.shards[tp_rank]
-
-    def refs(self) -> List['CudaIpcRef']:
-        return [shard for shard in self.shards if isinstance(shard, CudaIpcRef)]
-
-    def release(self) -> None:
-        refs = self.refs()
-        if refs:
-            release_cuda_ipc_refs(refs)
-
-    def materialize_all(self, *, device=None, dtype=None, release: bool = True):
-        """Materialize every shard, concatenate along vocab, and release the IPC refs."""
-        import torch
-
-        refs = self.refs()
-        try:
-            shards = [
-                _materialize_transport_value(shard, device=device, dtype=dtype, materialize_vocab_rows=True)
-                for shard in self.shards
-            ]
-        finally:
-            if release:
-                release_cuda_ipc_refs(refs)
-        shards = [shard if torch.is_tensor(shard) else torch.as_tensor(shard) for shard in shards]
-        if not shards:
-            return torch.empty((0, ), device=device)
-        result = shards[0] if len(shards) == 1 else torch.cat(shards, dim=-1)
-        if dtype is not None and result.dtype != dtype:
-            result = result.to(dtype=dtype)
-        return result
-
-
 def _owner_actor():
     """The Ray actor owning the exported rows, so a receiver can release them after mapping."""
     try:
@@ -193,7 +148,14 @@ def _transport_device(*values):
     return fallback
 
 
+def transport_refs(value):
+    """Return the CudaIpcRefs contained in value, including VocabParallelRow shards."""
+    return _collect_transport_refs(value, [], include_vocab_rows=True)
+
+
 def _collect_transport_refs(value, refs, *, include_vocab_rows: bool = False):
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
     if isinstance(value, CudaIpcRef):
         refs.append(value)
     elif isinstance(value, VocabParallelRow):
@@ -217,6 +179,8 @@ def _materialize_transport_value(value,
                                  materialize_vocab_rows: bool = False):
     import numpy as np
     import torch
+
+    from twinkle.utils.vocab_parallel import VocabParallelRow
 
     if isinstance(value, VocabParallelRow):
         return value.materialize_all(device=device, dtype=dtype, release=False) if materialize_vocab_rows else value
@@ -304,9 +268,11 @@ def materialize_transport_value(value, *, device=None, dtype=None, move_tensors:
 def materialize_transport_kwargs(kwargs, *contexts):
     """Materialize response-row transport payloads in loss kwargs before loss dispatch.
 
-    This handles only transport encodings (CUDA IPC row refs and CPU numpy rows); unrelated
-    kwargs are returned as-is. All IPC rows of the batch are released in one batch after
-    materialization, including when an exception interrupts it.
+    Numeric numpy arrays are converted to CPU torch tensors; non-numeric arrays and unrelated
+    values are returned unchanged. Both model backends run this before every loss dispatch, so
+    losses receive ordinary tensors for numeric kwargs rather than numpy arrays. All IPC rows of
+    the batch are released in one batch after materialization, including when an exception
+    interrupts it.
     """
     if not kwargs:
         return kwargs

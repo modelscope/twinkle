@@ -192,6 +192,8 @@ def test_model_teacher_requests_response_frame_and_preserves_full_vocab_width():
         torch.testing.assert_close(actual, expected)
     assert model.calls[-1]['output_frame'] == 'response'
     assert model.calls[-1]['return_logits'] is True
+    assert '_stash_fields' not in model.calls[-1]
+    assert '_keep_logits_on_device' not in model.calls[-1]
 
 
 def test_model_teacher_full_vocab_ipc_opt_in_marks_logits_for_device_stash():
@@ -208,6 +210,32 @@ def test_model_teacher_full_vocab_ipc_opt_in_marks_logits_for_device_stash():
     topk_scorer.score_gkd([row], [row], topk=2)
     assert '_stash_fields' not in topk_model.calls[-1]
     assert '_keep_logits_on_device' not in topk_model.calls[-1]
+
+
+def test_model_teacher_releases_eval_cache_only_for_owned_ipc_teacher():
+    row = _row()
+
+    class _ReleaseModel(_ModelStub):
+
+        def __init__(self):
+            super().__init__({'logits': [torch.randn(2, 10)], 'field_frames': {'logits': 'response'}})
+            self.releases = 0
+
+        def release_eval_cache(self):
+            self.releases += 1
+
+    shared = _ReleaseModel()
+    ModelTeacherScorer(shared, micro_batch_size=1, vocab_size=10, owns_model=False,
+                       logits_ipc=True).score_gkd([row], [row], topk=None)
+    assert shared.releases == 0
+
+    owned = _ReleaseModel()
+    ModelTeacherScorer(owned, micro_batch_size=1, vocab_size=10, logits_ipc=True).score_gkd([row], [row], topk=None)
+    assert owned.releases == 1
+
+    host = _ReleaseModel()
+    ModelTeacherScorer(host, micro_batch_size=1, vocab_size=10).score_gkd([row], [row], topk=None)
+    assert host.releases == 0
 
 
 class _RecordingScorer:

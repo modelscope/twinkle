@@ -11,8 +11,56 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from typing import Any
 
-from twinkle.utils.ipc import VocabParallelRow
+
+class VocabParallelRow:
+    """One response row whose logits are kept as one shard per TP rank."""
+
+    def __init__(self, shards: list[Any]) -> None:
+        self.shards = tuple(shards)
+
+    @property
+    def tp_size(self) -> int:
+        return len(self.shards)
+
+    def local(self, tp_rank: int) -> Any:
+        if tp_rank < 0 or tp_rank >= len(self.shards):
+            raise ValueError(f'vocab-parallel row has {len(self.shards)} shards, cannot select TP rank {tp_rank}.')
+        return self.shards[tp_rank]
+
+    def refs(self):
+        from twinkle.utils.ipc import CudaIpcRef
+
+        return [shard for shard in self.shards if isinstance(shard, CudaIpcRef)]
+
+    def release(self) -> None:
+        refs = self.refs()
+        if refs:
+            from twinkle.utils.ipc import release_cuda_ipc_refs
+
+            release_cuda_ipc_refs(refs)
+
+    def materialize_all(self, *, device=None, dtype=None, release: bool = True):
+        """Materialize every shard, concatenate along vocab, and release the IPC refs."""
+        from twinkle.utils.ipc import _materialize_transport_value, release_cuda_ipc_refs
+
+        refs = self.refs()
+        try:
+            shards = [
+                _materialize_transport_value(shard, device=device, dtype=dtype, materialize_vocab_rows=True)
+                for shard in self.shards
+            ]
+        finally:
+            if release:
+                release_cuda_ipc_refs(refs)
+        shards = [shard if torch.is_tensor(shard) else torch.as_tensor(shard) for shard in shards]
+        if not shards:
+            return torch.empty((0, ), device=device)
+        result = shards[0] if len(shards) == 1 else torch.cat(shards, dim=-1)
+        if dtype is not None and result.dtype != dtype:
+            result = result.to(dtype=dtype)
+        return result
 
 
 def vocab_parallel_context():
@@ -109,7 +157,12 @@ def vocab_parallel_topk(logits, k: int):
 
 
 def vocab_parallel_cross_entropy(labels, logits, ignore_index: int = -100):
-    """Mean cross entropy over the full vocabulary from TP-sharded logits."""
+    """Mean cross entropy over the full vocabulary from TP-sharded logits.
+
+    Unlike ``F.cross_entropy(..., reduction='mean')``:
+    - labels greater than or equal to the full vocabulary size contribute zero loss instead of raising;
+    - a batch with only ``ignore_index`` labels returns a zero scalar instead of NaN.
+    """
     group, rank, size = vocab_parallel_context()
     if size <= 1:
         return F.cross_entropy(
