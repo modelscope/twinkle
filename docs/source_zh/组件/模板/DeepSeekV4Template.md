@@ -21,7 +21,7 @@ template = DeepseekV4Template(
 |---|---|---|
 | `Template` | 纯文本模型 | `tokenizer.apply_chat_template`，推理段用 `<think>` 类标记区分 |
 | `DeepseekV4Template` | DeepSeek V4 | 自定义 DSML 编码、原生思考模式开关、多 token EOS |
-| `Qwen3_5Template` | Qwen3.5 VL 系列 | `media_types = {'image', 'video'}`；构造参数 `image_min_pixels` / `image_max_pixels` / `video_min_pixels` / `video_max_pixels` / `video_total_pixels` / `fps` / `video_min_frames` / `video_max_frames` / `nframes` 透传给 `qwen_vl_utils` 做分辨率与抽帧控制，`None` 取其默认值 |
+| `Qwen3_5Template` | Qwen3.5 VL 系列 | `media_types = {'image', 'video'}`；构造参数 `image_min_pixels` / `image_max_pixels` / `video_min_pixels` / `video_max_pixels` / `video_total_pixels` / `fps` / `video_min_frames` / `video_max_frames` / `nframes` 透传给 `qwen_vl_utils` 做分辨率与抽帧控制，`None` 取其默认值；其中图片像素范围默认取 image processor 自身的 `size` 范围，避免 processor 二次缩放 |
 
 ```python
 from twinkle.template import Qwen3_5Template

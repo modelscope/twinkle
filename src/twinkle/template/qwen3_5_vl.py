@@ -95,7 +95,8 @@ class Qwen3_5Template(Template):
         sampling). They are forwarded per call inside the element dict that ``fetch_image`` /
         ``fetch_video`` accept, so each template instance keeps its own settings -- unlike writing
         the ``vision_process`` module globals, which every instance in the process would share.
-        Leaving one as ``None`` defers to the ``qwen_vl_utils`` default.
+        Leaving one as ``None`` defers to the ``qwen_vl_utils`` default, except that the image range
+        defaults to the image processor's own ``size`` range, so the processor does not resize again.
 
         Args:
             image_min_pixels / image_max_pixels: per-image resolution budget, in pixels.
@@ -175,8 +176,14 @@ class Qwen3_5Template(Template):
 
     def _init_vision_config(self):
         """Initialize vision config from processor."""
+        self._image_fetch_kwargs = self._image_kwargs.copy()
         if hasattr(self.processor, 'image_processor'):
             ip = self.processor.image_processor
+            size = getattr(ip, 'size', None)
+            if isinstance(size, dict):
+                for key, edge in (('min_pixels', 'shortest_edge'), ('max_pixels', 'longest_edge')):
+                    if size.get(edge) is not None:
+                        self._image_fetch_kwargs.setdefault(key, size[edge])
             self._patch_size = getattr(ip, 'patch_size', 16)
             self._merge_size = getattr(ip, 'merge_size', 2)
 
@@ -191,6 +198,9 @@ class Qwen3_5Template(Template):
         return self._merge_size or 2
 
     def preprocess_image(self, image: ImageInput) -> Image.Image:
+        return self._fetch_image(image, self._image_fetch_kwargs)
+
+    def _fetch_image(self, image: ImageInput, pixel_kwargs: dict[str, int]) -> Image.Image:
         requires('qwen_vl_utils')
         from qwen_vl_utils.vision_process import fetch_image
 
@@ -204,7 +214,7 @@ class Qwen3_5Template(Template):
             return super().preprocess_image(image)
 
         # Use qwen_vl_utils with correct patch_size
-        image_input.update(self._image_kwargs)
+        image_input.update(pixel_kwargs)
         return fetch_image(image_input, image_patch_size=self.patch_size)
 
     def preprocess_video(self, video: VideoInput) -> list[Image.Image] | torch.Tensor:
@@ -218,7 +228,7 @@ class Qwen3_5Template(Template):
                 result = fetch_video(video_input, image_patch_size=self.patch_size, return_video_sample_fps=False)
             return result
         elif isinstance(video, list):
-            return [self.preprocess_image(frame) for frame in video]
+            return [self._fetch_image(frame, self._image_kwargs) for frame in video]
         else:
             return super().preprocess_video(video)
 
