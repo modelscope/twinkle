@@ -8,6 +8,7 @@ from twinkle.model.megatron.megatron import _resolve_megatron_fused_logps_target
 
 pytest.importorskip('mcore_bridge')
 
+from peft import PeftModel  # noqa: E402
 from mcore_bridge.model.gpt_model import GPTModel as BridgeGPTModel  # noqa: E402
 from mcore_bridge.model.hybrid_model import HybridModel as BridgeHybridModel  # noqa: E402
 from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel  # noqa: E402
@@ -22,8 +23,7 @@ def _make_chunk(cls):
         sequence_parallel=False,
         defer_embedding_wgrad_compute=False,
         fp8=None,
-        fp4=None,
-        use_mup=False)
+        fp4=None)
     model.post_process = True
     model.share_embeddings_and_output_weights = False
     model.output_layer = torch.nn.Linear(8, 16, bias=False)
@@ -53,12 +53,47 @@ def test_resolver_unwraps_multimodal_and_hybrid_subclasses():
         assert reason is None
 
 
-def test_resolver_rejects_mup_output_scaling():
+def test_resolver_unwraps_peft_lora_wrapper():
     hybrid = _make_chunk(BridgeHybridModel)
-    hybrid.config.use_mup = True
+    wrapper = PeftModel.__new__(PeftModel)
+    wrapper.base_model = SimpleNamespace(model=hybrid)
+    resolved, reason = _resolve_megatron_fused_logps_target(wrapper)
+    assert resolved is hybrid
+    assert reason is None
+
+    mm = object.__new__(MultimodalGPTModel)
+    torch.nn.Module.__init__(mm)
+    mm.language_model = hybrid
+    mm.post_process = True
+    mm_wrapper = PeftModel.__new__(PeftModel)
+    mm_wrapper.base_model = SimpleNamespace(model=mm)
+    resolved, reason = _resolve_megatron_fused_logps_target(mm_wrapper)
+    assert resolved is hybrid
+    assert reason is None
+
+
+def test_resolver_rejects_lora_on_output_layer():
+    class _LoraHead(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.base_layer = torch.nn.Linear(8, 16, bias=False)
+            self.lora_A = torch.nn.Parameter(torch.zeros(1, 8))
+
+    hybrid = _make_chunk(BridgeHybridModel)
+    hybrid.output_layer = _LoraHead()
     resolved, reason = _resolve_megatron_fused_logps_target(hybrid)
     assert resolved is None
-    assert reason == 'MuP output scaling'
+    assert reason == 'LoRA or overridden output_layer'
+
+
+def test_resolver_accepts_mtp_config_for_non_mtp_passes():
+    for cls in (BridgeGPTModel, BridgeHybridModel):
+        target = _make_chunk(cls)
+        target.config.mtp_num_layers = 1
+        resolved, reason = _resolve_megatron_fused_logps_target(target)
+        assert resolved is target
+        assert reason is None
 
 
 def test_resolver_rejects_hybrid_without_output_processor_support():

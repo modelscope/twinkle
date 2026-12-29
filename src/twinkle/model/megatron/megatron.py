@@ -152,15 +152,16 @@ def _project_backbone_kwargs(unwrapped_model, model_kwargs):
 def _resolve_megatron_fused_logps_target(unwrapped_model):
     """Return ``(target, reason)`` where ``target`` is the eligible GPT/Hybrid chunk or None."""
     from peft import PeftModel
-    if isinstance(unwrapped_model, PeftModel):
-        return None, 'LoRA-wrapped megatron model'
     target = unwrapped_model
+    while isinstance(target, PeftModel):
+        target = target.base_model.model
     try:
         from mcore_bridge.model.gpt_model import GPTModel as BridgeGPTModel
         from mcore_bridge.model.hybrid_model import HybridModel as BridgeHybridModel
         from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel as BridgeMultimodalModel
     except ImportError:
         return None, 'mcore_bridge unavailable'
+    outer = target
     if isinstance(target, BridgeMultimodalModel):
         target = getattr(target, 'language_model', None)
         if target is None:
@@ -174,8 +175,8 @@ def _resolve_megatron_fused_logps_target(unwrapped_model):
     if not getattr(target, 'post_process', False):
         return None, 'model chunk is not a post-process stage'
     import inspect
-    if 'output_processor' not in inspect.signature(type(unwrapped_model).forward).parameters:
-        return None, f'{type(unwrapped_model).__name__}.forward has no output_processor hook'
+    if 'output_processor' not in inspect.signature(type(outer).forward).parameters:
+        return None, f'{type(outer).__name__}.forward has no output_processor hook'
     if 'output_processor' not in inspect.signature(type(target).forward).parameters:
         return None, f'{type(target).__name__}.forward has no output_processor hook'
     if is_gpt:
@@ -186,10 +187,6 @@ def _resolve_megatron_fused_logps_target(unwrapped_model):
     cfg = getattr(target, 'config', None)
     if getattr(cfg, 'task_type', 'causal_lm') != 'causal_lm':
         return None, f'task_type={getattr(cfg, "task_type", None)!r}'
-    if getattr(cfg, 'use_mup', False):
-        return None, 'MuP output scaling'
-    if getattr(cfg, 'mtp_num_layers', 0):
-        return None, 'MTP enabled'
     if getattr(cfg, 'sequence_parallel', False):
         return None, 'sequence_parallel enabled'
     if getattr(cfg, 'defer_embedding_wgrad_compute', False):
@@ -199,7 +196,10 @@ def _resolve_megatron_fused_logps_target(unwrapped_model):
     output_layer = getattr(target, 'output_layer', None)
     if output_layer is None:
         return None, 'output_layer missing'
-    if 'forward' in vars(output_layer) or any('lora' in name.lower() for name, _ in output_layer.named_parameters()):
+    if (getattr(output_layer, 'base_layer', None) is not None
+            or getattr(output_layer, 'original_module', None) is not None or hasattr(output_layer, 'lora_A')
+            or 'forward' in vars(output_layer) or any('lora' in name.lower()
+                                                      for name, _ in output_layer.named_parameters())):
         return None, 'LoRA or overridden output_layer'
     weight = getattr(output_layer, 'weight', None)
     if weight is None and not getattr(target, 'share_embeddings_and_output_weights', False):
@@ -1150,19 +1150,26 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 logger.warning_once('fused_log_probs falls back to materialized logits under overlap_param_gather: the '
                                     'output-layer forward hook that gathers its parameters is bypassed')
             fused_ctx = None
-            if fused_requested and labels is not None and is_last_pp and not wrapper_overlap and not (
-                    disable_lora and isinstance(unwrapped_model, PeftModel)):
+            if fused_requested and labels is not None and is_last_pp and not wrapper_overlap:
                 cache_key = id(unwrapped_model)
                 if cache_key not in _fused_target_cache:
                     target, reason = _resolve_megatron_fused_logps_target(unwrapped_model)
-                    _fused_target_cache[cache_key] = (target is not None, reason)
+                    _fused_target_cache[cache_key] = (target, reason)
                     if target is None and reason is not None:
                         logger.warning_once('fused_log_probs falls back to materialized logits for %s: %s',
                                             type(unwrapped_model).__name__, reason)
-                if _fused_target_cache[cache_key][0]:
+                resolved_target, _ = _fused_target_cache[cache_key]
+                if resolved_target is not None:
+                    from mcore_bridge.model.hybrid_model import HybridModel as BridgeHybridModel
+
                     from twinkle.model.fused_log_probs import LMHeadContext, hidden_states_output_processor
                     fused_ctx = LMHeadContext()
                     model_kwargs = dict(model_kwargs)
+                    if isinstance(resolved_target, BridgeHybridModel) and getattr(resolved_target.config,
+                                                                                  'mtp_num_layers', 0):
+                        # Upstream HybridModel defaults compute_mtp_loss=True even when twinkle does not feed
+                        # MTP (forward_only scoring, frozen heads, or a disable_lora base pass).
+                        model_kwargs['compute_mtp_loss'] = False
                     model_kwargs['output_processor'] = hidden_states_output_processor
                     model_kwargs['output_processor_context'] = fused_ctx
             rr.pre_mb(unwrapped_model, batch, routed_experts_mb, replay_mask_mb)
