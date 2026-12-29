@@ -498,7 +498,7 @@ class MultiLoraMegatronModel(MegatronModel):
                         if isinstance(v, torch.Tensor):
                             group_state[k] = v.to(device)
             if optimizer_config.lr_scheduler is not None and 'opt_param_scheduler' in state_dict:
-                optimizer_config.lr_scheduler.load_state_dict(state_dict['opt_param_scheduler'])
+                self._restore_opt_param_scheduler(optimizer_config.lr_scheduler, state_dict['opt_param_scheduler'])
         # RNG is intentionally not restored (shared across tenants); the skip must never be silent:
         # warn on every dropped rng_state, even when the caller asked for restoration.
         if 'rng_state' in state_dict:
