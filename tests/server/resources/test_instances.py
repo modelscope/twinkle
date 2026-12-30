@@ -104,6 +104,14 @@ async def test_shared_health_rule_tolerates_busy_timeouts_but_retires_a_hung_rep
     assert await lifecycle.health('instance', unreachable) is None
     clock.now = 530
     assert await lifecycle.health('instance', unreachable) is False
+    # An unhealthy answer must not refresh the busy grace: a later timeout is judged from the
+    # last HEALTHY answer (800), not from the unhealthy one (1100).
+    clock.now = 800
+    assert await lifecycle.health('instance', healthy) is True
+    clock.now = 1100
+    assert await lifecycle.health('instance', failed) is False
+    clock.now = 1101
+    assert await lifecycle.health('instance', busy) is False
 
 
 def _patch_actor_cleanup_rpc(monkeypatch, rows):
