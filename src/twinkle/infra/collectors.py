@@ -20,10 +20,60 @@ def _data_rank_order(outputs: List[Any], device_mesh: DeviceMesh) -> List[Any]:
     return [outputs[i] for i in ordered if i < len(outputs)]
 
 
+def _merge_vocab_shard_rows(outputs: List[Dict[str, Any]], sharded_field: str):
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    records = []
+    for output in outputs:
+        info = output.get('_vocab_parallel_logits') if isinstance(output, dict) else None
+        if info is not None and info.get('field') == sharded_field:
+            records.append((info, output.get(sharded_field)))
+    if not records:
+        return None
+    tp_size = records[0][0]['tp_size']
+    by_data_rank: Dict[int, Dict[int, Any]] = {}
+    for info, rows in records:
+        if info['tp_size'] != tp_size:
+            raise ValueError(f'vocab-parallel collectors disagree on TP size: {info["tp_size"]} vs {tp_size}.')
+        by_data_rank.setdefault(info['dp_rank'], {})[info['tp_rank']] = rows
+    merged = []
+    for data_rank in sorted(by_data_rank):
+        ranks = by_data_rank[data_rank]
+        expected = set(range(tp_size))
+        if set(ranks) != expected:
+            raise ValueError(
+                f'vocab-parallel data rank {data_rank} has TP shards {sorted(ranks)}, expected {sorted(expected)}.')
+        row_lists = [ranks[rank] for rank in range(tp_size)]
+        lengths = {len(rows) for rows in row_lists}
+        if len(lengths) != 1:
+            raise ValueError(f'vocab-parallel TP shards disagree on row count: {sorted(lengths)}.')
+        for row_index in range(next(iter(lengths))):
+            merged.append(VocabParallelRow([rows[row_index] for rows in row_lists]))
+    return merged
+
+
 def tensor_dict(outputs: List[Dict[str, Any]], device_mesh: DeviceMesh) -> Dict[str, Any]:
     import torch
     if not outputs:
         return {}
+
+    sharded_field = next((output.get('_vocab_parallel_logits', {}).get('field')
+                          for output in outputs if isinstance(output, dict) and output.get('_vocab_parallel_logits')),
+                         None)
+    if sharded_field is not None:
+        sharded_rows = _merge_vocab_shard_rows(outputs, sharded_field)
+        cleaned = []
+        for output in outputs:
+            if isinstance(output, dict):
+                cleaned.append({
+                    key: value
+                    for key, value in output.items() if key not in ('_vocab_parallel_logits', sharded_field)
+                })
+            else:
+                cleaned.append(output)
+        result = tensor_dict(cleaned, device_mesh)
+        result[sharded_field] = sharded_rows
+        return result
 
     if len(outputs) == 1:
         # A single output still carries the per-micro-batch list shape the multi-output path
