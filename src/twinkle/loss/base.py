@@ -7,6 +7,8 @@ class Loss:
     require_logits = False
     #: True when the objective normalizes over the whole vocabulary rather than a TP shard.
     requires_full_vocab_logits = False
+    #: True when this loss can compute over TP-sharded vocab logits without a full gather.
+    accepts_vocab_parallel_logits = False
     require_entropy = False
     require_logps = True
     require_values = False

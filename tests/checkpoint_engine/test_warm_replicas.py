@@ -180,6 +180,7 @@ def test_warm_publishes_learned_lora_weights(monkeypatch):
     from peft import LoraConfig, get_peft_model
 
     from twinkle.model.transformers.transformers import TransformersModel
+    from twinkle.utils.framework import Torch
 
     base = torch.nn.Sequential()
     base.add_module("linear", torch.nn.Linear(2, 2, bias=False))
@@ -209,7 +210,7 @@ def test_warm_publishes_learned_lora_weights(monkeypatch):
 
     manager.warm(sub)
 
-    torch.testing.assert_close(published["linear.weight"], torch.full((2, 2), 2.0))
+    torch.testing.assert_close(published["linear.weight"], torch.full((2, 2), 2.0, device=Torch.get_device(None)))
     # Publishing the merged adapter must leave the trainer's unmerged base intact.
     torch.testing.assert_close(model.base_model.model.linear.base_layer.weight, torch.zeros(2, 2))
 
