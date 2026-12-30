@@ -498,9 +498,11 @@ class _MicroBatchOutputMerger:
         if not plan or any(not indices for indices in plan):
             raise ValueError('outputs must match a non-empty micro-batch plan')
         merged_sample_indices = [index for indices in plan for index in indices]
-        if sorted(merged_sample_indices) != list(range(len(merged_sample_indices))):
+        sample_order = list(range(len(merged_sample_indices)))
+        if sorted(merged_sample_indices) != sample_order:
             raise ValueError('micro-batch plan must cover every sample exactly once')
         self.plan = plan
+        self._single_in_order = len(plan) == 1 and merged_sample_indices == sample_order
         self.restore_order_indices = sorted(range(len(merged_sample_indices)), key=merged_sample_indices.__getitem__)
 
     @staticmethod
@@ -539,6 +541,10 @@ class _MicroBatchOutputMerger:
             return None
         if field in known_sequence_dims:
             return self._merge_values(values, path, known_sequence_dims[field])
+        # Model-specific fields can be scalars or frame-aligned tensors. They need no
+        # sample axis when there is nothing to concatenate or reorder.
+        if self._single_in_order:
+            return values[0]
         return self._merge_values(values, path)
 
     @staticmethod

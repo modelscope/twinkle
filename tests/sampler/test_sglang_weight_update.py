@@ -171,3 +171,126 @@ def test_bucketed_update_preserves_reused_transport_buffer(monkeypatch, sessions
     assert len(loaded) == 8
     for index in range(1, 9):
         torch.testing.assert_close(loaded[f'weight_{index}'], torch.full((elements,), float(index)))
+
+
+def test_atomic_group_assembler_keeps_interleaved_members_together():
+    from twinkle.sampler.sglang_sampler.weight_sync import AtomicGroupSpec, assemble_atomic_units
+
+    specs = (AtomicGroupSpec('pair', ('.a', '.b')),)
+    items = [('x.a', 1), ('y.a', 2), ('x.b', 3), ('other', 4), ('y.b', 5)]
+    units = list(assemble_atomic_units(items, specs))
+    assert [[name for name, _ in unit] for unit in units] == [
+        ['x.a', 'x.b'],
+        ['other'],
+        ['y.a', 'y.b'],
+    ]
+
+
+def test_atomic_group_assembler_rejects_incomplete_and_duplicate_groups():
+    from twinkle.sampler.sglang_sampler.weight_sync import AtomicGroupSpec, AtomicUnitAssembler
+
+    specs = (AtomicGroupSpec('pair', ('.a', '.b')),)
+    assembler = AtomicUnitAssembler(specs)
+    assert assembler.add('x.a', 1) is None
+    with pytest.raises(ValueError, match='incomplete'):
+        assembler.finish()
+
+    assembler = AtomicUnitAssembler(specs)
+    assert assembler.add('x.a', 1) is None
+    with pytest.raises(ValueError, match='duplicate'):
+        assembler.add('x.a', 2)
+
+
+def test_atomic_group_specs_covers_deepseek_fused_pairs():
+    from twinkle.sampler.sglang_sampler.weight_sync import atomic_group_specs
+
+    config = SimpleNamespace(model_type='deepseek_v4', q_lora_rank=128)
+    keys = {spec.key for spec in atomic_group_specs(config)}
+    assert {'self_attn_wqkv_a', 'self_attn_compressor', 'self_attn_q_lora_a_weight'} <= keys
+
+
+def test_atomic_group_specs_covers_glm5_q_lora_pair():
+    from twinkle.sampler.sglang_sampler.weight_sync import atomic_group_specs
+
+    config = SimpleNamespace(model_type='glm5_next',
+                             text_config=SimpleNamespace(model_type='glm5_next_text', q_lora_rank=1536))
+    specs = {spec.key: spec.suffixes for spec in atomic_group_specs(config)}
+    assert specs['self_attn_q_lora_a_weight'] == ('.self_attn.q_a_proj.weight',
+                                                 '.self_attn.kv_a_proj_with_mqa.weight')
+    assert specs['self_attn_q_lora_a_weight_scale_inv'] == (
+        '.self_attn.q_a_proj.weight_scale_inv', '.self_attn.kv_a_proj_with_mqa.weight_scale_inv')
+
+
+def test_atomic_group_specs_empty_for_qwen3_moe():
+    from twinkle.sampler.sglang_sampler.weight_sync import atomic_group_specs
+
+    config = SimpleNamespace(model_type='qwen3_moe', text_config=SimpleNamespace(model_type='qwen3_moe'))
+    assert atomic_group_specs(config) == ()
+
+
+def test_weight_update_session_brackets_begin_and_end_once(monkeypatch):
+    from twinkle.sampler.sglang_sampler.weight_sync import WeightUpdateSession
+
+    _, manager, events = _engine(monkeypatch, True)
+
+    async def run():
+        session = WeightUpdateSession(manager)
+        await session.open()
+        await session.open()
+        await session.close()
+        await session.close()
+
+    asyncio.run(run())
+    assert events == ['begin', 'end']
+    manager.begin_weight_update.assert_awaited_once()
+    manager.end_weight_update.assert_awaited_once()
+
+
+def test_weight_update_session_surfaces_refused_begin(monkeypatch):
+    from twinkle.sampler.sglang_sampler.weight_sync import WeightUpdateSession
+
+    _, manager, _ = _engine(monkeypatch, True)
+    manager.begin_weight_update.side_effect = None
+    manager.begin_weight_update.return_value = (False, 'cannot begin')
+    with pytest.raises(RuntimeError, match='cannot begin'):
+        asyncio.run(WeightUpdateSession(manager).open())
+    manager.end_weight_update.assert_not_awaited()
+
+
+def test_weight_update_session_close_can_retry_after_failure(monkeypatch):
+    from twinkle.sampler.sglang_sampler.weight_sync import WeightUpdateSession
+
+    _, manager, _ = _engine(monkeypatch, True)
+    manager.end_weight_update.side_effect = [RuntimeError('end failed'), (True, 'ok')]
+
+    async def run():
+        session = WeightUpdateSession(manager)
+        await session.open()
+        with pytest.raises(RuntimeError, match='end failed'):
+            await session.close()
+        assert session._opened
+        await session.close()
+        assert not session._opened
+        await session.close()
+
+    asyncio.run(run())
+    assert manager.end_weight_update.await_count == 2
+
+
+def test_delta_update_emits_round_markers(monkeypatch):
+    from twinkle.checkpoint_engine.delta.rollout.sglang_loader import LOADER_FQN
+    from twinkle.sampler.sglang_sampler.weight_sync import DELTA_STREAM_END_MARKER, DELTA_STREAM_START_MARKER
+
+    engine, manager, _ = _engine(monkeypatch, True)
+    requests = []
+
+    async def load(request, context):
+        requests.append(([name for name, _ in request.serialized_named_tensors[0]], request.load_format,
+                         request.flush_cache))
+        return True, 'ok'
+
+    manager.update_weights_from_tensor.side_effect = load
+    flushes = [([('a', torch.ones(1))], False), ([('b', torch.ones(1))], True)]
+    asyncio.run(engine.update_weights_delta(flushes))
+    assert requests == [([DELTA_STREAM_START_MARKER, 'a'], LOADER_FQN, False),
+                        (['b', DELTA_STREAM_END_MARKER], LOADER_FQN, True)]

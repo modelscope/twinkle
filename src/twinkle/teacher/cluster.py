@@ -7,7 +7,7 @@ from typing import Any
 
 from twinkle import remote_class, remote_function
 from twinkle.data_format import ground_truth
-from twinkle.processor.trajectory import response_positions
+from twinkle.processor.trajectory import has_privileged_context, response_positions
 from twinkle.utils import collect
 from .scorer import TeacherScorer
 from .types import TeacherScores
@@ -73,6 +73,8 @@ class TeacherCluster:
 
     def _features(self, inputs: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
         if self.privileged is None:
+            return list(inputs)
+        if not any(has_privileged_context(row) for row in inputs):
             return list(inputs)
         return list(collect(self.privileged(list(inputs))))
 

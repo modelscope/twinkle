@@ -52,6 +52,15 @@ def _logprob_text(item: Any, token_id: int) -> str:
     return text if isinstance(text, str) else str(token_id)
 
 
+def _set_ascend_weight_layout(engine_config: Dict[str, Any], backend: Optional[str]) -> None:
+    # vLLM-Ascend rejects FRACTAL_NZ on both wake_up and start_weight_update.
+    if (engine_config.get('enable_sleep_mode')
+            or backend == 'twinkle_delta_hccl') and Platform.device_prefix() == 'npu':
+        additional = dict(engine_config.get('additional_config') or {})
+        additional.setdefault('weight_nz_mode', 0)
+        engine_config['additional_config'] = additional
+
+
 def _filter_engine_config(
     engine_config: Dict[str, Any],
     valid_args,
@@ -392,6 +401,7 @@ class VLLMEngine(BaseSamplerEngine):
         if self.enable_sampling_replay:
             engine_config['enable_return_sampling_mask'] = True
             engine_config['logprobs_mode'] = 'processed_logprobs'
+        _set_ascend_weight_layout(engine_config, backend)
         valid_args = inspect.signature(AsyncEngineArgs).parameters.keys()
         # engine_kwargs are the caller's escape hatch: a key the installed vLLM does not know must
         # raise; twinkle's own injected keys are allowed to warn-and-drop in the filter below.

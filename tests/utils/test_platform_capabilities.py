@@ -236,9 +236,130 @@ def test_hccl_socket_env_scope_applies_the_layout_then_restores_the_environment(
     assert all(key not in os.environ for key in HCCL_SOCKET_ENV_KEYS)
 
 
+def test_ipc_logits_gate_and_handle_validation(monkeypatch):
+    from twinkle import Platform
+    from twinkle.utils import ipc
+
+    def platform(prefix, support):
+        return SimpleNamespace(device_prefix=lambda: prefix, supports_device_ipc=lambda: support)
+
+    for prefix, support, expected in (('cuda', True, True), ('cuda', False, False), ('npu', True, False),
+                                      ('mps', True, False)):
+        monkeypatch.setattr(Platform, 'get_platform', staticmethod(lambda p=prefix, s=support: platform(p, s)))
+        assert ipc.cuda_ipc_supported() is expected
+
+    monkeypatch.setattr(Platform, 'get_platform', staticmethod(lambda: platform('npu', True)))
+    with pytest.raises(RuntimeError, match='CUDA IPC'):
+        ipc.export_cuda_ipc_rows([])
+    with pytest.raises(ValueError, match='CUDA IPC handle'):
+        ipc.CudaIpcRef((None, ()), 'uuid').rebuild()
+
+
+def test_cuda_ipc_rebuild_and_batch_release(monkeypatch):
+    import torch
+
+    from twinkle.checkpoint_engine import ipc_handle
+    from twinkle.utils import ipc
+
+    released = []
+
+    class _Owner:
+        release_ipc_rows = SimpleNamespace(remote=released.append)
+
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda index: SimpleNamespace(uuid='gpu-uuid'))
+    monkeypatch.setattr(ipc_handle, 'rebuild_ipc', lambda handle, target: torch.ones(2, 3))
+    owner = _Owner()
+    refs = [
+        ipc.CudaIpcRef((lambda *args: None, [None] * 6 + [0]), 'gpu-uuid', row_key=f'row-{i}', owner=owner)
+        for i in range(2)
+    ]
+    for ref in refs:
+        assert ref.rebuild().shape == (2, 3)
+    assert released == []
+    ipc.release_cuda_ipc_refs(refs)
+    assert released == [['row-0', 'row-1']]
+
+
+def test_materialize_transport_kwargs_converts_rows_and_keeps_metadata(monkeypatch):
+    import numpy as np
+    import torch
+
+    from twinkle.utils.ipc import CudaIpcRef, materialize_transport_kwargs
+
+    monkeypatch.setattr(CudaIpcRef, 'rebuild', lambda self: torch.ones(2, 3))
+    meta = np.array(['a', 'b'])
+    kwargs = {
+        'teacher_logits': [np.arange(6, dtype=np.float16).reshape(2, 3), CudaIpcRef((None, ()), 'cpu')],
+        'topk': 2,
+        'meta': meta,
+    }
+    prepared = materialize_transport_kwargs(kwargs, {'logits': torch.zeros(1, 2, 3)}, [])
+    assert [type(row) for row in prepared['teacher_logits']] == [torch.Tensor, torch.Tensor]
+    assert prepared['teacher_logits'][0].dtype == torch.float16
+    assert prepared['teacher_logits'][1].shape == (2, 3)
+    assert prepared['topk'] == 2
+    assert prepared['meta'] is meta
+
+
+def test_materialize_transport_kwargs_releases_refs_on_failure(monkeypatch):
+    import torch
+
+    from twinkle.utils.ipc import CudaIpcRef, materialize_transport_kwargs
+
+    released = []
+
+    class _Owner:
+        release_ipc_rows = SimpleNamespace(remote=released.append)
+
+    def fail(self):
+        raise RuntimeError('rebuild failed')
+
+    monkeypatch.setattr(CudaIpcRef, 'rebuild', fail)
+    owner = _Owner()
+    kwargs = {
+        'teacher_logits': [
+            CudaIpcRef((None, ()), 'cpu', row_key='row-0', owner=owner),
+            CudaIpcRef((None, ()), 'cpu', row_key='row-1', owner=owner),
+        ]
+    }
+    with pytest.raises(RuntimeError, match='rebuild failed'):
+        materialize_transport_kwargs(kwargs, {'logits': torch.zeros(1, 2, 3)}, [])
+    assert released == [['row-0', 'row-1']]
+
+
 def test_hccl_socket_env_scope_restores_an_existing_layout(monkeypatch):
     monkeypatch.setenv('HCCL_IF_BASE_PORT', '11111')
     layout = dict(zip(HCCL_SOCKET_ENV_KEYS, ('22222', '42000-42511', '52000-52511'), strict=True))
     with hccl_socket_env_scope(layout):
         assert os.environ['HCCL_IF_BASE_PORT'] == '22222'
     assert os.environ['HCCL_IF_BASE_PORT'] == '11111'
+
+
+def test_vocab_parallel_row_transport_materialization_and_release(monkeypatch):
+    import torch
+
+    from twinkle.checkpoint_engine import ipc_handle
+    from twinkle.utils import ipc
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    released = []
+
+    class _Owner:
+        release_ipc_rows = SimpleNamespace(remote=released.append)
+
+    monkeypatch.setattr(torch.cuda, 'device_count', lambda: 1)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda index: SimpleNamespace(uuid='gpu-uuid'))
+    monkeypatch.setattr(ipc_handle, 'rebuild_ipc', lambda handle, target: torch.ones(2, 3))
+    owner = _Owner()
+    refs = [
+        ipc.CudaIpcRef((lambda *args: None, [None] * 6 + [0]), 'gpu-uuid', row_key=f'row-{i}', owner=owner)
+        for i in range(2)
+    ]
+    row = VocabParallelRow(refs)
+    prepared = ipc.materialize_transport_kwargs({'teacher_logits': [row]}, {'logits': torch.zeros(1)})
+    assert prepared['teacher_logits'][0] is row
+    assert released == []
+    tensor = ipc.materialize_transport_value(row)
+    assert tensor.shape == (2, 6)
+    assert released == [['row-0', 'row-1']]

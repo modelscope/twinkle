@@ -90,8 +90,9 @@ class TwinkleWorkerExtension:
     def __new__(cls, *args, **kwargs):
         from twinkle.patch.vllm_lora_weights import VLLMLoraWeights
         set_death_signal()
-        VLLMLoraWeights()(None)
-        config = getattr(kwargs.get('vllm_config'), 'weight_transfer_config', None)
+        vllm_config = kwargs.get('vllm_config')
+        VLLMLoraWeights()(None, lora_config=getattr(vllm_config, 'lora_config', None))
+        config = getattr(vllm_config, 'weight_transfer_config', None)
         if getattr(config, 'backend', None) == 'twinkle_delta_ipc':
             from .delta.transfer_engine import register_twinkle_delta_weight_transfer_engine
             register_twinkle_delta_weight_transfer_engine()
