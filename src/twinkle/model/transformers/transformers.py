@@ -207,6 +207,73 @@ def _fused_lm_head_context(model, loss_instance, labels, wants_logits):
     return apply_context(model, TransformersFusedCEPatch())
 
 
+def _derive_logps_flags(loss_instance, output_fields):
+    loss_require_logits = getattr(loss_instance, 'require_logits', False) or 'logits' in output_fields
+    loss_require_entropy = getattr(loss_instance, 'require_entropy', False) or 'entropies' in output_fields
+    loss_require_logps = (
+        getattr(loss_instance, 'require_logps', True) or bool({'logps', 'entropies'}.intersection(output_fields)))
+    return loss_require_logits, loss_require_entropy, loss_require_logps
+
+
+def _fused_logps_head(model):
+    """Return ``(lm_head, None)`` when the head supports fused logps, else ``(None, reason)``."""
+    transform = _post_head_logits_transform(model)
+    if transform is not None:
+        return None, f'post-head logits transform (config.{transform})'
+    from twinkle.patch.transformers_emb import get_lm_head_model
+    from twinkle.patch.transformers_fused_ce import _LM_HEADS
+    try:
+        lm_head_model = get_lm_head_model(model)
+    except Exception:  # noqa: BLE001 - fall back to the materialized path
+        return None, 'lm_head not found'
+    head = None
+    for name in _LM_HEADS:
+        if hasattr(lm_head_model, name):
+            head = getattr(lm_head_model, name)
+            break
+    if head is None:
+        return None, 'lm_head not found'
+    weight = getattr(head, 'weight', None)
+    if weight is None:
+        return None, 'lm_head has no weight'
+    if hasattr(head, 'base_layer') or any('lora' in name.lower() for name, _ in head.named_parameters()):
+        return None, 'LoRA-wrapped lm_head'
+    if getattr(head, 'quant_state', None) is not None or getattr(weight, 'quant_state', None) is not None:
+        return None, 'quantized lm_head'
+    if weight.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        return None, f'unsupported lm_head weight dtype {weight.dtype}'
+    if hasattr(weight, 'ds_id') and getattr(weight, 'requires_grad', False):
+        return None, 'trainable ZeRO-3 lm_head'
+    return head, None
+
+
+def _use_fused_logps(enabled, model, task, loss_instance, labels, return_logits, output_fields, enable_sampling_replay,
+                     loss_require_logps, loss_require_logits):
+    if not enabled or labels is None or getattr(loss_instance, 'fused_lm_head', False):
+        return False
+    if getattr(loss_instance, 'require_values', False):
+        return False
+    if not get_task_spec(task).requires_logps or not loss_require_logps:
+        return False
+    if loss_require_logits or return_logits or enable_sampling_replay:
+        return False
+    if {'logits', 'values'}.intersection(output_fields):
+        return False
+    head, reason = _fused_logps_head(model)
+    if head is None:
+        logger.warning_once('fused_log_probs falls back to materialized logits for %s: %s',
+                            type(model).__name__, reason)
+        return False
+    return True
+
+
+def _fused_head_context(model, loss_instance, labels, wants_logits, fused_logps):
+    if fused_logps:
+        from twinkle.patch.transformers_fused_ce import TransformersFusedCEPatch
+        return apply_context(model, TransformersFusedCEPatch())
+    return _fused_lm_head_context(model, loss_instance, labels, wants_logits)
+
+
 def _resolve_mm_graph_context(model, template):
     """Return a context manager that patches the model for multimodal uneven-graph protection.
 
@@ -409,6 +476,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             init_strategy: Optional[str] = None,
             use_liger_kernel: bool = False,
             liger_kernel_config: Optional[Dict[str, Any]] = None,
+            fused_log_probs: bool = False,
             kernels: Optional[List[str]] = None,
             **kwargs):
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
@@ -436,6 +504,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             self.model_arch[_role] = [_value] if isinstance(_value, str) else list(_value or [])
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
+        self._fused_log_probs = bool(fused_log_probs)
         self._router_replay_applied = False
         # pop: a readout-head attach request is not a from_pretrained argument. The full-tuner path has no
         # add_adapter_to_model(task=), so a seq_cls/reranker fallback threads its head here to attach before wrap.
@@ -1050,7 +1119,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                      return_logits,
                                      loss_instance,
                                      replay=None,
-                                     output_fields=frozenset()):
+                                     output_fields=frozenset(),
+                                     fused_logps=False):
         """Shared forward/forward_only tail: derive logps/entropy/values, then reclaim logits memory.
 
         ``replay`` is the ``(loss_mask, masked_labels, metadata)`` tuple from ``_prepare_sampling_replay``
@@ -1059,13 +1129,25 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """
         # HF ModelOutput can expose read-only properties that its item assignment sets as attributes.
         outputs = dict(outputs)
-        loss_require_logits = getattr(loss_instance, 'require_logits', False) or 'logits' in output_fields
-        loss_require_entropy = getattr(loss_instance, 'require_entropy', False) or 'entropies' in output_fields
-        loss_require_logps = (
-            getattr(loss_instance, 'require_logps', True) or bool({'logps', 'entropies'}.intersection(output_fields)))
+        loss_require_logits, loss_require_entropy, loss_require_logps = _derive_logps_flags(
+            loss_instance, output_fields)
         loss_require_values = getattr(loss_instance, 'require_values', False) or 'values' in output_fields
         if get_task_spec(task).requires_logps and labels is not None and loss_require_logps:
-            if replay is not None:
+            if fused_logps:
+                if loss_require_values:
+                    raise RuntimeError('fused_logps cannot produce the values channel required by this loss')
+                head = outputs.pop('lm_head', None)
+                if head is None:
+                    raise RuntimeError('fused_logps requested but the lm_head patch was not installed')
+                from twinkle.model.fused_log_probs import fused_log_probs_from_head
+                result = fused_log_probs_from_head(
+                    outputs['logits'], labels, head, temperature=temperature, return_entropy=loss_require_entropy)
+                if loss_require_entropy:
+                    outputs['logps'], outputs['entropies'] = result
+                else:
+                    outputs['logps'] = result
+                outputs['logits'] = None
+            elif replay is not None:
                 loss_mask, masked_labels, replay_metadata = replay
                 outputs['logps'] = replayed_selective_log_softmax(
                     logits=outputs['logits'],
@@ -1398,12 +1480,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # Per-forward task patches probe attributes DDP-wrapped models do not forward -- resolve on
         # the unwrapped module; hooks registered there still fire through the wrapper's forward.
         unwrapped_model = self.strategy.unwrap_model(self.model)
+        loss_require_logits, loss_require_entropy, loss_require_logps = _derive_logps_flags(
+            loss_instance, output_fields)
+        use_fused_logps = _use_fused_logps(self._fused_log_probs, unwrapped_model, task, loss_instance, labels,
+                                           return_logits, output_fields, enable_sampling_replay, loss_require_logps,
+                                           loss_require_logits)
         # The per-group multimodal pre-forward hook fires on every group's forward; the context tells
         # it which group this call selected (otherwise it falls back to the default group's template).
         with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
-                _fused_lm_head_context(unwrapped_model, loss_instance, labels,
-                                       return_logits or {'logits', 'logps', 'entropies', 'values'}.intersection(
-                                           output_fields) or enable_sampling_replay), \
+                _fused_head_context(unwrapped_model, loss_instance, labels,
+                                    return_logits or {'logits', 'logps', 'entropies', 'values'}.intersection(
+                                        output_fields) or enable_sampling_replay, use_fused_logps), \
                 _resolve_mm_graph_context(unwrapped_model, optimizer_config.template), \
                 self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
             with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
@@ -1426,6 +1513,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             loss_instance=loss_instance,
             replay=(replay_loss_mask, replay_masked_labels, replay_metadata) if enable_sampling_replay else None,
             output_fields=output_fields,
+            fused_logps=use_fused_logps,
         )
         return self._finalize_forward_outputs(
             inputs,
@@ -1663,12 +1751,17 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             lora_ctx = (
                 unwrapped_model.disable_adapter()
                 if disable_lora and isinstance(unwrapped_model, PeftModel) else contextlib.nullcontext())
+            loss_require_logits, loss_require_entropy, loss_require_logps = _derive_logps_flags(
+                loss_instance, output_fields)
+            use_fused_logps = _use_fused_logps(self._fused_log_probs, unwrapped_model, task, loss_instance, labels,
+                                               return_logits, output_fields, enable_sampling_replay, loss_require_logps,
+                                               loss_require_logits)
             # unwrapped on purpose: task patches probe attributes DDP does not forward; the per-group
             # multimodal hook resolves its group from adapter_name just the same.
             with get_task_spec_obj(task).transformers_context(unwrapped_model, template=optimizer_config.template), \
-                    _fused_lm_head_context(unwrapped_model, loss_instance, labels,
-                                           return_logits or {'logits', 'logps', 'entropies', 'values'}.intersection(
-                                               output_fields) or enable_sampling_replay), \
+                    _fused_head_context(unwrapped_model, loss_instance, labels,
+                                        return_logits or {'logits', 'logps', 'entropies', 'values'}.intersection(
+                                            output_fields) or enable_sampling_replay, use_fused_logps), \
                     lora_ctx, self._mm_forward_context(optimizer_config), self._compute_precision_autocast():
                 with self.sp_strategy.context() if self.sp_strategy is not None else contextlib.nullcontext():
                     # In eval mode use_cache defaults to True, and Transformers skips detecting
@@ -1690,6 +1783,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 loss_instance=loss_instance,
                 replay=(replay_loss_mask, replay_masked_labels, replay_metadata) if enable_sampling_replay else None,
                 output_fields=output_fields,
+                fused_logps=use_fused_logps,
             )
             return self._finalize_forward_outputs(
                 inputs,

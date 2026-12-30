@@ -122,6 +122,17 @@ class TestFindAllLinears:
         found = set(find_all_linears(self._model(), sub_module='language.layer'))
         assert found == {'q_proj', 'gate_proj'}
 
+    def test_linear_named_container_is_not_targeted(self):
+        class _LinearAttention(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(2, 2)
+
+        model = nn.Module()
+        model.self_attn = _LinearAttention()
+        assert set(find_all_linears(model)) == {'q_proj'}
+
 
 class TestFindNormAndEmbedding:
 

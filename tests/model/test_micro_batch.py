@@ -557,6 +557,46 @@ def test_forward_only_without_micro_batches_prepares_inputs_once():
     assert model.prepare_calls == 1
 
 
+@pytest.mark.parametrize('plan', [[[0]], [[0, 1]]])
+def test_merge_preserves_model_fields_for_one_in_order_batch(plan):
+    import torch
+    from twinkle.model.micro_batch import merge_micro_batch_outputs
+
+    # Qwen3-TTS has a generation counter, a scalar loss and residual outputs indexed by frame.
+    outputs = {
+        'generation_step': 0,
+        'talker_loss': torch.tensor(1.5),
+        'sub_talker_logits': torch.randn(5, 15, 32),
+        'sub_talker_labels': torch.zeros(5, 15, dtype=torch.long),
+    }
+    result = merge_micro_batch_outputs([outputs], plan)
+    assert result['generation_step'] == 0
+    for field in ('talker_loss', 'sub_talker_logits', 'sub_talker_labels'):
+        torch.testing.assert_close(result[field], outputs[field])
+
+
+@pytest.mark.parametrize('plan', [[[1, 0]], [[0], [1]]])
+def test_merge_still_requires_sample_alignment_for_reordering_or_splitting(plan):
+    import torch
+    from twinkle.model.micro_batch import merge_micro_batch_outputs
+
+    outputs = [{'frame_scores': torch.ones(5, 3)} for _ in plan]
+    with pytest.raises(ValueError, match='expected a sample dimension'):
+        merge_micro_batch_outputs(outputs, plan)
+
+
+def test_single_micro_batch_keeps_standard_field_checks_and_aux_scaling():
+    import torch
+    from twinkle.model.micro_batch import merge_micro_batch_outputs
+
+    with pytest.raises(ValueError, match='forward_only expects None'):
+        merge_micro_batch_outputs([{'past_key_values': (1,)}], [[0]])
+    with pytest.raises(ValueError, match='expected a sample dimension'):
+        merge_micro_batch_outputs([{'logits': torch.ones(3, 2, 4)}], [[0]])
+    result = merge_micro_batch_outputs([{'aux_loss': torch.tensor(4.)}], [[0]], micro_batch_scales=[.5])
+    assert result['aux_loss'].item() == 2.
+
+
 def test_merge_micro_batch_outputs_handles_nested_results():
     import torch
     from twinkle.model.micro_batch import merge_micro_batch_outputs
