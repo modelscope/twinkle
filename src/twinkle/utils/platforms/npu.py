@@ -133,7 +133,11 @@ def ensure_npu_backend() -> None:
 
 class NPU(Platform):
 
-    defer_megatron_imports = True
+    @staticmethod
+    def bootstrap() -> None:
+        from ._megatron_hook import install
+
+        install()
 
     @staticmethod
     def is_ipc_supported() -> bool:

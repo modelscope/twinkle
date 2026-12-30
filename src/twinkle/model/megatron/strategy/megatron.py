@@ -86,24 +86,6 @@ class MegatronStrategy:
     #: deprecated alias for ``use_megatron_fsdp``.
     _FSDP_KEYS = ('use_megatron_fsdp', 'use_custom_fsdp')
 
-    @staticmethod
-    def pipeline_layout_num_stages(layout: str) -> Optional[int]:
-        """Explicit layouts need MCore's parser even before a model exists."""
-        from importlib.util import find_spec
-
-        from twinkle.utils.megatron_adaptor import initialize_megatron_adaptor
-
-        # Config-only environments may not have Megatron installed.
-        if find_spec('megatron') is None:
-            return None
-        initialize_megatron_adaptor()
-        try:
-            from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
-        except ImportError:
-            return None
-
-        return PipelineParallelLayerLayout.get_num_stages_from_str(layout)
-
     @classmethod
     def uses_fsdp(cls, ddp_config: Optional[Dict[str, Any]]) -> bool:
         """Whether this ddp_config asks for Megatron-FSDP; public because the wrapper-class,

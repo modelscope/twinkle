@@ -7,6 +7,7 @@ from threading import RLock
 
 from twinkle import Platform
 from twinkle.utils import get_logger
+from twinkle.utils.platforms import _megatron_hook
 
 logger = get_logger()
 
@@ -45,11 +46,15 @@ def initialize_megatron_adaptor() -> None:
         if ('megatron.core' in sys.modules or 'mcore_bridge' in sys.modules) and 'megatron_adaptor' not in sys.modules:
             raise RuntimeError('Initialize the Megatron adaptor before importing megatron.core or mcore_bridge.')
         try:
+            _megatron_hook._state.loading = True
             _load_ma()
         except Exception:
             _failed = True
             raise
+        finally:
+            _megatron_hook._state.loading = False
         _active = True
+        _megatron_hook.uninstall()
         logger.info('Initialized MegatronAdaptor on Ascend.')
 
 

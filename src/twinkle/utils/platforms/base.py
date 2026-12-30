@@ -9,8 +9,6 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 class Platform(ABC):
 
     ray_resource_name: str | None = None
-    # The model process must install platform patches before importing MCore or its bridge.
-    defer_megatron_imports: bool = False
 
     @classmethod
     def ray_device_type(cls) -> str:
