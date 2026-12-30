@@ -56,6 +56,8 @@ class NpuEpExpertsGmm(EpExpertsGmm):
             # quantized types) falls back to the loop.
             if not isinstance(weight, torch.Tensor) or weight.__class__.__name__ == 'DTensor':
                 return f'{name} is {type(weight).__name__}, not a plain tensor'
+            if weight.device.type != 'npu':
+                return f'{name} is on {weight.device.type}, not NPU'
             if weight.ndim != 3 or not weight.dtype.is_floating_point:
                 return f'{name} has shape {tuple(weight.shape)} dtype {weight.dtype}'
         return None

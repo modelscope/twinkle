@@ -114,6 +114,7 @@ class MultiLoraMegatronModel(MegatronModel):
         task_head_loader: Optional[tuple] = None,
         num_labels: Optional[int] = None,
         max_num_labels: int = 100,
+        fused_log_probs: bool = False,
         **kwargs,
     ):
         # Set before importing the backend or creating a CUDA context.
@@ -142,6 +143,7 @@ class MultiLoraMegatronModel(MegatronModel):
         self.use_distributed_optimizer = False
         kwargs.pop('use_distributed_optimizer', None)
         self.variable_seq_lengths = kwargs.get('variable_seq_lengths', True)
+        self._fused_log_probs = bool(fused_log_probs)
         self.optimizer_group = {}
         # Popped here so neither key reaches MegatronStrategy / ModelConfig; mirrors the parent.
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))

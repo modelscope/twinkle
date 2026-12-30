@@ -119,6 +119,7 @@ def schedule_model(shared_model, monkeypatch):
     model.device_mesh = SimpleNamespace(world_size=2, cp_world_size=1, vpp_size=1,
                                         _get_dp_fsdp_world_size=lambda: 1)
     model._router_replay_enabled = False
+    model._fused_log_probs = False
     model._mtp = SimpleNamespace(note_num_microbatches=Mock())
     monkeypatch.setattr(model, '_mtp_training_enabled', lambda **kwargs: False)
     monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))

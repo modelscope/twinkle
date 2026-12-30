@@ -17,9 +17,16 @@ from twinkle.patch.gdn_padding_free import GatedDeltaNetPaddingFreePatch
 
 
 @pytest.fixture
-def tiny_model():
-    pytest.importorskip('transformers.models.qwen3_5.modeling_qwen3_5')
+def tiny_model(monkeypatch):
+    hf = pytest.importorskip('transformers.models.qwen3_5.modeling_qwen3_5')
     from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+    # All tiny models run on CPU, even when Transformers resolves optional CUDA kernels.
+    for name in ('causal_conv1d_fn', 'causal_conv1d_update',
+                 'torch_chunk_gated_delta_rule', 'torch_recurrent_gated_delta_rule'):
+        fn = getattr(hf, name, None)
+        if hasattr(fn, '__wrapped__'):
+            monkeypatch.setattr(hf, name, inspect.unwrap(fn))
 
     config = Qwen3_5TextConfig(
         vocab_size=32, hidden_size=16, intermediate_size=32, num_hidden_layers=1,
@@ -32,15 +39,6 @@ def tiny_model():
 
 @pytest.fixture
 def fake_ascend(monkeypatch):
-    # transformers>=5.20 resolves these modeling globals to fla/causal_conv1d accelerator
-    # kernels at import; unwrap to the torch reference so CPU tensors run the reference path.
-    if importlib.util.find_spec('transformers.models.qwen3_5.modeling_qwen3_5') is not None:
-        from transformers.models.qwen3_5 import modeling_qwen3_5 as hf
-        for name in ('causal_conv1d_fn', 'causal_conv1d_update',
-                     'torch_chunk_gated_delta_rule', 'torch_recurrent_gated_delta_rule'):
-            fn = getattr(hf, name, None)
-            if fn is not None and hasattr(fn, '__wrapped__'):
-                monkeypatch.setattr(hf, name, inspect.unwrap(fn))
     monkeypatch.setenv('TWINKLE_NPU_FLA', '1')
     monkeypatch.setattr(Platform, 'device_prefix', lambda: 'npu')
     monkeypatch.setattr(fla, 'is_npu_available', lambda: (True, None))
