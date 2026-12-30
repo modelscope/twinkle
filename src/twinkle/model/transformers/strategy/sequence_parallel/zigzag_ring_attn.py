@@ -61,19 +61,27 @@ class RingComm:
 
 
 def get_half_index(cu_seqlens, *, front: bool):
-    if len(cu_seqlens) == 2:
-        if front:
-            return slice(None, cu_seqlens[-1] // 2)
-        return slice(cu_seqlens[-1] // 2, None)
+    """The rows of the local block that belong to the front (or back) half of every sequence.
 
-    index = torch.zeros((cu_seqlens[-1].item(), ), dtype=torch.bool)
-    for i in range(len(cu_seqlens) - 1):
-        start, end = cu_seqlens[i], cu_seqlens[i + 1]
-        if front:
-            end = (start + end) // 2
-        else:
-            start = (start + end) // 2
-        index[start:end] = True
+    Every sequence is cut into two equal halves per rank, so an odd length has no such cut: refuse
+    it here, once per call, instead of letting the half-block helpers fail on a shape mismatch deep
+    inside the ring. Reading cu_seqlens once also keeps the per-sequence bounds on the host.
+    """
+    cu = cu_seqlens.tolist()
+    lengths = [end - start for start, end in zip(cu[:-1], cu[1:])]
+    if any(length % 2 for length in lengths):
+        raise ValueError('zigzag ring attention needs every sequence of the pack to have an even length after '
+                         f'the context-parallel split; got lengths {lengths}. Pad each sequence to a multiple '
+                         'of 2 * context_parallel_size.')
+    if len(cu) == 2:
+        mid = cu[-1] // 2
+        return slice(None, mid) if front else slice(mid, None)
+
+    index = torch.zeros(cu[-1], dtype=torch.bool)
+    for start, length in zip(cu[:-1], lengths):
+        half = length // 2
+        lo, hi = (start, start + half) if front else (start + half, start + length)
+        index[lo:hi] = True
     return index
 
 
@@ -176,7 +184,7 @@ def _resolve_backend(backend):
     return 'fa2', _flash_attn_varlen_forward, _flash_attn_varlen_backward
 
 
-def padding(tensor, padding_value, front, half_index):
+def padding(tensor, padding_value, half_index):
     """Scatter one zigzag half-block (``[seqlen / 2, *]``) back to its rows of the full local block,
     filling the other half with ``padding_value``. ``half_index`` selects the rows of ``tensor``:
     a slice for a single sequence, otherwise the bool mask from ``get_half_index``."""
@@ -189,7 +197,6 @@ def padding(tensor, padding_value, front, half_index):
         )
         out[half_index] = tensor
         return out
-    assert int(half_index.sum()) == tensor.shape[0]
     if half_index.device != tensor.device:
         half_index = half_index.to(device=tensor.device)
     out = torch.full(
@@ -198,8 +205,7 @@ def padding(tensor, padding_value, front, half_index):
         dtype=tensor.dtype,
         device=tensor.device,
     )
-    if torch.is_grad_enabled() and tensor.requires_grad:
-        return out.masked_scatter(half_index, tensor)
+    # ``out`` carries no gradient history, so the masked assignment records the scatter for autograd.
     out[half_index] = tensor
     return out
 
@@ -534,9 +540,9 @@ def zigzag_ring_flash_attn_varlen_backward(
 
         block_lse = block_lse.transpose(0, 1).unsqueeze(-1)
         if step > kv_comm.rank:
-            block_out = padding(block_out, 0, front=False, half_index=half_index1)
-            block_lse = padding(block_lse, -1e5, front=False, half_index=half_index1)
-            sig_diff = padding(sig_diff, 0, front=False, half_index=half_index1)
+            block_out = padding(block_out, 0, half_index1)
+            block_lse = padding(block_lse, -1e5, half_index1)
+            sig_diff = padding(sig_diff, 0, half_index1)
 
         out_lse.append((fout, flse, block_out, block_lse, sig_diff))
 
@@ -662,8 +668,9 @@ class ZigZagRingFlashAttnVarlenFunc(torch.autograd.Function):
         k = k.contiguous()
         v = v.contiguous()
         rp_world_size = dist.get_world_size(group)
-        half_index0 = get_half_index(cu_seqlens // rp_world_size, front=True)
-        half_index1 = get_half_index(cu_seqlens // rp_world_size, front=False)
+        local_cu_seqlens = cu_seqlens // rp_world_size
+        half_index0 = get_half_index(local_cu_seqlens, front=True)
+        half_index1 = get_half_index(local_cu_seqlens, front=False)
         out, softmax_lse = zigzag_ring_flash_attn_varlen_forward(
             group,
             q,
