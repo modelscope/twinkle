@@ -326,6 +326,7 @@ _default_adapter_name = ''
 @remote_class(execute='all')
 class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrainerMixin, MegatronDeltaBackend):
 
+    _twinkle_megatron_worker = True
     _mcore_async_queue = None
 
     def __repr__(self) -> str:
@@ -353,7 +354,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         nccl_comm_warmup: bool = False,
         attn_impl: Optional[str] = None,
         fused_log_probs: bool = False,
-        megatron_adaptor_config: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         # Must land before backend imports can create a CUDA context (the driver latches
@@ -368,7 +368,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         enable_expandable_segments_if_requested()
         requires('megatron_core')
-        initialize_megatron_adaptor(megatron_adaptor_config)
+        initialize_megatron_adaptor()
         nn.Module.__init__(self)
         from twinkle.patch.megatron_peft import MegatronPeft
 
@@ -2845,7 +2845,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         decision_spec = get_task_spec_obj('decision')
         for chunk in self.model:
             decision_spec.reactivate(chunk)
-        from mcore_bridge.utils import clear_frozen_quant_init_stash  # lazy: MindSpeed patch ordering
+        from mcore_bridge.utils import clear_frozen_quant_init_stash  # lazy: NPU patch ordering
         clear_frozen_quant_init_stash(self.model, logger=logger)
 
         # Create optimizer group for adapter

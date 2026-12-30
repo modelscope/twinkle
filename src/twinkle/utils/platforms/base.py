@@ -9,6 +9,8 @@ from typing import Any, Dict, List, Optional, Tuple, Type
 class Platform(ABC):
 
     ray_resource_name: str | None = None
+    # The model process must install platform patches before importing MCore or its bridge.
+    defer_megatron_imports: bool = False
 
     @classmethod
     def ray_device_type(cls) -> str:
@@ -300,8 +302,7 @@ class Platform(ABC):
     def configure_model_config(config: Any) -> None:
         """Mutate a Megatron ``ModelConfig`` in place before model construction.
 
-        Platforms whose mcore stack needs specific flags (e.g. MindSpeed's patched
-        TE attention) apply them here; the default is no-op.
+        Platforms can set runtime-specific flags here. The default is a no-op.
         """
 
     @staticmethod

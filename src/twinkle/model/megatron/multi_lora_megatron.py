@@ -114,7 +114,6 @@ class MultiLoraMegatronModel(MegatronModel):
         task_head_loader: Optional[tuple] = None,
         num_labels: Optional[int] = None,
         max_num_labels: int = 100,
-        megatron_adaptor_config: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
@@ -128,7 +127,7 @@ class MultiLoraMegatronModel(MegatronModel):
         else:
             os.environ.setdefault('CUDA_DEVICE_MAX_CONNECTIONS', '1')
         requires('megatron_core')
-        initialize_megatron_adaptor(megatron_adaptor_config)
+        initialize_megatron_adaptor()
         nn.Module.__init__(self)
         from twinkle.patch.megatron_peft import MegatronPeft
 

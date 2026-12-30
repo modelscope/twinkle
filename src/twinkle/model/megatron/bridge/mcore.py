@@ -66,8 +66,7 @@ class MCoreBridgeBackend:
         # fp4 primary-weight shards are too large to stage in host memory; build them on GPU.
         use_cpu_initialization = not bool(config_kwargs.get('fp4_param'))
         config_kwargs.pop('use_cpu_initialization', None)
-        # The driver filters bridge kwargs against its own megatron version; this worker may run another, so
-        # re-filter locally: an unsupported bare default drops here while an explicit request still raises.
+        # Validate against the worker's concrete config class, even when the driver has no bridge.
         import inspect
         _params = inspect.signature(config_cls.__init__).parameters
         if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _params.values()):
@@ -88,8 +87,6 @@ class MCoreBridgeBackend:
             **parallel_kwargs,
             **config_kwargs,
         )
-        # Platform hook: NPU's MindSpeed stack sets use_flash_attn and applies its
-        # runtime args here; no-op on every other platform.
         Platform.get_platform().configure_model_config(model_config)
         return model_config
 

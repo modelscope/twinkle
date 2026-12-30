@@ -26,6 +26,10 @@ def worker_setup_hook() -> None:
     # run_worker_setup_hook also makes the HF dynamic-modules cache importable (trust_remote_code).
     from twinkle.utils.loader import run_worker_setup_hook
 
+    if os.environ.get('TWINKLE_MEGATRON_WORKER') == '1':
+        from twinkle.utils.megatron_adaptor import initialize_megatron_adaptor
+
+        initialize_megatron_adaptor()
     run_worker_setup_hook()
 
 
@@ -925,6 +929,7 @@ class RayHelper:
         # Read the class name before _get_remote_component wraps it: afterwards it is Ray's
         # ActorClass and handles built from the same line would collide on the same name.
         class_name = worker_cls.__name__
+        megatron_worker = getattr(worker_cls, '_twinkle_megatron_worker', False)
         worker_cls = RayHelper._get_remote_component(worker_cls)
         group_name = group if isinstance(group, str) else group.name
         key = f'{group_name}-{class_name}-{instance_id}'
@@ -953,6 +958,7 @@ class RayHelper:
                 'CLUSTER_NAME': group_name,
                 'TWINKLE_NODE_IP': placement['node_ip'],
                 'WORKER_NAME': worker_name,
+                'TWINKLE_MEGATRON_WORKER': '1' if megatron_worker else '0',
                 'TWINKLE_MODE': 'ray',
                 _torch_setup.EXTRA_TORCH_KWARGS_ENV: _torch_setup.to_env_value(extra_torch_kwargs),
             })
