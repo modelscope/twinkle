@@ -28,8 +28,7 @@ def transformers_accepts_fa_varlen_kwargs() -> bool:
     import inspect
     from transformers import modeling_flash_attention_utils
 
-    forward = getattr(modeling_flash_attention_utils, '_flash_attention_forward', None)
-    return forward is not None and 'cu_seq_lens_q' in inspect.signature(forward).parameters
+    return 'cu_seq_lens_q' in inspect.signature(modeling_flash_attention_utils._flash_attention_forward).parameters
 
 
 @dataclass
@@ -715,19 +714,12 @@ class InputProcessor:
         hf_config = kwargs.get('hf_config')
         attn_implementation = getattr(hf_config, '_attn_implementation', None)
         is_gdn = bool(kwargs.get('gdn_padding_free_enabled', False))
-        # The metadata travels as model-forward kwargs, so the model must accept **kwargs as well: an
-        # explicit signature rejects the batch instead of ignoring the extra keys.
-        supported = (
-            is_flash_attention_implementation(attn_implementation) and kwargs.get('model_accepts_kwargs', False)
-            and transformers_accepts_fa_varlen_kwargs())
+        supported = is_flash_attention_implementation(attn_implementation) and transformers_accepts_fa_varlen_kwargs()
         if is_gdn and not supported:
-            raise RuntimeError(
-                'Transformers padding_free/packed batches require a FlashAttention backend, a model '
-                'forward that accepts **kwargs, and a transformers release whose '
-                f'_flash_attention_forward takes cu_seq_lens_q; got attn_implementation='
-                f'{attn_implementation!r}, model_accepts_kwargs={kwargs.get("model_accepts_kwargs", False)}. '
-                'SDPA/eager attention cannot isolate logical sequences after they are concatenated '
-                'into one physical row.')
+            raise RuntimeError('Transformers padding_free/packed batches require a FlashAttention backend whose '
+                               f'_flash_attention_forward takes cu_seq_lens_q; got attn_implementation='
+                               f'{attn_implementation!r}. SDPA/eager attention cannot isolate logical sequences '
+                               'after they are concatenated into one physical row.')
         padding_free = bool(self.padding_free or self._any_packing(inputs))
         if not padding_free or not supported:
             return inputs

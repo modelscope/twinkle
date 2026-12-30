@@ -64,7 +64,6 @@ from twinkle.utils.storage import is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from twinkle.utils.transformers_utils import (_full_param_shape, convert_weight_keys, ensure_input_embedding_vocab,
                                               filter_from_config_kwargs, revert_weight_chunks, unwrap_tokenizer)
-from twinkle.utils.utils import signature_info
 
 logger = get_logger()
 
@@ -867,11 +866,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             apply_patch(self.model, GatedDeltaNetPaddingFreePatch, hf_config=self.hf_config, enable_sp=False)
         self._gdn_padding_free_enabled = bool(getattr(self.model, '_twinkle_gdn_padding_free_patched', False))
 
-    def _model_accepts_kwargs(self) -> bool:
-        """Whether the model's own forward takes **kwargs: extra model inputs (the padding-free varlen
-        metadata) are rejected by an explicit signature rather than ignored."""
-        return signature_info(self.strategy.unwrap_model(self.model).forward)[0]
-
     def _get_default_group(self):
         """Get the only group, else return the default one"""
         if len(self.optimizer_group) == 1:
@@ -1461,7 +1455,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             hf_config=self.hf_config,
             enable_sp=getattr(self, '_enable_sp', False),
             gdn_padding_free_enabled=self._gdn_padding_free_enabled,
-            model_accepts_kwargs=self._model_accepts_kwargs(),
         )
         if self.sp_strategy is not None:
             inputs = self.sp_strategy.prepare_model_inputs(
@@ -1732,7 +1725,6 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 hf_config=self.hf_config,
                 enable_sp=getattr(self, '_enable_sp', False),
                 gdn_padding_free_enabled=self._gdn_padding_free_enabled,
-                model_accepts_kwargs=self._model_accepts_kwargs(),
             )
             if self.sp_strategy is not None:
                 inputs = self.sp_strategy.prepare_model_inputs(
