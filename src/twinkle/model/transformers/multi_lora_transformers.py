@@ -59,6 +59,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
             kernels: Optional[List[str]] = None,
+            fused_log_probs: bool = False,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -80,6 +81,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
+        # Inherited TransformersModel forwards read this; without it every multi-LoRA forward dies on
+        # AttributeError, and the caller's fused_log_probs would otherwise leak into from_pretrained.
+        self._fused_log_probs = bool(fused_log_probs)
         # This fork overrides __init__ wholesale, so it must set _acc_strategy and model_arch itself
         # (both read by inherited TransformersModel code); model_arch gets the base normalization.
         self._acc_strategy = acc_strategy
