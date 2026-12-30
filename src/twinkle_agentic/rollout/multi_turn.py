@@ -1035,9 +1035,9 @@ class MultiTurnRollout(_AgentProgramMixin):
                 result = self.on_episode_end(traj, self.env, ep.episode_id)
                 if isinstance(result, dict) and 'scores' in result:
                     scores = result['scores']
-                    if (not isinstance(scores, (list, tuple)) or not scores
-                            or any(isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s)
-                                   for s in scores)):
+                    if (not isinstance(scores, (list, tuple)) or not scores or any(
+                            isinstance(s, bool) or not isinstance(s, (int, float)) or not math.isfinite(s)
+                            for s in scores)):
                         raise ValueError(f'scores must be a non-empty list of finite numbers, got {scores!r}')
                     weights = self.episode_end_weights
                     if weights is not None and len(weights) != len(scores):

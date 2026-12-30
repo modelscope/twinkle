@@ -129,7 +129,11 @@ class RateLimiter:
                 pass
             logger.debug('[RateLimiter] Background cleanup task stopped')
 
-    async def check_and_record(self, token: str, input_tokens: int, *, apply_tps: bool = True) -> tuple[bool, str | None]:
+    async def check_and_record(self,
+                               token: str,
+                               input_tokens: int,
+                               *,
+                               apply_tps: bool = True) -> tuple[bool, str | None]:
         """Check if the request is allowed and record it if so; returns (allowed, reason).
 
         ``apply_tps=False`` skips the token-rate check for serial compute tasks: the serial queue

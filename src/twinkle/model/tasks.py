@@ -52,8 +52,8 @@ def native_classification_head_spec(config) -> Optional[dict]:
     model_type = getattr(config, 'model_type', None)
     if model_type is None or model_type not in MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES:
         return None
-    from transformers import AutoModelForSequenceClassification
     from accelerate import init_empty_weights
+    from transformers import AutoModelForSequenceClassification
     try:
         with init_empty_weights(include_buffers=False):
             model = AutoModelForSequenceClassification.from_config(config, trust_remote_code=True)

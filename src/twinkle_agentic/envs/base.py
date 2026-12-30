@@ -196,11 +196,10 @@ def _path_launcher(resolved: str, interpreter: str) -> str:
     normal script path, so cwd and the session env apply exactly as for inline source.
     """
     if interpreter == 'python':
-        return (
-            'import os, runpy, sys\n'
-            f'sys.path.insert(0, os.path.dirname({resolved!r}) or os.getcwd())\n'
-            f'sys.argv = [{resolved!r}]\n'
-            f'runpy.run_path({resolved!r}, run_name="__main__")\n')
+        return ('import os, runpy, sys\n'
+                f'sys.path.insert(0, os.path.dirname({resolved!r}) or os.getcwd())\n'
+                f'sys.argv = [{resolved!r}]\n'
+                f'runpy.run_path({resolved!r}, run_name="__main__")\n')
     return f'bash {shlex.quote(resolved)}\n'
 
 

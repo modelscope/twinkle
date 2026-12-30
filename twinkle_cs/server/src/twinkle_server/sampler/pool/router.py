@@ -137,8 +137,8 @@ def _check_template_request(body: SamplerSetTemplateRequest, args: SamplerArgs, 
         model = spec.get('model') if isinstance(spec, dict) else None
         info = spec.get('model_info') if isinstance(spec, dict) else None
         model_id_or_dir = model.get('model_id_or_dir') if isinstance(model, dict) else None
-        if (set(body.init_kwargs) == {'template_spec'} and isinstance(info, dict)
-                and isinstance(model_id_or_dir, str) and model_id_or_dir in (model_id, args.model_id)):
+        if (set(body.init_kwargs) == {'template_spec'} and isinstance(info, dict) and isinstance(model_id_or_dir, str)
+                and model_id_or_dir in (model_id, args.model_id)):
             return
         raise RequestRejectedError('Swift sampling requires a template spec for the deployed model')
 

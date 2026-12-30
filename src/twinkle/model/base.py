@@ -785,7 +785,10 @@ class TrainableModel(ABC):
             return {}
         tensors = list(chain(head.named_parameters(), head.named_buffers()))
         with self._params_read_scope([tensor for _name, tensor in tensors]):
-            return {f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu() for name, tensor in tensors}
+            return {
+                f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
+                for name, tensor in tensors
+            }
 
     def _task_head_carries_on_this_rank(self) -> bool:
         """Whether THIS rank is expected to hold the head at all. True by default;

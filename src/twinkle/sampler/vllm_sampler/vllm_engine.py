@@ -880,6 +880,7 @@ class VLLMEngine(BaseSamplerEngine):
         lora_name = str(lora_int_id)
 
         import json
+
         from twinkle.patch.vllm_lora_weights import is_3d_lora_weight
 
         with open(config_path) as f:

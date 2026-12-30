@@ -3424,12 +3424,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
     # (loop.resume() subscripts state['cur_step']); a lazy handle would return an un-collected callable.
     # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable:
     # a 132 GiB DeepSpeed checkpoint over NFS needs ~75 min (check_ckpt_list reads it once, load again).
-    @remote_function(
-        dispatch='all',
-        collect='first',
-        sync=True,
-        lazy_collect=False,
-        timeout=resume_timeout_s())
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=resume_timeout_s())
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.get('adapter_name', '')

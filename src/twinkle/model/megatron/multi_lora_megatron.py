@@ -661,12 +661,7 @@ class MultiLoraMegatronModel(MegatronModel):
     # subscripts state['cur_step']); a lazy callable default would break it.
     # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable
     # (TWINKLE_RESUME_TIMEOUT_S); a large checkpoint over NFS legitimately outlasts a fixed hour.
-    @remote_function(
-        dispatch='all',
-        collect='first',
-        sync=True,
-        lazy_collect=False,
-        timeout=resume_timeout_s())
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=resume_timeout_s())
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', None)
         self._check_adapter_valid(adapter_name)

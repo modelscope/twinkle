@@ -367,21 +367,21 @@ class AgentEnv(Env):
     def _resolve_script_path(self, state: AgentSandbox, code_path: str) -> str:
         # The driver cannot see the sandbox filesystem: resolve and validate inside the sandbox, then
         # run the resolved file. The resolver prints one marker line; anything else is a resolver failure.
-        resolver = (
-            'import os, sys\n'
-            'p = os.path.realpath(sys.argv[1])\n'
-            'w = os.path.realpath(sys.argv[2])\n'
-            'if p == w or p.startswith(w + os.sep):\n'
-            '    print("INSIDE:" + p)\n'
-            'elif not os.path.isfile(p):\n'
-            '    print("MISSING:" + p)\n'
-            'else:\n'
-            '    print("OK:" + p)\n')
+        resolver = ('import os, sys\n'
+                    'p = os.path.realpath(sys.argv[1])\n'
+                    'w = os.path.realpath(sys.argv[2])\n'
+                    'if p == w or p.startswith(w + os.sep):\n'
+                    '    print("INSIDE:" + p)\n'
+                    'elif not os.path.isfile(p):\n'
+                    '    print("MISSING:" + p)\n'
+                    'else:\n'
+                    '    print("OK:" + p)\n')
         command = (f'python3 -c {shlex.quote(resolver)} {shlex.quote(code_path)} '
                    f'{shlex.quote(self._workspace_dir)}')
         exit_code, output = state.execute(command, '/', self._command_timeout)
-        marker = next((line for line in reversed((output or '').splitlines())
-                       if line.startswith(('OK:', 'INSIDE:', 'MISSING:'))), '')
+        marker = next(
+            (line for line in reversed((output or '').splitlines()) if line.startswith(('OK:', 'INSIDE:', 'MISSING:'))),
+            '')
         if exit_code != 0 or not marker:
             raise RuntimeError(f'could not resolve check code_path {code_path!r} in the sandbox: '
                                f'exit {exit_code}; output: {(output or "")[-300:]}')

@@ -311,8 +311,8 @@ def _eval_one(check: Check, ctx: CheckContext) -> CheckOutcome:
         interpreter = 'shell' if kind == 'shell' else 'python'
         try:
             if ctx.env is not None:
-                code, out = ctx.env.run_script(ctx.episode_id, check.code, interpreter, check.timeout,
-                                               code_path=check.code_path)
+                code, out = ctx.env.run_script(
+                    ctx.episode_id, check.code, interpreter, check.timeout, code_path=check.code_path)
             else:
                 code, out = _run_local(ctx.workspace, check.code, interpreter, check.timeout, check.code_path)
         except Exception as e:  # noqa
