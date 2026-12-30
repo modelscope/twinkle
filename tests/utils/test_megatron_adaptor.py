@@ -93,19 +93,3 @@ def test_multilora_rejects_tokens_before_bootstrap(monkeypatch):
         unwrap(model.MultiLoraMegatronModel.__init__)(
             object(), 'unused', new_special_tokens=['extra'])
     assert not runtime._active
-
-
-def test_layout_initializes_before_parsing(npu, monkeypatch):
-    from types import SimpleNamespace
-    from twinkle.model.megatron.strategy import MegatronStrategy
-
-    module = 'megatron.core.transformer.pipeline_parallel_layer_layout'
-
-    def parse(layout):
-        npu.assert_called_once_with()
-        return layout.count('|') + 1
-
-    parser = SimpleNamespace(get_num_stages_from_str=parse)
-    monkeypatch.setitem(sys.modules, module, SimpleNamespace(PipelineParallelLayerLayout=parser))
-    monkeypatch.setattr(runtime.importlib.util, 'find_spec', lambda name: name if name != 'mindspeed' else None)
-    assert MegatronStrategy.pipeline_layout_num_stages('Et|tL') == 2

@@ -113,10 +113,10 @@ export MEGATRON_LM_PATH="$PWD/Megatron-LM"
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 ```
 
-本地训练和 Ray 的 Megatron Worker 会自动初始化，无需额外参数。若指定流水线布局，解析布局的进程也需要相同的运行环境。可在单独的 Python 进程中验证导入顺序。
+在 Ascend 上，导入 `twinkle.utils` 会注册一次性导入钩子。首次实际导入 `megatron.core` 或 `mcore_bridge` 时，Twinkle 会先初始化 MegatronAdaptor。若 Ray driver 在配置校验或模型构建时导入这些模块，也需要在 driver 上安装相同的依赖。仅查询模块是否可用不会加载适配器。请在新进程中验证。
 
 ```bash
-python -c "from twinkle.utils.megatron_adaptor import initialize_megatron_adaptor; initialize_megatron_adaptor(); import megatron.core, mcore_bridge"
+python -c "import sys, twinkle.utils, megatron.core, mcore_bridge; assert 'megatron_adaptor' in sys.modules"
 ```
 
 Ascend 950DT 搭配 fla-core 0.5.2 和 triton-ascend 3.6.0 时，Megatron 后端会自动使用 MegatronAdaptor 的 PyTorch GDN 实现。

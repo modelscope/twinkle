@@ -61,8 +61,6 @@ class _RecordingConfig:
 
 
 def test_configure_model_config_default_noop(monkeypatch):
-    assert not GPU.defer_megatron_imports
-    assert NPU.defer_megatron_imports
     config = _RecordingConfig()
     GPU.configure_model_config(config)
     assert config.use_flash_attn is False

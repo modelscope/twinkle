@@ -114,10 +114,10 @@ export MEGATRON_LM_PATH="$PWD/Megatron-LM"
 export ASCEND_RT_VISIBLE_DEVICES=0,1
 ```
 
-Local training and Ray Megatron workers initialize automatically. Explicit pipeline layouts also require this environment in the process that parses the layout. Check the import order in a fresh Python process.
+On Ascend, importing `twinkle.utils` registers a one-shot import hook. Twinkle initializes MegatronAdaptor before the first import of `megatron.core` or `mcore_bridge`. Install the same dependencies on the Ray driver if it imports these modules during config validation or model construction. Availability checks alone do not load the adaptor. Verify in a fresh process.
 
 ```bash
-python -c "from twinkle.utils.megatron_adaptor import initialize_megatron_adaptor; initialize_megatron_adaptor(); import megatron.core, mcore_bridge"
+python -c "import sys, twinkle.utils, megatron.core, mcore_bridge; assert 'megatron_adaptor' in sys.modules"
 ```
 
 On Ascend 950DT with fla-core 0.5.2 and triton-ascend 3.6.0, the Megatron backend automatically uses the PyTorch GDN implementation from MegatronAdaptor.

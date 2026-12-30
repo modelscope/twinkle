@@ -1,6 +1,6 @@
 # MegatronModel
 
-On Ascend, Twinkle initializes MegatronAdaptor in the local training process or Ray Megatron worker before loading MCore and the bridge. Install standalone MegatronAdaptor matching your MCore version. No adaptor option is required. Avoid importing MCore or the bridge before model construction.
+Ascend training requires standalone MegatronAdaptor matching MCore. Twinkle initializes it automatically for local training and Ray Megatron workers. If your application imports MCore or the bridge before model construction, import `twinkle.utils` first to register the NPU import hook.
 
 This model wraps Megatron's LLM and can launch the model with any TP/DP/CP/PP/EP combination.
 

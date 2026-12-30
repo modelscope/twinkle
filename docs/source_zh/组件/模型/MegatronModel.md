@@ -1,6 +1,6 @@
 # MegatronModel
 
-在 Ascend 上，Twinkle 会在本地训练进程或 Ray 的 Megatron Worker 中先初始化 MegatronAdaptor，再加载 MCore 和 bridge。请安装与 MCore 匹配的独立 MegatronAdaptor，无需传入适配器参数。请勿在模型构建前自行导入 MCore 或 bridge。
+Ascend 训练需要安装与 MCore 匹配的独立 MegatronAdaptor。Twinkle 在本地进程和 Ray 的 Megatron Worker 中自动初始化适配器。若应用需要提前导入 MCore 或 bridge，请先导入 `twinkle.utils` 注册 NPU 导入钩子。
 
 这个模型封装了 Megatron 的 LLM，并可以使用 TP/DP/CP/PP/EP 组合启动模型。
 
