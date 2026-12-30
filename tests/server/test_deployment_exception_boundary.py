@@ -130,6 +130,6 @@ def test_deployment_app_keeps_the_death_reason_of_a_dead_actor(monkeypatch):
 
     assert response.status_code == 500
     summary = response.json()['error']
-    assert summary.startswith('The actor died unexpectedly before finishing this task.')
+    assert summary.startswith('ActorDiedError: The actor died unexpectedly before finishing this task.')
     assert 'class_name: DataLoader' in summary and summary.endswith(reason)
     assert '\n' not in summary

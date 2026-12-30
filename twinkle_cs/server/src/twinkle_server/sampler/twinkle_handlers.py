@@ -22,7 +22,7 @@ from twinkle_server.lifecycle.submit import (backend_kwargs, checked_template_kw
                                              to_backend_inputs)
 from twinkle_server.sampler.submission import existing_sample, sample_submission
 from twinkle_server.sampler.weights import is_full_checkpoint, sample_with_checkpoint, sample_with_weights
-from twinkle_server.task_errors import task_error_payload
+from twinkle_server.task_errors import exception_summary, task_error_payload
 from twinkle_server.task_queue.types import SamplingTaskResult
 from twinkle_server.telemetry.correlation import MODEL_ID
 from twinkle_server.telemetry.tracing import traced_operation
@@ -195,7 +195,7 @@ async def _stream_queue(q, sentinel, request_id: str, total_timeout: float, sing
             if item == sentinel:
                 break
             if isinstance(item, Exception):
-                payload = task_error_payload(f'{type(item).__name__}: {item}', request_id=request_id, error_code=500)
+                payload = task_error_payload(exception_summary(item), request_id=request_id, error_code=500)
                 yield json.dumps(payload) + '\n'
                 break
             delta, reason = item

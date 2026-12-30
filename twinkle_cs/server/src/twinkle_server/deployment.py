@@ -11,12 +11,12 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from ray import serve
-from ray.exceptions import RayActorError, RayTaskError
+from ray.exceptions import RayError
 from twinkle_server.exceptions import (RateLimitExceededError, ResourceExhaustedError, ResourceQuotaExceededError,
                                        TwinkleServerError)
 from twinkle_server.middleware.auth import verify_request_token
 from twinkle_server.resources.allocation import CapacityUnavailableError
-from twinkle_server.task_errors import build_error_payload
+from twinkle_server.task_errors import build_error_payload, exception_summary
 from twinkle_server.telemetry.admission import record_admission_rejection
 from twinkle_server.telemetry.http_middleware import create_metrics_middleware
 from twinkle_server.telemetry.tracing import create_tracing_middleware
@@ -58,15 +58,6 @@ async def twinkle_server_error_handler(request: Request, exc: TwinkleServerError
         request_id=request_id,
     )
     return JSONResponse(status_code=exc.error_code, content=payload.model_dump(mode='json', exclude_none=True))
-
-
-def _unhandled_error_summary(exc: Exception) -> str:
-    # Ray puts the actionable part below the first line, which is all the payload keeps.
-    if isinstance(exc, RayTaskError) and isinstance(exc.cause, BaseException):
-        return f'{type(exc.cause).__name__}: {exc.cause}'
-    if isinstance(exc, RayActorError):
-        return ' '.join(line.strip() for line in str(exc).splitlines() if line.strip())
-    return str(exc) or exc.__class__.__name__
 
 
 # A body can produce hundreds of errors (one per element of a mis-typed tensor), and a
@@ -198,7 +189,7 @@ def build_deployment_app(
             # (Server category keeps the traceback).
             request_id = getattr(request.state, 'request_id', None) or ''
             payload = build_error_payload(
-                _unhandled_error_summary(exc),
+                exception_summary(exc) if isinstance(exc, RayError) else str(exc) or exc.__class__.__name__,
                 category=ErrorCategory.Server,
                 error_code=500,
                 request_id=request_id,

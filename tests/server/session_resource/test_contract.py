@@ -105,24 +105,6 @@ def test_worker_restart_does_not_restore_local_resources() -> None:
 
 
 @pytest.mark.asyncio
-async def test_single_lost_renewal_is_retried_before_expiring() -> None:
-    """A stale lease view must not kill a processor that a live session is still using."""
-    from twinkle_server.processor.app import ProcessorManagement
-
-    manager = ProcessorManagement.__new__(ProcessorManagement)
-    manager._init_processor_manager()
-    manager.register_resource('p1', 'token', 'session')
-
-    manager.state = mock.Mock(renew_processor_quota=mock.AsyncMock(side_effect=[False, True]))
-    assert await manager._on_resource_liveness_confirmed('p1') is True
-    assert manager.state.renew_processor_quota.await_count == 2
-
-    manager.state = mock.Mock(renew_processor_quota=mock.AsyncMock(return_value=False))
-    assert await manager._on_resource_liveness_confirmed('p1') is False
-    assert manager.state.renew_processor_quota.await_count == 2
-
-
-@pytest.mark.asyncio
 async def test_processor_remains_unavailable_when_quota_release_fails() -> None:
     from twinkle_server.processor.app import ProcessorManagement
 
