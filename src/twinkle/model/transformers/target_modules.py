@@ -74,13 +74,16 @@ def find_layers(model: nn.Module,
 def find_all_linears(model: nn.Module,
                      lm_head: str | None = None,
                      extra_layers: list[type] | None = None,
-                     sub_module: str | None = None) -> list[str]:
+                     sub_module: str | None = None,
+                     include_adapted: bool = False) -> list[str]:
     """Every LoRA-able linear leaf under ``model`` (or ``sub_module``), by class-name heuristic.
 
     Matching ``'linear' in class_name`` also catches parallel / fused linears defined in remote
     code. Output / classification / reward heads are excluded by name (``lm_head`` is the loader's
-    declared head name).
+    declared head name). ``include_adapted`` also counts a LoRA wrapper around a plain linear as a
+    leaf, so narrowing a tenant's targets on an already-patched multi-tenant model still sees them.
     """
+    from peft.tuners.tuners_utils import BaseTunerLayer
     if lm_head:
         lm_head_name = lm_head[lm_head.rfind('.') + 1:]
     else:
@@ -101,7 +104,12 @@ def find_all_linears(model: nn.Module,
         class_match = ('linear' in module_name
                        and all(linear_cls not in module_name for linear_cls in ignore_linear_cls)
                        and next(module.children(), None) is None)
-        if (extra_layers and isinstance(module, tuple(extra_layers)) or class_match) and all(
+        # A LoRA wrapper has children (base_layer / lora_A / ...), so the leaf test above skips it;
+        # for tenant narrowing on a patched model the wrapper itself is the linear to target.
+        adapted_linear = (
+            include_adapted and isinstance(module, BaseTunerLayer)
+            and isinstance(getattr(module, 'base_layer', None), nn.Linear))
+        if (extra_layers and isinstance(module, tuple(extra_layers)) or class_match or adapted_linear) and all(
                 layer not in name for layer in ignore_layers):
             return True
         return False
@@ -175,7 +183,7 @@ def get_multimodal_target_regex(model: nn.Module,
             # never adapt the read-out head.
             target_modules: list[str] = []
         else:
-            target_modules = find_all_linears(sub_module, lm_head, extra_layers)
+            target_modules = find_all_linears(sub_module, lm_head, extra_layers, include_adapted=True)
         rejected_pattern = rf'(?!({"|".join(rejected_modules)}))' if rejected_modules else ''
         module_pattern = rf'{rejected_pattern}{re.escape(module)}'
         # An empty relative name denotes the module itself, e.g. a Linear aligner.
