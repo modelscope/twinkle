@@ -11,6 +11,7 @@ Runs worker-side: under Ray the driver only holds a proxy model.
 from __future__ import annotations
 
 import re
+from peft.tuners.tuners_utils import BaseTunerLayer
 from torch import nn
 from typing import Any, Callable, Dict, List, Optional
 
@@ -71,6 +72,11 @@ def find_layers(model: nn.Module,
     return list(target_module_names)
 
 
+def _base_layer(module: nn.Module) -> nn.Module:
+    """Classify a preallocated PEFT slot by its original layer while retaining the slot's module path."""
+    return module.get_base_layer() if isinstance(module, BaseTunerLayer) else module
+
+
 def find_all_linears(model: nn.Module,
                      lm_head: str | None = None,
                      extra_layers: list[type] | None = None,
@@ -91,6 +97,7 @@ def find_all_linears(model: nn.Module,
     ignore_linear_cls = list(GLU_LINEAR_CLS) + list(NON_PLAIN_LINEAR_CLS)
 
     def _cond(name: str, module: nn.Module) -> bool:
+        module = _base_layer(module)
         module_name = module.__class__.__name__.lower()
         # Non-plain nn.Linear subclasses (block-diagonal grouped forward) can never carry the
         # standard LoRA residual -- exclude them even when extra_layers isinstance-matches them.
@@ -170,7 +177,7 @@ def get_multimodal_target_regex(model: nn.Module,
         if not isinstance(sub_module, nn.Module):
             logger.warning(f'multimodal target expansion: module {module!r} is not an nn.Module; skipped.')
             continue
-        if isinstance(sub_module, nn.Linear) and module.endswith('lm_head'):
+        if isinstance(_base_layer(sub_module), nn.Linear) and module.endswith('lm_head'):
             # A tower entry that IS the output head (some loaders list lm_head under language_model):
             # never adapt the read-out head.
             target_modules: list[str] = []
@@ -250,7 +257,6 @@ def expand_dense_all_linear(model: nn.Module, config, model_arch: dict[str, Any]
     if not _requests_all_linear(config):
         return
     target = config.target_modules
-    from peft.tuners.tuners_utils import BaseTunerLayer
     from transformers.pytorch_utils import Conv1D
 
     base_model = _unwrap_peft(model)
