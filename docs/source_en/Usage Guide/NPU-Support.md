@@ -120,36 +120,24 @@ On Ascend, importing `twinkle.utils` registers a one-shot import hook. Twinkle i
 python -c "import sys, twinkle.utils, megatron.core, mcore_bridge; assert 'megatron_adaptor' in sys.modules"
 ```
 
-On Ascend 950DT with fla-core 0.5.2 and triton-ascend 3.6.0, the Megatron backend automatically uses the PyTorch GDN implementation from MegatronAdaptor.
-
 ### 6. Qwen3.5/3.6 FLA and Triton-Ascend version pairing
 
-**Conditions for enabling FLA**
-
-Qwen3.5/3.6 need the following to use FLA (Flash Linear Attention) on the transformers backend:
-
-- Install `triton-ascend`
-- Install `flash-linear-attention` >= 0.5.2 (fla ships its own Ascend backend dispatch `fla/backends/triton_ascend`; no MindSpeed or vendor-specific Triton kernel is needed)
+For Qwen3.5/3.6 linear attention on Ascend, install matching FLA and Triton-Ascend packages on training nodes and the Ray driver. This example uses FLA 0.6.2 and triton-ascend 3.6.0 with a compatible PyTorch and torch_npu installation.
 
 ```bash
-pip install flash-linear-attention>=0.5.2
+python -m pip install "flash-linear-attention==0.6.2" "triton-ascend==3.6.0"
 ```
 
-Twinkle delegates Qwen3.5 FLA directly to the native fla operators (`fla.modules.convolution.causal_conv1d` and `fla.ops.gated_delta_rule.chunk_gated_delta_rule`). On NPU, the fla backend dispatch routes to the `triton_ascend` backend automatically. This matches what ms-swift does (`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` replaces the GDN implementation of MegatronAdaptor with the upstream fla `chunk_gated_delta_rule`).
+FLA 0.6.2 uses new import paths for causal convolution and L2 normalization. When older MCore or mcore-bridge releases miss these imports, Twinkle binds the missing references to native FLA operators. Check the active installation with the following commands.
 
-**Triton-Ascend version and CANN pairing**
+```python
+import fla
+from fla.modules.causal_conv1d import causal_conv1d
+from fla.modules.norm.l2norm import l2norm
+from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-| triton-ascend | CANN | Extra dependency |
-| --- | --- | --- |
-| 3.2.0 | 8.5.x | No need to install `triton` |
-| 3.2.1 | 9.0.0 | `triton` needs to be installed |
-
-> **Note**: If several fla versions are installed in the environment (for example, an old regular install shadows an editable install), make sure the version with the `triton_ascend` backend (>= 0.5.2) is loaded first. Verify with:
-> ```python
-> import fla; print(fla.__file__)  # should point to a 0.5.2+ install
-> from fla.ops.gated_delta_rule.backends import gdr_registry
-> print([b.backend_type for b in gdr_registry._get_sorted_backends()])  # should contain 'triton_ascend'
-> ```
+print(fla.__version__, fla.__file__)
+```
 
 ### 7. NPU patch environment variables
 

@@ -58,22 +58,6 @@ def test_mixed_install(npu, monkeypatch):
     npu.assert_not_called()
 
 
-@pytest.mark.parametrize('device,fla,triton,expected', [
-    ('Ascend950DT_9581', '0.5.2', '3.6.0', True),
-    ('Ascend910B', '0.5.2', '3.6.0', False),
-    ('Ascend950DT', '0.5.3', '3.6.0', False),
-    ('Ascend950DT', '0.5.2', '3.7.0', False),
-])
-def test_gdn_auto_fallback(monkeypatch, device, fla, triton, expected):
-    import torch
-    from twinkle.patch import megatron_gdn_npu as gdn
-
-    monkeypatch.setattr(torch, 'npu', Mock(get_device_name=lambda: device), raising=False)
-    packages = {'fla-core': fla, 'triton-ascend': triton}
-    monkeypatch.setattr(gdn.metadata, 'version', packages.__getitem__)
-    assert gdn._needs_torch_gdn() is expected
-
-
 def test_missing_adaptor(npu, monkeypatch):
     monkeypatch.setattr(runtime.importlib.util, 'find_spec', lambda name: None)
     with pytest.raises(ImportError, match='Install MegatronAdaptor'):

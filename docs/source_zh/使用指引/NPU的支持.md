@@ -119,36 +119,24 @@ export ASCEND_RT_VISIBLE_DEVICES=0,1
 python -c "import sys, twinkle.utils, megatron.core, mcore_bridge; assert 'megatron_adaptor' in sys.modules"
 ```
 
-Ascend 950DT 搭配 fla-core 0.5.2 和 triton-ascend 3.6.0 时，Megatron 后端会自动使用 MegatronAdaptor 的 PyTorch GDN 实现。
-
 ### 6. Qwen3.5/3.6 FLA 与 Triton-Ascend 版本配套
 
-**FLA 开启条件**
-
-Qwen3.5/3.6 在 transformers 后端使用 FLA（Flash Linear Attention）时，需要满足以下条件：
-
-- 安装 `triton-ascend`
-- 安装 `flash-linear-attention` >= 0.5.2（fla 自带 Ascend 后端 dispatch `fla/backends/triton_ascend`，无需 MindSpeed 或厂商自有 Triton kernel）
+在 Ascend 上使用 Qwen3.5/3.6 的线性注意力时，请在训练进程和 Ray driver 的环境中安装匹配的 FLA 与 Triton-Ascend。下例使用 FLA 0.6.2 和 triton-ascend 3.6.0，适用于已安装匹配版本 PyTorch 和 torch_npu 的环境。
 
 ```bash
-pip install flash-linear-attention>=0.5.2
+python -m pip install "flash-linear-attention==0.6.2" "triton-ascend==3.6.0"
 ```
 
-Twinkle 将 Qwen3.5 FLA 直接委托给 fla 原生算子（`fla.modules.convolution.causal_conv1d` 与 `fla.ops.gated_delta_rule.chunk_gated_delta_rule`）。在 NPU 上 fla 的 backend dispatch 会自动路由到 `triton_ascend` 后端。这与 ms-swift 的做法一致（`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` 用上游 fla 的 `chunk_gated_delta_rule` 替换 MegatronAdaptor 的 GDN 实现）。
+FLA 0.6.2 调整了因果卷积和 L2 归一化的导入路径。若旧版 MCore 或 mcore-bridge 未能导入这些算子，Twinkle 会将缺失的引用指向 FLA 的原生实现。可用以下命令核对当前环境。
 
-**Triton-Ascend 版本与 CANN 配套**
+```python
+import fla
+from fla.modules.causal_conv1d import causal_conv1d
+from fla.modules.norm.l2norm import l2norm
+from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-| triton-ascend | CANN | 额外依赖 |
-| --- | --- | --- |
-| 3.2.0 | 8.5.x | 不需要安装 `triton` |
-| 3.2.1 | 9.0.0 | 需要安装 `triton` |
-
-> **注意**：如环境中安装了多个 fla 版本（例如旧的常规安装遮蔽了 editable 安装），请确保带 `triton_ascend` 后端的版本（>= 0.5.2）优先加载。可通过以下命令验证：
-> ```python
-> import fla; print(fla.__file__)  # 应指向 0.5.2+ 的安装
-> from fla.ops.gated_delta_rule.backends import gdr_registry
-> print([b.backend_type for b in gdr_registry._get_sorted_backends()])  # 应包含 'triton_ascend'
-> ```
+print(fla.__version__, fla.__file__)
+```
 
 ### 7. NPU Patch 环境变量配置
 
