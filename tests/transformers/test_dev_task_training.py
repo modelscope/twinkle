@@ -7,6 +7,10 @@ import torch
 
 @pytest.mark.parametrize('task', ['embedding', 'reranker', 'seq_cls'])
 def test_dev_task_forward_backward_and_update(tmp_path, monkeypatch, task):
+    # The embedding training path pulls in mpi4py (an optional distributed dependency); skip when
+    # it is not installed rather than fail on a missing optional backend.
+    if task == 'embedding':
+        pytest.importorskip('mpi4py')
     from tokenizers import Tokenizer
     from tokenizers.models import WordPiece
     from transformers import (PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM,

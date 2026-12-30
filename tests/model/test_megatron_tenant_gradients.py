@@ -47,6 +47,7 @@ def shared_model():
     model.task_head_slots = None
     model.multi_adapter = SimpleNamespace(find_lora_by_tenant=lambda name: SimpleNamespace(adapter_name=name))
     model._tenant_grads = {}
+    model._fused_log_probs = False
     return model, chunk.proj.lora_A['left'].weight, chunk.proj.lora_A['right'].weight
 
 

@@ -3,7 +3,7 @@ import inspect
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -97,7 +97,7 @@ class CheckpointWriterRankTest(unittest.TestCase):
                     wrapper._task_head_state = Mock(return_value={})
                     wrapper.submit_async_write = Mock()
                     with patch(f'{module}.Platform.is_master', return_value=rank == 0), \
-                            patch(f'{module}.stage_checkpoint_args'), patch(f'{module}.rotate_checkpoints'):
+                            patch(f'{module}.stage_checkpoint_args'), patch('twinkle.model.base.rotate_checkpoints'):
                         result = inspect.unwrap(TransformersModel.save)(
                             wrapper, name='checkpoint-final', output_dir='/unused',
                             save_optimizer=True, async_save=async_save)
@@ -145,10 +145,10 @@ class CheckpointWriterRankTest(unittest.TestCase):
         wrapper._task_head_state = Mock(return_value={})
         wrapper.submit_async_write = Mock()
         target = 's3://test-bucket/output/checkpoint-1'
-        lease = Mock(path='/unused/staging', target=target, storage=SimpleNamespace(remote=True))
+        lease = MagicMock(path='/unused/staging', target=target, storage=SimpleNamespace(remote=True))
 
         with patch(f'{module}.Platform.is_master', return_value=False), \
-                patch(f'{module}.Storage.from_url') as storage:
+                patch('twinkle.model.base.Storage.from_url') as storage:
             storage.return_value.write_lease.return_value = lease
             result = inspect.unwrap(TransformersModel.save)(
                 wrapper, output_dir='s3://test-bucket/output', async_save=True)

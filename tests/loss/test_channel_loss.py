@@ -150,6 +150,7 @@ def test_transformers_forward_keeps_loss_metadata_out_of_model_call():
         readout_forward=TransformerStrategyBase.readout_forward.__get__(model))
     model._model_wrapped = True
     model._router_replay_enabled = False
+    model._fused_log_probs = False
     model._enable_sp = False
     model._gdn_padding_free_enabled = False
     model.sp_strategy = None

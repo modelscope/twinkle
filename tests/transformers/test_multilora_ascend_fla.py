@@ -191,6 +191,7 @@ def test_legacy_instance_callables(fake_ascend, monkeypatch):
     assert fake_ascend == []
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='GDN padding-free fla kernel requires CUDA tensors')
 def test_gdn_patch_preserves_decoder_recomputation(tiny_model, monkeypatch):
     decoder = tiny_model.model.layers[0]
     _preserve_patches(monkeypatch, decoder)
