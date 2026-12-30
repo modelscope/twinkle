@@ -5,7 +5,7 @@ from peft import LoraConfig
 
 import twinkle
 from twinkle import DeviceMesh, DeviceGroup, get_device_placement, get_logger
-from twinkle.advantage import GRPOAdvantage
+from twinkle.advantage import GRPOAdvantage, compute_advantages
 from twinkle.checkpoint_engine import CheckpointEngineManager
 from twinkle.data_format import SamplingParams
 from twinkle.dataloader import DataLoader
@@ -124,7 +124,7 @@ def main():
         device_mesh=model_mesh,
         remote_group='model',
     )
-    advantage_fn = GRPOAdvantage()
+    advantage_fn = GRPOAdvantage(num_generations=NUM_GENERATIONS)
     metrics = CompletionRewardMetric()
 
     sampling_params = SamplingParams(max_tokens=MAX_NEW_TOKENS, num_samples=1, logprobs=1)
@@ -171,7 +171,12 @@ def main():
             },
         )
 
-        advantages = advantage_fn(total_rewards, num_generations=NUM_GENERATIONS, scale='group').tolist()
+        advantages = compute_advantages(
+            total_rewards,
+            num_generations=NUM_GENERATIONS,
+            advantage_estimator=advantage_fn,
+            scale_rewards='group',
+        )
 
         # Split completions into mini-batches and run one optim step per mini-batch.
         total_completions = len(all_input_data)
