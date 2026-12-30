@@ -4,63 +4,71 @@ This document describes how to install and use the Twinkle framework in a Huawei
 
 ## Environment requirements
 
-The table shows a basic training setup. For vLLM inference, check the version combination in step 3 first.
+Twinkle supports Python `>=3.11,<3.14`. Use Python 3.11 for basic training. For Megatron or vLLM, start with a Python 3.12 environment.
 
-| Component | Version requirement | Description |
-|------|---------|------|
-| Python | >= 3.11, < 3.14 | Required by the Twinkle framework |
-| Ascend firmware and driver (HDK) | Latest version recommended | Hardware driver and firmware |
-| CANN toolkit | 8.5.1 or later | Heterogeneous computing architecture |
-| PyTorch | 2.7.1 | Deep learning framework |
-| torch_npu | 2.7.1 | PyTorch adapter plugin for Ascend |
+| Component | Suggested minimum for training | Training example | Ascend A2 (910B3) vLLM test environment |
+| --- | --- | --- | --- |
+| Python | 3.11 | 3.11 | 3.12 |
+| CANN | 8.5.1 | Match torch_npu | 9.2.1 |
+| PyTorch | 2.7.1 | 2.10.0 | 2.10.0 |
+| torch_npu | 2.7.1.post4 | 2.10.0.post4 | 2.10.0.post7 |
+| vLLM | Optional | — | 0.30.0 |
+| vLLM-Ascend | Optional | — | 0.30.0.post2 |
 
-**Important**:
-- Choose a PyTorch build compatible with your torch_npu release
-- Python 3.11 is recommended for the best compatibility
-- The CANN toolkit needs about 10GB+ of disk space
+Use the [Ascend PyTorch compatibility table](https://gitcode.com/Ascend/pytorch) to select a compatible driver, firmware, CANN, PyTorch and torch_npu combination. Check the pairing even when each component meets the minimum. The `.postN` suffix identifies a torch_npu patch release.
 
 ## Supported hardware
 
-Twinkle currently supports the following Ascend NPU devices:
-
-- Ascend 910 series
-- Other compatible Ascend accelerator cards
+This guide uses the Ascend 910 series as an example. The vLLM-Ascend pip instructions apply only to A2. For other devices, follow the official image or source build instructions.
 
 ## Installation steps
 
-### 1. Install the NPU environment (driver, CANN, torch_npu)
+### 1. Install the Ascend runtime
 
-Installing the NPU environment covers the Ascend driver, the CANN toolkit, PyTorch, and torch_npu.
+Follow the [CANN installation guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/softwareinst/instg/instg_0000.html) to install the driver, firmware, toolkit, operator package for your device and NNAL if needed. Load the environment in each new shell. Adjust these example paths for CANN 9.2 and NNAL to match your installation.
 
-**📖 Full installation tutorial**: [torch_npu official installation guide](https://gitcode.com/Ascend/pytorch/overview)
+```bash
+source /usr/local/Ascend/cann/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+```
 
-That document covers:
-- Ascend driver (HDK) installation steps
-- CANN toolkit installation steps
-- PyTorch and torch_npu installation steps
-- Version pairing notes
+Use the following packages for basic training. To reproduce the A2 inference environment above, change `torch_npu` to `2.10.0.post7` and use CANN 9.2.1.
 
-**Example training environment**
-- Python: 3.11
-- PyTorch: 2.7.1
-- torch_npu: 2.7.1
-- CANN: 8.5.1 or later
+```bash
+python -m pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
+  --index-url https://download.pytorch.org/whl/cpu
+python -m pip install torch_npu==2.10.0.post4 decorator \
+  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+```
 
 ### 2. Install Twinkle
-
-After the NPU environment is set up, install the Twinkle framework from source:
 
 ```bash
 git clone https://github.com/modelscope/twinkle.git
 cd twinkle
-pip install -e ".[transformers,ray]"
+python -m pip install -e .
 ```
 
 ### 3. Install vLLM and vLLM-Ascend (optional)
 
-For `vLLMSampler`, install matching vLLM and vLLM-Ascend builds following the
-[vLLM-Ascend release instructions](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2).
-The Ascend 910B3 tests used vLLM 0.30.0, vLLM-Ascend 0.30.0.post2, CANN 9.2.1, PyTorch 2.10.0 and torch_npu 2.10.0.post7.
+For `vLLMSampler`, Twinkle's `vllm` extra requires `>=0.29.0,<0.36.0`. This example uses [vLLM-Ascend 0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2). Install the system dependencies in the [official vLLM-Ascend 0.30.0 installation guide](https://docs.vllm.ai/projects/ascend/en/v0.30.0/getting_started/installation.html), then build vLLM without CUDA. The plugin provides Ascend support.
+
+> **Known dependency conflicts**
+>
+> vLLM 0.30.0 requires `fastapi>=0.133,<0.137`, while the plugin requires `fastapi<0.124`. In the A2 test environment, `triton-ascend==3.6.0.post2` requires `numpy==1.26.4`, while Twinkle requires `numpy>=2,<2.3`.
+>
+> The A2 smoke test used `fastapi==0.136.3` and `numpy==2.2.6` with these conflicts still present. Run the commands below in an isolated environment. Installing the plugin may downgrade both packages. Check the result with `pip check` and `pip show`.
+
+```bash
+VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.0 \
+  python -m pip install --no-binary vllm vllm==0.30.0 \
+  --extra-index-url https://download.pytorch.org/whl/cpu/
+python -m pip install vllm-ascend==0.30.0.post2 \
+  --extra-index-url https://download.pytorch.org/whl/cpu/ \
+  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+python -m pip show fastapi numpy
+python -m pip check
+```
 
 On Ascend, sleep mode and `twinkle_delta_hccl` weight transfers default `additional_config.weight_nz_mode` to `0`.
 Explicit settings take precedence. vLLM-Ascend 0.30 rejects nonzero values on wake-up or when starting a weight update.
@@ -95,87 +103,75 @@ Run the check:
 python verify_npu.py
 ```
 
-If the output shows `NPU available: True` and no error is raised, the installation succeeded.
-
-**Note**: Twinkle does not provide a Docker image for NPU yet, so manual installation is recommended. For containerized deployment, refer to the official images from the Ascend community.
-
-### 5. Install the Megatron backend dependencies
-
-**Recommended combination**:
-- Megatron-LM: `v0.15.3`
-- MindSpeed: `core_r0.15.3`
-- mcore-bridge: main branch or the version that Twinkle has currently verified
-
-**Installation steps**:
+If the script prints `NPU available: True` and the computation result, PyTorch can run on the NPU. If you installed vLLM, also check the package versions and confirm that the plugin detects `npu`.
 
 ```bash
-# 1. Get Megatron-LM and switch to the Twinkle-compatible version
-git clone https://github.com/NVIDIA/Megatron-LM.git
-cd Megatron-LM
-git checkout v0.15.3
-cd ..
+python - <<'PY'
+from importlib.metadata import version
+from vllm.platforms import current_platform
 
-# 2. Get and install MindSpeed
-git clone https://gitcode.com/Ascend/MindSpeed.git
-cd MindSpeed
-git checkout core_r0.15.3
-pip install -e .
-cd ..
-
-# 3. Get and install mcore-bridge
-git clone https://github.com/modelscope/mcore-bridge.git
-cd mcore-bridge
-pip install -e .
-cd ..
-
-# 4. Install Twinkle (if not installed yet)
-cd twinkle
-pip install -e ".[transformers,ray]"
+print(version("vllm"), version("vllm-ascend"), current_platform.device_type)
+assert current_platform.device_type == "npu"
+PY
 ```
 
-**Environment variables to set before running**:
+### 5. Install the Megatron backend dependencies (optional)
+
+This example follows the [MegatronAdaptor compatibility matrix](https://gitcode.com/Ascend/MegatronAdaptor/blob/core_r0.18.0/docs/en/release_notes_ma.md) and uses Python 3.12, CANN 9.2.x and PyTorch 2.10.0. Follow the [MegatronAdaptor installation guide](https://gitcode.com/Ascend/MegatronAdaptor/blob/core_r0.18.0/docs/en/install_guide.md) and [TransformerEngineNPU installation guide](https://gitcode.com/Ascend/TransformerEngineNPU/blob/26.2.0_release_v2.17/docs/en/install_guide.md) to prepare the build dependencies and Triton-Ascend 3.6.0.
+
+- If you share the environment with vLLM-Ascend 0.30.0.post2, keep the plugin's required `triton-ascend==3.6.0.post2`.
+- Install only TransformerEngineNPU on Ascend because NVIDIA Transformer Engine provides the same module name.
+- Twinkle loads MegatronAdaptor first and falls back to legacy MindSpeed only if MegatronAdaptor is absent.
+
+Install Megatron-Core 0.18.2 and the matching components from source.
 
 ```bash
-export PYTHONPATH=$PYTHONPATH:<path/to/Megatron-LM>
-export MEGATRON_LM_PATH=</path/to/Megatron-LM>
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+mkdir -p "$HOME/twinkle-npu"
+pushd "$HOME/twinkle-npu"
+git clone -b core_r0.18.0 https://gitcode.com/Ascend/MegatronAdaptor.git
+git clone -b 26.2.0_release_v2.17 https://gitcode.com/Ascend/TransformerEngineNPU.git
+git clone -b core_v0.18.2 https://github.com/NVIDIA/Megatron-LM.git
+git clone -b main https://github.com/modelscope/mcore-bridge.git
+
+python -m pip install -e ./MegatronAdaptor
+python -m pip install 'setuptools>=69.5.1' 'packaging>=26.2' einops nvdlfw_inspect
+python -m pip install --no-build-isolation -e ./TransformerEngineNPU
+python -m pip install -e ./Megatron-LM -e ./mcore-bridge
+
+export MEGATRON_LM_PATH="$PWD/Megatron-LM"
+export PYTHONPATH="$MEGATRON_LM_PATH${PYTHONPATH:+:$PYTHONPATH}"
+popd
 ```
 
-**How to verify**:
-
-Run a minimal import check first to confirm that the current environment can find MindSpeed / Megatron-LM:
+Import the modules in order and check that their paths point to the source trees above.
 
 ```bash
-python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron.utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
+python - <<'PY'
+import megatron_adaptor
+import megatron.core
+import transformer_engine
+import mcore_bridge
+
+for module in (megatron_adaptor, megatron.core, transformer_engine, mcore_bridge):
+    print(module.__name__, module.__file__)
+PY
 ```
-### 6. Qwen3.5/3.6 FLA and Triton-Ascend version pairing
 
-**Conditions for enabling FLA**
+### 6. Install FLA and Triton-Ascend for Qwen3.5/3.6
 
-Qwen3.5/3.6 need the following to use FLA (Flash Linear Attention) on the transformers backend:
+When training Qwen3.5/3.6 with the Transformers backend, you can use Flash Linear Attention (FLA) to accelerate GatedDeltaNet (GDN) layers. These layers require the NPU FLA kernels when you enable `packing` or `padding_free`.
 
-- Install `triton-ascend`
-- Install `flash-linear-attention` >= 0.5.2 (fla ships its own Ascend backend dispatch `fla/backends/triton_ascend`; no MindSpeed or vendor-specific Triton kernel is needed)
+See the [official FLA installation guide](https://github.com/fla-org/flash-linear-attention/blob/main/INSTALL.md#ascend-npu) to select a Triton-Ascend version compatible with CANN, PyTorch and torch_npu. Skip the first command if you already have a compatible version.
 
 ```bash
-pip install flash-linear-attention>=0.5.2
+python -m pip install triton-ascend --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple
+
+mkdir -p "$HOME/twinkle-npu"
+pushd "$HOME/twinkle-npu"
+git clone -b main https://github.com/fla-org/flash-linear-attention.git
+python -m pip install -e ./flash-linear-attention
+popd
 ```
-
-Twinkle delegates Qwen3.5 FLA directly to the native fla operators (`fla.modules.convolution.causal_conv1d` and `fla.ops.gated_delta_rule.chunk_gated_delta_rule`). On NPU, the fla backend dispatch routes to the `triton_ascend` backend automatically. This matches what ms-swift does (`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` replaces the GDN implementation of MegatronAdaptor/MindSpeed with the upstream fla `chunk_gated_delta_rule`).
-
-**Triton-Ascend version and CANN pairing**
-
-| triton-ascend | CANN | Extra dependency |
-| --- | --- | --- |
-| 3.2.0 | 8.5.x | No need to install `triton` |
-| 3.2.1 | 9.0.0 | `triton` needs to be installed |
-
-> **Note**: If several fla versions are installed in the environment (for example, an old regular install shadows an editable install), make sure the version with the `triton_ascend` backend (>= 0.5.2) is loaded first. Verify with:
-> ```python
-> import fla; print(fla.__file__)  # should point to a 0.5.2+ install
-> from fla.ops.gated_delta_rule.backends import gdr_registry
-> print([b.backend_type for b in gdr_registry._get_sorted_backends()])  # should contain 'triton_ascend'
-> ```
 
 ### 7. NPU patch environment variables
 
@@ -183,13 +179,13 @@ Twinkle enables the model-layer patches on NPU by default. You can control them 
 
 | Environment variable | Description | Default |
 | --- | --- | --- |
-| `TWINKLE_NPU_FLA` | Enables Qwen3.5 Flash Linear Attention; set to `0` to force the fallback to the torch implementation | `1` (enabled) |
+| `TWINKLE_NPU_FLA` | Set to `0` to disable the NPU FLA patch for Qwen3.5/3.6. Keep it enabled when using `packing` or `padding_free`. | `1` (enabled) |
 | `TWINKLE_NPU_GATED_RMSNorm_FP32` | Enables FP32 computation only for standard RMSNorm (`rms_norm`) on NPU | `0` (disabled) |
 
 **Usage example**:
 
 ```bash
-# turn off only FLA and keep the other fused operators
+# Disable the FLA patch only when both packing and padding_free are off
 export TWINKLE_NPU_FLA=0
 
 # run the NPU rms_norm kernel in FP32
@@ -198,7 +194,7 @@ export TWINKLE_NPU_GATED_RMSNorm_FP32=1
 
 ## Quick start
 
-The repository provides Megatron NPU smoke examples under [`cookbook/megatron/ascend/`](https://github.com/modelscope/twinkle/tree/main/cookbook/megatron/ascend). Go to that directory and run the dense model example:
+The repository provides Megatron NPU smoke examples under [`cookbook/megatron/ascend/`](https://github.com/modelscope/twinkle/tree/main/cookbook/megatron/ascend). Run the following commands from the Twinkle repository root to try the dense model example.
 
 ```bash
 cd cookbook/megatron/ascend
@@ -239,29 +235,12 @@ The NPU documentation does not provide a corresponding cookbook code snippet yet
 
 ### 1. torch_npu version mismatch
 
-**Problem**: A version incompatibility warning or error appears after torch_npu is installed.
-
-**Solution**:
-- Make sure the torch and torch_npu versions match exactly
-- Check that the CANN version is compatible with torch_npu
+Check the installed packages and dependencies, then verify CANN, PyTorch and torch_npu against the [Ascend PyTorch compatibility table](https://gitcode.com/Ascend/pytorch).
 
 ```bash
-# show the current versions
-python -c "import torch; import torch_npu; print(torch.__version__, torch_npu.__version__)"
-
-# reinstall the matching versions
-pip uninstall torch torch_npu -y
-pip install torch==2.7.1
-pip install torch_npu-2.7.1-cp311-cp311-linux_aarch64.whl
+python -m pip show torch torch-npu
+python -m pip check
 ```
-
-### 2. CANN toolkit version issues
-
-**Problem**: The CANN version is incompatible with torch_npu.
-
-**Solution**:
-- Refer to the [Ascend community version pairing table](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0015.html)
-- Install the matching CANN toolkit version
 
 ## Feature support
 
@@ -304,7 +283,7 @@ NPU smoke examples currently available:
 ## References
 
 - [Ascend community website](https://www.hiascend.com/)
-- [CANN software installation guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0001.html)
+- [CANN software installation guide](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/softwareinst/instg/instg_0000.html)
 - [torch_npu GitHub](https://github.com/Ascend/pytorch)
 - [Twinkle GitHub](https://github.com/modelscope/twinkle)
 - [Twinkle documentation](https://twinkle.readthedocs.io/)
