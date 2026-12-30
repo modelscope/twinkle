@@ -157,9 +157,9 @@ for module in (megatron_adaptor, megatron.core, transformer_engine, mcore_bridge
 PY
 ```
 
-### 6. 为 Qwen3.5/3.6 安装 FLA 和 Triton-Ascend
+### 6. 为 Qwen3.5/3.6/3.8/4.0 安装 FLA 和 Triton-Ascend
 
-在 Transformers 后端训练 Qwen3.5/3.6 时，可使用 FLA（Flash Linear Attention）加速 GatedDeltaNet（GDN）层。启用 `packing` 或 `padding_free` 时，GDN 层需要 NPU 版 FLA 算子。
+在 Transformers 后端，可使用 FLA（Flash Linear Attention）加速 Qwen3.5/3.6/3.8/4.0 模型中的 GatedDeltaNet（GDN）层。启用 `packing` 或 `padding_free` 时，GDN 层需要 NPU 版 FLA 算子。
 
 请参考 [FLA 官方安装指南](https://github.com/fla-org/flash-linear-attention/blob/main/INSTALL.md#ascend-npu)，选择与 CANN、PyTorch 和 torch_npu 配套的 Triton-Ascend。已安装兼容版本时，跳过第一条命令。
 
@@ -179,7 +179,7 @@ Twinkle 在 NPU 环境下默认启用模型层补丁，可通过以下环境变�
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `TWINKLE_NPU_FLA` | 设为 `0` 可关闭 Qwen3.5/3.6 的 NPU FLA 补丁。使用 `packing` 或 `padding_free` 时请保持启用 | `1`（启用） |
+| `TWINKLE_NPU_FLA` | 设为 `0` 可关闭 Qwen3.5/3.6/3.8/4.0 中 GDN 层的 NPU FLA 补丁。使用 `packing` 或 `padding_free` 时请保持启用 | `1`（启用） |
 | `TWINKLE_NPU_GATED_RMSNorm_FP32` | 仅对 NPU 上的普通 RMSNorm（`rms_norm`）启用 FP32 计算 | `0`（关闭） |
 
 **使用示例**：

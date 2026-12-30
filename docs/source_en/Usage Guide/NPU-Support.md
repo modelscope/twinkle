@@ -157,9 +157,9 @@ for module in (megatron_adaptor, megatron.core, transformer_engine, mcore_bridge
 PY
 ```
 
-### 6. Install FLA and Triton-Ascend for Qwen3.5/3.6
+### 6. Install FLA and Triton-Ascend for Qwen3.5/3.6/3.8/4.0
 
-When training Qwen3.5/3.6 with the Transformers backend, you can use Flash Linear Attention (FLA) to accelerate GatedDeltaNet (GDN) layers. These layers require the NPU FLA kernels when you enable `packing` or `padding_free`.
+On the Transformers backend, Flash Linear Attention (FLA) can accelerate GatedDeltaNet (GDN) layers in Qwen3.5/3.6/3.8/4.0 models. These layers require the NPU FLA kernels when you enable `packing` or `padding_free`.
 
 See the [official FLA installation guide](https://github.com/fla-org/flash-linear-attention/blob/main/INSTALL.md#ascend-npu) to select a Triton-Ascend version compatible with CANN, PyTorch and torch_npu. Skip the first command if you already have a compatible version.
 
@@ -179,7 +179,7 @@ Twinkle enables the model-layer patches on NPU by default. You can control them 
 
 | Environment variable | Description | Default |
 | --- | --- | --- |
-| `TWINKLE_NPU_FLA` | Set to `0` to disable the NPU FLA patch for Qwen3.5/3.6. Keep it enabled when using `packing` or `padding_free`. | `1` (enabled) |
+| `TWINKLE_NPU_FLA` | Set to `0` to disable the NPU FLA patch for GDN layers in Qwen3.5/3.6/3.8/4.0. Keep it enabled when using `packing` or `padding_free`. | `1` (enabled) |
 | `TWINKLE_NPU_GATED_RMSNorm_FP32` | Enables FP32 computation only for standard RMSNorm (`rms_norm`) on NPU | `0` (disabled) |
 
 **Usage example**:
