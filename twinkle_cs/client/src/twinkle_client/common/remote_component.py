@@ -13,10 +13,6 @@ from twinkle_client.http import ClientTransport
 from twinkle_client.http.client import DEFAULT_TIMEOUT
 from twinkle_client.http.context import capture_transport
 
-# Creating a processor starts a fresh worker process: importing torch alone takes ~25s on NPU,
-# and several creations can overlap for concurrent users. The generic read timeout is too tight.
-_PROCESSOR_CREATE_TIMEOUT = 300.0
-
 
 class RemoteComponent:
     """Bind one remote component id to one captured transport.
@@ -37,8 +33,7 @@ class RemoteComponent:
     ) -> None:
         self._transport = capture_transport(transport)
         body = build_request(ProcessorCreateRequest, processor_type=processor_type, class_type=class_type, **kwargs)
-        response = self._transport.post_model(
-            self._transport.url('processor/twinkle/create'), body, timeout=_PROCESSOR_CREATE_TIMEOUT)
+        response = self._transport.post_model(self._transport.url('processor/twinkle/create'), body)
         self.processor_id = ProcessorCreateResponse(**response.json()).processor_id
 
     def _call(self, function: str, http_timeout: Any = DEFAULT_TIMEOUT, /, **kwargs: Any) -> Any:
