@@ -35,6 +35,9 @@ def has_native_classification_head(model) -> bool:
     return any(getattr(model, name, None) is not None for name in NATIVE_HEAD_MODULE_NAMES)
 
 
+_NATIVE_HEAD_SPEC_CACHE: dict = {}
+
+
 def native_classification_head_spec(config) -> Optional[dict]:
     """The family's own classification head as ``{'name', 'bias'}``, or ``None`` when transformers
     maps no ``*ForSequenceClassification`` class for this config (the generation-class fallback that
@@ -45,15 +48,30 @@ def native_classification_head_spec(config) -> Optional[dict]:
     attached head built from this spec is key- and shape-identical to the native ``modules_to_save``
     head, so local-native and remote-attached checkpoints interchange. ``None`` means the attached
     head keeps its own default (``classifier`` with bias).
+
+    Resolved once per distinct config: the resolution constructs the whole seq_cls class, which is
+    too expensive to repeat for every adapter of a multi-tenant host or every webui preview.
     """
-    import torch.nn as nn
     from transformers.models.auto.modeling_auto import MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
 
     model_type = getattr(config, 'model_type', None)
     if model_type is None or model_type not in MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES:
         return None
+    try:
+        key = (type(config).__name__, config.to_json_string())
+    except Exception:
+        # A config that cannot be serialized still resolves; it just is not cached.
+        return _resolve_native_head_spec(config)
+    if key not in _NATIVE_HEAD_SPEC_CACHE:
+        _NATIVE_HEAD_SPEC_CACHE[key] = _resolve_native_head_spec(config)
+    return _NATIVE_HEAD_SPEC_CACHE[key]
+
+
+def _resolve_native_head_spec(config) -> Optional[dict]:
+    import torch.nn as nn
     from accelerate import init_empty_weights
     from transformers import AutoModelForSequenceClassification
+
     try:
         with init_empty_weights(include_buffers=False):
             model = AutoModelForSequenceClassification.from_config(config, trust_remote_code=True)
