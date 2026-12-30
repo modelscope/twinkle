@@ -14,7 +14,7 @@ BATCH_SIZE = 8
 MAX_STEPS = 10
 
 # Keep the same 8-card TP/PP/DP layout as the GPU reference script, but run it
-# through the NPU backend to validate Megatron + MindSpeed integration.
+# through the NPU backend to validate Megatron + MegatronAdaptor integration.
 device_mesh = DeviceMesh.from_sizes(dp_size=2, tp_size=2, pp_size=2, device_type='npu')
 twinkle.initialize(mode='local', global_device_mesh=device_mesh)
 

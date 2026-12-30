@@ -54,3 +54,18 @@ def test_ray_mode_refuses_a_torchrun_driver(monkeypatch):
     with pytest.raises(ValueError, match='cannot be started by torchrun'):
         twinkle.initialize(mode='ray')
     monkeypatch.delenv('TORCHELASTIC_USE_AGENT_STORE')
+
+
+@pytest.mark.parametrize('megatron', [True, False])
+def test_worker_bootstrap_before_plugins(monkeypatch, megatron):
+    from twinkle.infra._ray import ray_helper
+    from twinkle.utils import loader, megatron_adaptor
+
+    calls = []
+    monkeypatch.setenv('TWINKLE_NODE_IP', '127.0.0.1')
+    monkeypatch.setenv('TWINKLE_MEGATRON_WORKER', '1' if megatron else '0')
+    monkeypatch.setattr(ray_helper, '_allocation_address', lambda: '127.0.0.1')
+    monkeypatch.setattr(megatron_adaptor, 'initialize_megatron_adaptor', lambda: calls.append('init'))
+    monkeypatch.setattr(loader, 'run_worker_setup_hook', lambda: calls.append('plugins'))
+    ray_helper.worker_setup_hook()
+    assert calls == (['init', 'plugins'] if megatron else ['plugins'])

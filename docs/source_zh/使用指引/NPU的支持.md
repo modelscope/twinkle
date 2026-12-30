@@ -100,53 +100,27 @@ python verify_npu.py
 
 ### 5. 安装 Megatron 后端依赖
 
-**推荐组合**：
-- Megatron-LM: `v0.15.3`
-- MindSpeed: `core_r0.15.3`
-- mcore-bridge: 主分支或当前 Twinkle 验证过的版本
-
-**安装步骤**：
+请在每个训练节点使用独立的 MegatronAdaptor 环境。请勿混装 MindSpeed，因为 MegatronAdaptor 会自动加载它，导致两套补丁同时生效。请先按 [MegatronAdaptor 安装说明](https://gitcode.com/Ascend/MegatronAdaptor) 配好 PyTorch、torch_npu、Triton-Ascend 和 TransformerEngineNPU。以下以 MCore 0.18 系列为例。
 
 ```bash
-# 1. 获取 Megatron-LM，并切到 Twinkle 兼容版本
-git clone https://github.com/NVIDIA/Megatron-LM.git
-cd Megatron-LM
-git checkout v0.15.3
-cd ..
-
-# 2. 获取并安装 MindSpeed
-git clone https://gitcode.com/Ascend/MindSpeed.git
-cd MindSpeed
-git checkout core_r0.15.3
-pip install -e .
-cd ..
-
-# 3. 获取并安装 mcore-bridge
+git clone -b core_v0.18.2 https://github.com/NVIDIA/Megatron-LM.git
+git clone -b core_r0.18.0 https://gitcode.com/Ascend/MegatronAdaptor.git
 git clone https://github.com/modelscope/mcore-bridge.git
-cd mcore-bridge
-pip install -e .
-cd ..
-
-# 4. 安装 Twinkle（如果还没有安装）
-cd twinkle
-pip install -e ".[transformers,ray]"
+pip install -e ./MegatronAdaptor
+pip install --no-deps -e ./Megatron-LM
+pip install -e ./mcore-bridge
+export MEGATRON_LM_PATH="$PWD/Megatron-LM"
+export ASCEND_RT_VISIBLE_DEVICES=0,1
 ```
 
-**运行前环境变量**：
+本地训练和 Ray 的 Megatron Worker 会自动初始化，无需额外参数。若指定流水线布局，解析布局的进程也需要相同的运行环境。可在单独的 Python 进程中验证导入顺序。
 
 ```bash
-export PYTHONPATH=$PYTHONPATH:<path/to/Megatron-LM>
-export MEGATRON_LM_PATH=</path/to/Megatron-LM>
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python -c "from twinkle.utils.megatron_adaptor import initialize_megatron_adaptor; initialize_megatron_adaptor(); import megatron.core, mcore_bridge"
 ```
 
-**验证方式**：
+Ascend 950DT 搭配 fla-core 0.5.2 和 triton-ascend 3.6.0 时，Megatron 后端会自动使用 MegatronAdaptor 的 PyTorch GDN 实现。
 
-先跑一个最小导入检查，确认 MindSpeed / Megatron-LM 可以被当前环境找到：
-
-```bash
-python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron.utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
-```
 ### 6. Qwen3.5/3.6 FLA 与 Triton-Ascend 版本配套
 
 **FLA 开启条件**
@@ -160,7 +134,7 @@ Qwen3.5/3.6 在 transformers 后端使用 FLA（Flash Linear Attention）时，�
 pip install flash-linear-attention>=0.5.2
 ```
 
-Twinkle 将 Qwen3.5 FLA 直接委托给 fla 原生算子（`fla.modules.convolution.causal_conv1d` 与 `fla.ops.gated_delta_rule.chunk_gated_delta_rule`）。在 NPU 上 fla 的 backend dispatch 会自动路由到 `triton_ascend` 后端。这与 ms-swift 的做法一致（`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` 用上游 fla 的 `chunk_gated_delta_rule` 替换 MegatronAdaptor/MindSpeed 的 GDN 实现）。
+Twinkle 将 Qwen3.5 FLA 直接委托给 fla 原生算子（`fla.modules.convolution.causal_conv1d` 与 `fla.ops.gated_delta_rule.chunk_gated_delta_rule`）。在 NPU 上 fla 的 backend dispatch 会自动路由到 `triton_ascend` 后端。这与 ms-swift 的做法一致（`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` 用上游 fla 的 `chunk_gated_delta_rule` 替换 MegatronAdaptor 的 GDN 实现）。
 
 **Triton-Ascend 版本与 CANN 配套**
 

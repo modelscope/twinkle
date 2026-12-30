@@ -101,53 +101,27 @@ If the output shows `NPU available: True` and no error is raised, the installati
 
 ### 5. Install the Megatron backend dependencies
 
-**Recommended combination**:
-- Megatron-LM: `v0.15.3`
-- MindSpeed: `core_r0.15.3`
-- mcore-bridge: main branch or the version that Twinkle has currently verified
-
-**Installation steps**:
+Use standalone MegatronAdaptor on every training node. Keep MindSpeed out of this environment because MegatronAdaptor automatically loads it when present and both patch sets would run. Follow the [MegatronAdaptor instructions](https://gitcode.com/Ascend/MegatronAdaptor) for PyTorch, torch_npu, Triton-Ascend and TransformerEngineNPU. This example targets the MCore 0.18 release line.
 
 ```bash
-# 1. Get Megatron-LM and switch to the Twinkle-compatible version
-git clone https://github.com/NVIDIA/Megatron-LM.git
-cd Megatron-LM
-git checkout v0.15.3
-cd ..
-
-# 2. Get and install MindSpeed
-git clone https://gitcode.com/Ascend/MindSpeed.git
-cd MindSpeed
-git checkout core_r0.15.3
-pip install -e .
-cd ..
-
-# 3. Get and install mcore-bridge
+git clone -b core_v0.18.2 https://github.com/NVIDIA/Megatron-LM.git
+git clone -b core_r0.18.0 https://gitcode.com/Ascend/MegatronAdaptor.git
 git clone https://github.com/modelscope/mcore-bridge.git
-cd mcore-bridge
-pip install -e .
-cd ..
-
-# 4. Install Twinkle (if not installed yet)
-cd twinkle
-pip install -e ".[transformers,ray]"
+pip install -e ./MegatronAdaptor
+pip install --no-deps -e ./Megatron-LM
+pip install -e ./mcore-bridge
+export MEGATRON_LM_PATH="$PWD/Megatron-LM"
+export ASCEND_RT_VISIBLE_DEVICES=0,1
 ```
 
-**Environment variables to set before running**:
+Local training and Ray Megatron workers initialize automatically. Explicit pipeline layouts also require this environment in the process that parses the layout. Check the import order in a fresh Python process.
 
 ```bash
-export PYTHONPATH=$PYTHONPATH:<path/to/Megatron-LM>
-export MEGATRON_LM_PATH=</path/to/Megatron-LM>
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python -c "from twinkle.utils.megatron_adaptor import initialize_megatron_adaptor; initialize_megatron_adaptor(); import megatron.core, mcore_bridge"
 ```
 
-**How to verify**:
+On Ascend 950DT with fla-core 0.5.2 and triton-ascend 3.6.0, the Megatron backend automatically uses the PyTorch GDN implementation from MegatronAdaptor.
 
-Run a minimal import check first to confirm that the current environment can find MindSpeed / Megatron-LM:
-
-```bash
-python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron.utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
-```
 ### 6. Qwen3.5/3.6 FLA and Triton-Ascend version pairing
 
 **Conditions for enabling FLA**
@@ -161,7 +135,7 @@ Qwen3.5/3.6 need the following to use FLA (Flash Linear Attention) on the transf
 pip install flash-linear-attention>=0.5.2
 ```
 
-Twinkle delegates Qwen3.5 FLA directly to the native fla operators (`fla.modules.convolution.causal_conv1d` and `fla.ops.gated_delta_rule.chunk_gated_delta_rule`). On NPU, the fla backend dispatch routes to the `triton_ascend` backend automatically. This matches what ms-swift does (`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` replaces the GDN implementation of MegatronAdaptor/MindSpeed with the upstream fla `chunk_gated_delta_rule`).
+Twinkle delegates Qwen3.5 FLA directly to the native fla operators (`fla.modules.convolution.causal_conv1d` and `fla.ops.gated_delta_rule.chunk_gated_delta_rule`). On NPU, the fla backend dispatch routes to the `triton_ascend` backend automatically. This matches what ms-swift does (`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` replaces the GDN implementation of MegatronAdaptor with the upstream fla `chunk_gated_delta_rule`).
 
 **Triton-Ascend version and CANN pairing**
 

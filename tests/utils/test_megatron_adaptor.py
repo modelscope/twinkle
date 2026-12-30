@@ -9,42 +9,42 @@ from twinkle.utils import megatron_adaptor as runtime
 
 @pytest.fixture
 def npu(monkeypatch):
-    monkeypatch.setattr(runtime, '_active', None)
+    monkeypatch.setattr(runtime, '_active', False)
     monkeypatch.setattr(runtime, '_failed', False)
     monkeypatch.setattr(runtime.Platform, 'device_prefix', staticmethod(lambda: 'npu'))
     monkeypatch.delitem(sys.modules, 'megatron.core', raising=False)
+    monkeypatch.delitem(sys.modules, 'mcore_bridge', raising=False)
     monkeypatch.setattr(runtime.importlib.util, 'find_spec', lambda name: True if name == 'megatron_adaptor' else None)
     load = Mock()
     monkeypatch.setattr(runtime, '_load_ma', load)
     return load
 
 
-def test_auto_once_and_no_switch(npu):
-    assert runtime.initialize_megatron_adaptor().provider == 'ma'
-    runtime.initialize_megatron_adaptor({'provider': 'ma'})
+def test_auto_once(npu):
+    runtime.initialize_megatron_adaptor()
+    runtime.initialize_megatron_adaptor()
     npu.assert_called_once_with()
-    with pytest.raises(RuntimeError, match='Cannot switch'):
-        runtime.initialize_megatron_adaptor({'provider': 'none'})
 
 
-def test_none_inherited_in_platform_hook(npu):
-    from twinkle.utils.platforms.npu import NPU
-    runtime.initialize_megatron_adaptor({'provider': 'none'})
-    NPU.configure_model_config(object())
-    runtime.finalize_megatron_npu_patches()
-    npu.assert_not_called()
+def test_failed_patch_cannot_retry(npu):
+    npu.side_effect = ValueError('partial patch')
+    with pytest.raises(ValueError, match='partial patch'):
+        runtime.initialize_megatron_adaptor()
+    with pytest.raises(RuntimeError, match='Restart'):
+        runtime.initialize_megatron_adaptor()
+    npu.assert_called_once_with()
 
 
 def test_native_gpu(npu, monkeypatch):
     monkeypatch.setattr(runtime.Platform, 'device_prefix', staticmethod(lambda: 'cuda'))
-    assert runtime.initialize_megatron_adaptor().provider == 'none'
-    with pytest.raises(ValueError, match='requires an NPU'):
-        runtime.initialize_megatron_adaptor({'provider': 'ma'})
+    runtime.initialize_megatron_adaptor()
+    runtime.finalize_megatron_npu_patches()
     npu.assert_not_called()
 
 
-def test_late_import(npu, monkeypatch):
-    monkeypatch.setitem(sys.modules, 'megatron.core', object())
+@pytest.mark.parametrize('module', ['megatron.core', 'mcore_bridge'])
+def test_late_import(npu, monkeypatch, module):
+    monkeypatch.setitem(sys.modules, module, object())
     monkeypatch.delitem(sys.modules, 'megatron_adaptor', raising=False)
     with pytest.raises(RuntimeError, match='before importing'):
         runtime.initialize_megatron_adaptor()
@@ -54,14 +54,8 @@ def test_late_import(npu, monkeypatch):
 def test_mixed_install(npu, monkeypatch):
     monkeypatch.setattr(runtime.importlib.util, 'find_spec', lambda name: True)
     with pytest.raises(RuntimeError, match='MindSpeed'):
-        runtime.initialize_megatron_adaptor({'provider': 'ma'})
+        runtime.initialize_megatron_adaptor()
     npu.assert_not_called()
-
-
-@pytest.mark.parametrize('config', [{'provider': 'bad'}, {'typo': 1}, {'provider': 'none', 'gdn_backend': 'torch'}])
-def test_invalid_config(config):
-    with pytest.raises(ValueError):
-        runtime.MegatronAdaptorConfig.parse(config)
 
 
 @pytest.mark.parametrize('device,fla,triton,expected', [
@@ -80,10 +74,10 @@ def test_gdn_auto_fallback(monkeypatch, device, fla, triton, expected):
     assert gdn._needs_torch_gdn() is expected
 
 
-def test_missing_explicit_provider(npu, monkeypatch):
+def test_missing_adaptor(npu, monkeypatch):
     monkeypatch.setattr(runtime.importlib.util, 'find_spec', lambda name: None)
-    with pytest.raises(ImportError, match='Missing megatron_adaptor'):
-        runtime.initialize_megatron_adaptor({'provider': 'ma'})
+    with pytest.raises(ImportError, match='Install MegatronAdaptor'):
+        runtime.initialize_megatron_adaptor()
     npu.assert_not_called()
 
 
@@ -91,11 +85,27 @@ def test_multilora_rejects_tokens_before_bootstrap(monkeypatch):
     from inspect import unwrap
     from twinkle.model.megatron import multi_lora_megatron as model
 
-    monkeypatch.setattr(runtime, '_active', None)
+    monkeypatch.setattr(runtime, '_active', False)
     monkeypatch.setattr(runtime, '_failed', False)
     monkeypatch.setattr(model, 'requires', lambda _: None)
     monkeypatch.setenv('CUDA_DEVICE_MAX_CONNECTIONS', '1')
     with pytest.raises(ValueError, match='new_special_tokens'):
         unwrap(model.MultiLoraMegatronModel.__init__)(
-            object(), 'unused', new_special_tokens=['extra'], megatron_adaptor_config={'provider': 'none'})
-    assert runtime._active is None
+            object(), 'unused', new_special_tokens=['extra'])
+    assert not runtime._active
+
+
+def test_layout_initializes_before_parsing(npu, monkeypatch):
+    from types import SimpleNamespace
+    from twinkle.model.megatron.strategy import MegatronStrategy
+
+    module = 'megatron.core.transformer.pipeline_parallel_layer_layout'
+
+    def parse(layout):
+        npu.assert_called_once_with()
+        return layout.count('|') + 1
+
+    parser = SimpleNamespace(get_num_stages_from_str=parse)
+    monkeypatch.setitem(sys.modules, module, SimpleNamespace(PipelineParallelLayerLayout=parser))
+    monkeypatch.setattr(runtime.importlib.util, 'find_spec', lambda name: name if name != 'mindspeed' else None)
+    assert MegatronStrategy.pipeline_layout_num_stages('Et|tL') == 2
