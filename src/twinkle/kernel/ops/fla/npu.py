@@ -16,7 +16,7 @@ from inspect import unwrap
 from types import MethodType
 
 from twinkle import get_logger
-from twinkle.utils.transformers_utils import is_gated_delta_net
+from twinkle.utils.transformers_utils import is_gated_delta_net, load_fla_kernels
 
 logger = get_logger()
 
@@ -45,15 +45,10 @@ def is_npu_tensor(tensor) -> bool:
 
 def load_npu_fla_ops():
     try:
-        try:
-            from fla.modules.causal_conv1d import causal_conv1d
-        except ImportError:
-            from fla.modules.convolution import causal_conv1d
-        from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+        return load_fla_kernels()
     except (ImportError, RuntimeError, OSError) as exc:
         logger.warning('[NPU] [FLA] fla native operators unavailable: %s', exc)
         return None
-    return causal_conv1d, chunk_gated_delta_rule
 
 
 def causal_conv1d_channel_first(conv, x, weight, bias=None, activation=None, *, cu_seqlens=None):

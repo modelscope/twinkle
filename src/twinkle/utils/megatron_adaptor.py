@@ -59,7 +59,7 @@ def initialize_megatron_adaptor() -> None:
 
 
 def finalize_megatron_npu_patches() -> None:
-    """Refresh GDN aliases once the bridge has loaded its consumers."""
+    """Bind native FLA operators after the bridge has loaded its consumers."""
     if Platform.device_prefix() == 'npu':
         from twinkle.patch.megatron_gdn_npu import patch_megatron_gdn
 

@@ -9,7 +9,7 @@ from typing import Optional
 
 from twinkle import Platform
 from twinkle.patch import Patch
-from twinkle.utils.transformers_utils import is_flash_linear_attention_available, is_gated_delta_net
+from twinkle.utils.transformers_utils import is_flash_linear_attention_available, is_gated_delta_net, load_fla_kernels
 from twinkle.utils.utils import call_with_supported_kwargs
 
 _TRANSFORMERS_GE_5_23 = Version(transformers.__version__) >= Version('5.23.0')
@@ -42,10 +42,7 @@ def _get_flash_linear_attention_kernels():
             'padding_free/packed inputs require flash-linear-attention for GatedDeltaNet. '
             'The native torch GatedDeltaNet implementation does not reset linear-attention state at packed '
             'sequence boundaries. Please install flash-linear-attention or disable padding_free/packing.')
-    from fla.modules.convolution import causal_conv1d
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-
-    return causal_conv1d, chunk_gated_delta_rule
+    return load_fla_kernels()
 
 
 def _patch_gdn_kernels_for_cu_seqlens(

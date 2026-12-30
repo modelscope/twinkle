@@ -14,11 +14,11 @@ from twinkle.kernel.ops.fla import npu
 from twinkle.model.transformers.strategy.sequence_parallel.utils import (
     get_packed_cu_seqlens_from_sequence_parallel_context, head_to_seq_shard, seq_to_head_shard)
 from twinkle.patch import Patch
-from twinkle.utils.transformers_utils import is_flash_linear_attention_available, iter_gated_delta_net_classes
+from twinkle.utils.transformers_utils import (is_flash_linear_attention_available, iter_gated_delta_net_classes,
+                                              load_fla_kernels)
 
 if is_flash_linear_attention_available():
-    from fla.modules.convolution import causal_conv1d as _FLA_CAUSAL_CONV1D_FN
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _FLA_CHUNK_GATED_DELTA_RULE
+    _FLA_CAUSAL_CONV1D_FN, _FLA_CHUNK_GATED_DELTA_RULE = load_fla_kernels()
 else:
     _FLA_CAUSAL_CONV1D_FN = None
     _FLA_CHUNK_GATED_DELTA_RULE = None
