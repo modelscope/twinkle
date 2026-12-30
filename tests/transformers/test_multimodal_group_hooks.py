@@ -52,6 +52,7 @@ def wrapper():
     # forward() reads mixed_precision via _compute_precision_autocast; a __new__ shell must
     # carry it. 'no' keeps the fp32 no-autocast behavior.
     wrapper.mixed_precision = 'no'
+    wrapper._fused_log_probs = False
     wrapper.model = model
     wrapper.active_group = 'b'
     wrapper.device_mesh = None
