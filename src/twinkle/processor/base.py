@@ -7,6 +7,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from copy import copy
 from dataclasses import dataclass
+from functools import cache
 from typing import Any, Literal, Optional, Union
 
 from twinkle import DeviceMesh, Platform, remote_class, remote_function, torch_util
@@ -18,6 +19,16 @@ from twinkle.utils.torch_utils import to_device
 from twinkle.utils.transformers_utils import is_flash_attention_implementation
 from .precollate import _move_packed_seq_params, _strip_precollated_metadata, is_precollated, make_precollated_batch
 from .tasks import get_task_spec
+
+
+@cache
+def transformers_accepts_fa_varlen_kwargs() -> bool:
+    """Whether the installed transformers takes ``cu_seq_lens_q`` as a model-forward kwarg and hands it
+    to ``_flash_attention_forward``; older releases derive the varlen metadata themselves."""
+    import inspect
+    from transformers import modeling_flash_attention_utils
+
+    return 'cu_seq_lens_q' in inspect.signature(modeling_flash_attention_utils._flash_attention_forward).parameters
 
 
 @dataclass
@@ -189,7 +200,7 @@ class InputProcessor:
             self.pad_cp_batch,
             self.to_transformers_dict,
             self.add_extra_padding_free_args,
-            self.prepare_gdn_padding_free_args,
+            self.prepare_padding_free_varlen_args,
             self.drop_causal_4d_mask,
             self.split_cp,
             self.prepare_outputs,
@@ -691,23 +702,32 @@ class InputProcessor:
                 _inp.pop('attention_mask', None)
         return inputs
 
-    def prepare_gdn_padding_free_args(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
-        if self.framework != 'transformers' or not kwargs.get('gdn_padding_free_enabled', False):
-            return inputs
-        padding_free = bool(self.padding_free or self._any_packing(inputs))
-        if not padding_free or bool(kwargs.get('enable_sp', False)):
-            return inputs
+    def prepare_padding_free_varlen_args(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature]:
+        """Attach the varlen metadata (``cu_seq_lens_q/k``, ``max_length_q/k``) to a padding-free batch.
 
+        The GatedDeltaNet patch needs it to split the linear-attention layers. With FlashAttention it also
+        spares every attention layer from deriving it on the device: transformers reads the metadata from
+        ``position_ids`` per attention call, with several device syncs each.
+        """
+        if self.framework != 'transformers' or kwargs.get('enable_sp', False):
+            return inputs
         hf_config = kwargs.get('hf_config')
         attn_implementation = getattr(hf_config, '_attn_implementation', None)
-        if not is_flash_attention_implementation(attn_implementation):
-            raise RuntimeError('Transformers padding_free/packed batches require a FlashAttention backend; '
-                               f'got attn_implementation={attn_implementation!r}. SDPA/eager attention cannot isolate '
-                               'logical sequences after they are concatenated into one physical row.')
+        is_gdn = bool(kwargs.get('gdn_padding_free_enabled', False))
+        supported = is_flash_attention_implementation(attn_implementation) and transformers_accepts_fa_varlen_kwargs()
+        if is_gdn and not supported:
+            raise RuntimeError('Transformers padding_free/packed batches require a FlashAttention backend whose '
+                               f'_flash_attention_forward takes cu_seq_lens_q; got attn_implementation='
+                               f'{attn_implementation!r}. SDPA/eager attention cannot isolate logical sequences '
+                               'after they are concatenated into one physical row.')
+        padding_free = bool(self.padding_free or self._any_packing(inputs))
+        if not padding_free or not supported:
+            return inputs
 
         for _inp in inputs:
             position_ids = _inp.get('position_ids')
-            if position_ids is None or not torch.is_tensor(position_ids):
+            # A 3-D position_ids row belongs to a multimodal model, whose vision path carries its own layout.
+            if position_ids is None or not torch.is_tensor(position_ids) or position_ids.ndim != 2:
                 continue
             packed_seq_params = self._get_packed_seq_params(position_ids)
             _inp['cu_seq_lens_q'] = packed_seq_params.cu_seqlens_q.to(dtype=torch.int32, device=position_ids.device)

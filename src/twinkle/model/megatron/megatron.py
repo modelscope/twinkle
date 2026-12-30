@@ -6,6 +6,7 @@ import numpy as np
 import os
 import random
 import re
+import shutil
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -2233,12 +2234,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
     # (loop.resume subscripts state['cur_step']); a lazy callable default would break it.
     # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable
     # (TWINKLE_RESUME_TIMEOUT_S); a large checkpoint over NFS legitimately outlasts a fixed hour.
-    @remote_function(
-        dispatch='all',
-        collect='first',
-        sync=True,
-        lazy_collect=False,
-        timeout=resume_timeout_s())
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=resume_timeout_s())
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
@@ -2570,6 +2566,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 key = f'model{i}'
                 if key in state_dict:
                     m.load_state_dict(state_dict[key], strict=False)
+        self._reload_offloaded_ple_tables()
 
         # Restore optimizer + LR scheduler.
         if not no_load_optim and optimizer is not None and 'optimizer' in state_dict:
@@ -2604,6 +2601,16 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         logger.info(f'Resumed from mcore checkpoint at iteration {iteration} '
                     f'from {checkpoint_dir}')
+
+    def _reload_offloaded_ple_tables(self) -> None:
+        """Repopulate the CPU-offloaded PLE n-gram host tables after a distcp load.
+
+        With ``NGRAM_EMBEDDING_CPU_OFFLOAD=1`` the tables are unregistered host tensors, so a Megatron
+        checkpoint never carries them; they come from the HF model directory instead.
+        """
+        load_tables = getattr(self.strategy.bridge, 'load_offloaded_ple_tables', None)
+        if load_tables is not None:
+            load_tables(self.model, self._model_path)
 
     @staticmethod
     def _read_iteration(tracker_path: str) -> int:
@@ -2731,6 +2738,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         def _write_configs() -> None:
             self._export_hf_config().save_pretrained(output_dir)
+            # Inference engines take their default sampling knobs from generation_config.json, which
+            # save_pretrained writes only when the config carries one: backfill the source model's file.
+            generation_config = os.path.join(output_dir, 'generation_config.json')
+            source = os.path.join(self._model_path, 'generation_config.json')
+            if not os.path.exists(generation_config) and os.path.isfile(source):
+                shutil.copy(source, generation_config)
             # Only write adapter_config for a real PEFT adapter: merge_lora saves merged weights with
             # adapter_name='' while still PeftModel-wrapped; peft_config[''] would raise KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
