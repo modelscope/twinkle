@@ -616,13 +616,13 @@ class TwinkleWorkerExtension:
                 'vllm_worker', 'recv', _seq, _name, _tensor, tag=f'rank{getattr(self, "local_rank", 0)}')
 
         if peft_config and base_sync_done:
-            from twinkle.patch.vllm_lora_weights import make_tensor_lora_request
+            from twinkle.patch.vllm_lora_weights import is_3d_lora_weight, make_tensor_lora_request
 
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}
             # The sender's format owner already publishes directly consumable keys (mcore-bridge for
             # Megatron, PEFT for transformers); this path forwards them plus the declared layout flag.
-            is_3d_lora_weight = bool(peft_config.get('moe_lora_fused', False))
-            if is_3d_lora_weight and not self._mixed_moe_lora_format_enabled():
+            fused_3d = is_3d_lora_weight(peft_config)
+            if fused_3d and not self._mixed_moe_lora_format_enabled():
                 raise RuntimeError('the sender declares fused (3D) MoE LoRA, which vLLM loads only through its mixed '
                                    'format, but the engine was started with enable_mixed_moe_lora_format=False')
             lora_request = make_tensor_lora_request(
@@ -632,7 +632,7 @@ class TwinkleWorkerExtension:
                 peft_config=peft_config,
                 lora_tensors=converted,
                 load_inplace=True,
-                is_3d_lora_weight=is_3d_lora_weight,
+                is_3d_lora_weight=fused_3d,
             )
             if not getattr(self.__class__, '_lora_names_logged', False):
                 self.__class__._lora_names_logged = True

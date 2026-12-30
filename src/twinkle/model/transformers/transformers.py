@@ -36,7 +36,7 @@ from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, set_vision_tower_checkpointing,
-                                stage_checkpoint_args, write_task_head_checkpoint)
+                                stage_checkpoint_args, with_head_modules_to_save, write_task_head_checkpoint)
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, global_loss_normalizer,
                                        merge_micro_batch_outputs, plan_micro_batches, sample_mean_micro_batch_scales,
                                        select_batch, slice_loss_kwargs)
@@ -61,7 +61,7 @@ from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import is_remote_url, to_local, write_dir
-from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from twinkle.utils.transformers_utils import (_full_param_shape, convert_weight_keys, ensure_input_embedding_vocab,
                                               filter_from_config_kwargs, revert_weight_chunks, unwrap_tokenizer)
 
@@ -3032,9 +3032,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             if head_rides_adapter:
                 processed_state_dict = {**processed_state_dict, **head_adapter_keys}
                 if peft_config is not None:
-                    peft_config = copy(peft_config)
-                    existing = list(peft_config.modules_to_save or [])
-                    peft_config.modules_to_save = existing + [n for n in head_module_names if n not in existing]
+                    peft_config = with_head_modules_to_save(peft_config, head_module_names)
 
             # Optimizer/scheduler/scaler/rng state goes through the strategy's save protocol (collectives),
             # so it stays synchronous; async only offloads the staged weight/tokenizer/trainer-state I/O.
@@ -3431,7 +3429,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         collect='first',
         sync=True,
         lazy_collect=False,
-        timeout=int(os.environ.get('TWINKLE_RESUME_TIMEOUT_S', 3600)))
+        timeout=resume_timeout_s())
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.get('adapter_name', '')
@@ -3603,6 +3601,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """The module the heads hang on: the unwrapped model -- the same object
         ``head_for`` resolves heads on at forward time."""
         return self.strategy.unwrap_model(self.model)
+
+    def _params_read_scope(self, params):
+        return self.strategy.params_for_read(self.model, params)
 
     def _task_head_is_master(self) -> bool:
         return Platform.is_master()

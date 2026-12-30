@@ -5,6 +5,7 @@ import shutil
 import torch
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol, Tuple, Type, Union
 
@@ -206,6 +207,15 @@ def accept_head_modules_to_save(config, task: Optional[str]) -> None:
     if other or not binds_head:
         raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
     config.modules_to_save = None
+
+
+def with_head_modules_to_save(config, head_module_names: List[str]):
+    """A copy of the PEFT ``config`` whose ``modules_to_save`` also names ``head_module_names`` (the
+    attached readout head unified into the adapter's keys); the input config is left untouched."""
+    from dataclasses import replace
+
+    existing = list(config.modules_to_save or [])
+    return replace(config, modules_to_save=existing + [n for n in head_module_names if n not in existing])
 
 
 def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
@@ -758,6 +768,13 @@ class TrainableModel(ABC):
             return head if head is not None else getattr(host, 'scoring_head', None)
         return heads.get(adapter_name)
 
+    def _params_read_scope(self, params):
+        """Hold ``params`` fully readable for the reads made inside the block.
+
+        A strategy that partitions parameters (DeepSpeed ZeRO-3) gathers them on entry and re-partitions
+        on exit; the default leaves them as they are."""
+        return nullcontext()
+
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The head's parameters and calibration buffers under slot-independent keys.
 
@@ -766,10 +783,9 @@ class TrainableModel(ABC):
         head = self._attached_head(adapter_name)
         if head is None:
             return {}
-        return {
-            f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
-            for name, tensor in chain(head.named_parameters(), head.named_buffers())
-        }
+        tensors = list(chain(head.named_parameters(), head.named_buffers()))
+        with self._params_read_scope([tensor for _name, tensor in tensors]):
+            return {f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu() for name, tensor in tensors}
 
     def _task_head_carries_on_this_rank(self) -> bool:
         """Whether THIS rank is expected to hold the head at all. True by default;

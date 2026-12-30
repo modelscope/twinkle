@@ -53,7 +53,7 @@ def test_single_head_checkpoint_restores_calibration(tmp_path):
     head = _head()
     wrapper = SimpleNamespace(_attached_head=lambda name: head, _task_head_is_master=lambda: True,
                               _task_head_carries_on_this_rank=lambda: True)
-    for name in ('_task_head_state', '_restore_task_head_state'):
+    for name in ('_task_head_state', '_restore_task_head_state', '_params_read_scope'):
         setattr(wrapper, name, getattr(TrainableModel, name).__get__(wrapper))
     head.temperature.fill_(5)
     TrainableModel._save_task_head_checkpoint(wrapper, str(tmp_path), None)

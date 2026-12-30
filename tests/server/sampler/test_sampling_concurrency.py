@@ -55,7 +55,7 @@ class _State:
 
 
 class _Limiter:
-    async def check_and_record(self, *args):
+    async def check_and_record(self, *args, **kwargs):
         return True, None
 
 

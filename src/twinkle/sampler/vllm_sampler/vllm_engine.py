@@ -879,18 +879,17 @@ class VLLMEngine(BaseSamplerEngine):
         lora_int_id = self._generate_lora_id()
         lora_name = str(lora_int_id)
 
-        # vLLM's native worker stamps lora.is_3d_lora_weight from the request, so a fused (3D) MoE
-        # adapter left undeclared is loaded through the 2D wrapper, which skips the 3D->2D conversion.
         import json
+        from twinkle.patch.vllm_lora_weights import is_3d_lora_weight
+
         with open(config_path) as f:
             adapter_config = json.load(f)
-        is_3d_lora_weight = bool(adapter_config.get('moe_lora_fused', bool(adapter_config.get('target_parameters'))))
 
         lora_request = LoRARequest(
             lora_name=lora_name,
             lora_int_id=lora_int_id,
             lora_path=lora_path,
-            is_3d_lora_weight=is_3d_lora_weight,
+            is_3d_lora_weight=is_3d_lora_weight(adapter_config),
         )
 
         logger.info(f'Loading LoRA from {lora_path}')

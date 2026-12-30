@@ -337,14 +337,34 @@ def test_t3_merged_suffix_token_bridge():
     assert ep.ledger.messages == [U1, _a('p1p2'), U2, _a('ok')]
 
 
-def test_t4_unfit_continuation_truncates():
+def _prompt_tokens(tokenizer):
+    return len(tokenizer.encode(tokenizer.apply_chat_template([U1], add_generation_prompt=True)))
+
+
+def test_t4_unfit_continuation_capped_to_the_room():
+    """A continuation whose full budget overruns is capped to the room left and still generates (the
+    tool loop's rule): 2 tokens of room after the banked 'p1' let 'p2' (stop) finish the turn, so the
+    episode is not truncated and the merged turn reads 'p1p2'."""
     tokenizer = _CharTokenizer()
-    prompt_len = len(tokenizer.encode(tokenizer.apply_chat_template([U1], add_generation_prompt=True)))
     rollout, engine, _, _ = _make([('p1', 'length'), ('p2', 'stop')], token_face=True,
-                                  max_length=prompt_len + 4)
+                                  max_length=_prompt_tokens(tokenizer) + 4)
     ep = _ep([U1], max_tokens=64)
     _serve(rollout, ep, [U1])  # first turn capped to the 4-token room, banks 'p1' (2 tokens)
     assert ep.ledger.turns == 1
+    reply = _serve(rollout, ep, [U1, _a('p1')])
+    assert reply['message']['content'] == 'p2' and reply['finish_reason'] == 'stop'
+    assert engine.calls == 2 and not ep.truncated
+    assert ep.ledger.messages == [U1, _a('p1p2')]
+
+
+def test_t4b_continuation_with_no_room_truncates():
+    """No room at all (the banked turn already fills max_length) ends the episode truncated on what
+    is recorded, without a generation."""
+    tokenizer = _CharTokenizer()
+    rollout, engine, _, _ = _make([('p1', 'length'), ('p2', 'stop')], token_face=True,
+                                  max_length=_prompt_tokens(tokenizer) + 2)
+    ep = _ep([U1], max_tokens=64)
+    _serve(rollout, ep, [U1])  # 'p1' (2 tokens) fills the room exactly
     request = EndpointRequest(messages=[U1, _a('p1')], tools=[], params={})
     rollout._serve(ep, request)
     try:

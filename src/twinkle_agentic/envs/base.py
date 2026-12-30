@@ -189,12 +189,18 @@ def _exported(source: str, interpreter: str, env: Dict[str, str]) -> str:
 def _path_launcher(resolved: str, interpreter: str) -> str:
     """Source that executes a resolved script file as the episode's check, propagating its exit code.
 
-    Python runs the file as ``__main__`` via runpy (its ``sys.exit`` becomes the launcher's exit); shell
-    runs it in a bash subshell. The file itself stays where it lives -- this launcher is what rides the
+    Python runs the file as ``__main__`` via runpy (its ``sys.exit`` becomes the launcher's exit) under
+    the same ``sys.path`` / ``sys.argv`` a direct ``python <file>`` start gives it, so a script importing
+    its sibling modules or reading its own arguments behaves as it does outside a session; shell runs
+    it in a bash subshell. The file itself stays where it lives -- this launcher is what rides the
     normal script path, so cwd and the session env apply exactly as for inline source.
     """
     if interpreter == 'python':
-        return f'import runpy\nrunpy.run_path({resolved!r}, run_name="__main__")\n'
+        return (
+            'import os, runpy, sys\n'
+            f'sys.path.insert(0, os.path.dirname({resolved!r}) or os.getcwd())\n'
+            f'sys.argv = [{resolved!r}]\n'
+            f'runpy.run_path({resolved!r}, run_name="__main__")\n')
     return f'bash {shlex.quote(resolved)}\n'
 
 

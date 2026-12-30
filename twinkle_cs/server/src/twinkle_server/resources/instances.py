@@ -15,6 +15,7 @@ class InstanceLifecycle:
         self.label = label
         self.clock = clock
         self.unreachable_since = {}
+        self.timeout_since = {}
         self.jobs = set()
         self.startups = {}
         self.closing = {}
@@ -72,7 +73,7 @@ class InstanceLifecycle:
                 else:
                     # Only the feature can retire its users/quota and commit STOPPED.
                     await stopped()
-                    self.unreachable_since.pop(identity, None)
+                    self.forget(identity)
 
             task = self.spawn(close_once())
             self.closing[identity] = task
@@ -84,23 +85,31 @@ class InstanceLifecycle:
             task.add_done_callback(clear)
         await asyncio.shield(task)
 
-    async def health(self, identity, probe, *, unreachable_timeout=30):
-        """Distinguish explicit backend failure from a transient control-plane timeout."""
+    async def health(self, identity, probe, *, unreachable_timeout=30, timeout_grace=300):
+        """Distinguish explicit backend failure from a busy replica.
+
+        The identity probe is a queued Serve call that lands behind scoring/generation, so a
+        control-plane timeout usually means "alive but busy" and is tolerated ten times longer
+        than a backend failure. A replica whose probe never completes is still retired within
+        ``timeout_grace``, otherwise a hung replica would never report.
+        """
         try:
             result = await probe()
         except TimeoutError:
-            # B-009: the identity probe is a queued Serve call that lands behind scoring/generation
-            # on a busy replica, so a control-plane timeout means "alive but busy", not "unreachable".
-            # Reset the unreachable clock and report transient; only confirmed backend failures (actor
-            # died / explicit unhealthy) accumulate toward retirement. Counting every busy timeout as
-            # unreachable retired a continuously scoring RM as orphaned_replica after 30s.
-            self.unreachable_since.pop(identity, None)
-            return None
+            return self._unreachable_for(self.timeout_since, identity, timeout_grace)
         except Exception:
-            since = self.unreachable_since.setdefault(identity, self.clock())
-            return False if self.clock() - since >= unreachable_timeout else None
-        self.unreachable_since.pop(identity, None)
+            return self._unreachable_for(self.unreachable_since, identity, unreachable_timeout)
+        self.forget(identity)
         return not result['unhealthy']
+
+    def _unreachable_for(self, clocks, identity, timeout):
+        since = clocks.setdefault(identity, self.clock())
+        return False if self.clock() - since >= timeout else None
+
+    def forget(self, identity):
+        """Drop every health clock of an identity that answered or stopped."""
+        self.unreachable_since.pop(identity, None)
+        self.timeout_since.pop(identity, None)
 
     @staticmethod
     def owned_count(instances):

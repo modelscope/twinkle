@@ -20,10 +20,11 @@ from twinkle.data_format import InputFeature, Trajectory
 from twinkle.hub import HubOperation
 from twinkle.loss import Loss
 from twinkle.metric import Metric
+from twinkle.module.scheduler import restore_opt_param_scheduler
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger, seed_from_env
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
-from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from ..base import ModelLoaderProtocol, accept_head_modules_to_save, split_head_adapter_key
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
 from ..tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj
@@ -498,7 +499,7 @@ class MultiLoraMegatronModel(MegatronModel):
                         if isinstance(v, torch.Tensor):
                             group_state[k] = v.to(device)
             if optimizer_config.lr_scheduler is not None and 'opt_param_scheduler' in state_dict:
-                self._restore_opt_param_scheduler(optimizer_config.lr_scheduler, state_dict['opt_param_scheduler'])
+                restore_opt_param_scheduler(optimizer_config.lr_scheduler, state_dict['opt_param_scheduler'])
         # RNG is intentionally not restored (shared across tenants); the skip must never be silent:
         # warn on every dropped rng_state, even when the caller asked for restoration.
         if 'rng_state' in state_dict:
@@ -665,7 +666,7 @@ class MultiLoraMegatronModel(MegatronModel):
         collect='first',
         sync=True,
         lazy_collect=False,
-        timeout=int(os.environ.get('TWINKLE_RESUME_TIMEOUT_S', 3600)))
+        timeout=resume_timeout_s())
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', None)
         self._check_adapter_valid(adapter_name)

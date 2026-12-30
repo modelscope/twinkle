@@ -48,8 +48,9 @@ def _output_embedding_hook(module, args, kwargs, output):
     if cp_group is not None and cp_group.size() > 1:
         # Undo exactly the split the processor made; the layout is the model's, not the batch's.
         from mcore_bridge.utils import cp_partition_mode_of
+        cp_partition_mode = cp_partition_mode_of(module.config)
         output = gather_cp_load_balanced(
-            output, cp_group, seq_dim=1, cu_seqlens=cu_seqlens_q, cp_partition_mode=cp_partition_mode_of(module.config))
+            output, cp_group, seq_dim=1, cu_seqlens=cu_seqlens_q, cp_partition_mode=cp_partition_mode)
 
     if cu_seqlens_q is not None and cu_seqlens_q.numel() >= 2:
         # cu is full-seq based (built before CP split), so it indexes the gathered output directly.
@@ -71,6 +72,7 @@ def _output_embedding_hook(module, args, kwargs, output):
             position_ids if position_ids.dim() >= 2 else position_ids.unsqueeze(0),
             cp_group,
             seq_dim=1,
+            cp_partition_mode=cp_partition_mode,
         )
 
     if position_ids is not None:

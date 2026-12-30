@@ -8,7 +8,8 @@ import pytest_asyncio
 from twinkle_server.config.task_queue import TaskQueueConfig
 from twinkle_server.task_queue.mixin import TaskQueueMixin
 from twinkle_server.exceptions import RequestRejectedError
-from twinkle_server.task_queue.worker import ComputeWorker, _exception_summary
+from twinkle_server.task_errors import exception_summary
+from twinkle_server.task_queue.worker import ComputeWorker
 
 
 def test_exception_summary_prefers_the_wrapped_cause():
@@ -20,7 +21,7 @@ def test_exception_summary_prefers_the_wrapped_cause():
         AssertionError('data/mask length mismatch at sample 0'),
     )
 
-    summary = _exception_summary(err)
+    summary = exception_summary(err)
     assert summary.startswith('AssertionError:')
     assert 'mismatch' in summary
 
@@ -37,7 +38,7 @@ def test_exception_summary_keeps_a_deliberate_wrapper_message():
         except ValueError as inner:
             raise _Rejected('adapter_name is required') from inner
     except _Rejected as outer:
-        summary = _exception_summary(outer)
+        summary = exception_summary(outer)
 
     assert summary == '_Rejected: adapter_name is required'
 
@@ -46,7 +47,7 @@ def test_exception_summary_falls_back_to_the_ray_error_itself():
     from ray.exceptions import RayTaskError
 
     err = RayTaskError('Model.step', 'ray::Model.step() (pid=1)', None)
-    summary = _exception_summary(err)
+    summary = exception_summary(err)
     assert summary.startswith('RayTaskError')
     assert 'Model.step' in summary
 

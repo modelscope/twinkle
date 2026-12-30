@@ -432,7 +432,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # ZeRO-3 leaves a partitioned parameter's data as an empty 1D shard, while MultiLora slices the
         # rank axis on the full layout; gather the trainable adapter/head parameters before reading.
         unwrapped = self.strategy.unwrap_model(self.model)
-        return self.strategy.params_for_read(self.model, [p for p in unwrapped.parameters() if p.requires_grad])
+        return self._params_read_scope([p for p in unwrapped.parameters() if p.requires_grad])
 
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
         with self._adapter_read_scope():

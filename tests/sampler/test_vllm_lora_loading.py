@@ -1,6 +1,8 @@
 import asyncio
 from unittest.mock import MagicMock
 
+import pytest
+
 import torch
 
 from twinkle.sampler.vllm_sampler.vllm_engine import VLLMEngine
@@ -68,6 +70,7 @@ def test_unload_lora_removes_a_just_completed_load():
 
 
 def test_packed_expert_lora_layouts_are_owned_by_mcore_bridge():
+    pytest.importorskip('mcore_bridge')
     # The layout helpers moved to mcore-bridge; split gate/up halves fold into the packed
     # gate_up spelling there, and a lone down_proj adapter keeps its per-expert keys.
     from mcore_bridge.utils.moe_lora_layout import fuse_packed_expert_lora, has_packed_expert_lora

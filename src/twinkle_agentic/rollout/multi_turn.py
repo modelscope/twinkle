@@ -539,17 +539,17 @@ class _AgentProgramMixin:
             # turn): no append expresses it, so a fresh segment starts from what it sent.
             ledger = self._open_segment(ep, request)
 
-        # Same length rule as the tool loop: a segment with turns banked ends truncated, a
-        # fresh one gets its first budget capped to the room left.
+        # Same length rule as the tool loop (_tool_step): cap the turn's budget to the room left and let
+        # the model attempt it (truncation is judged by the stop_reason); no room at all ends a segment
+        # with banked turns truncated, and a fresh one whose prompt leaves no token is an error.
         params = self._request_params(ep, request.params)
         if ledger.unfit(params):
-            capped = None if ledger.turns else ledger.capped_turn_params(params)
-            if capped is None:
+            params = ledger.capped_turn_params(params)
+            if params is None:
                 if ep.ledger is None:
                     raise EpisodeError(f'episode {ep.episode_id!r}: the prompt leaves no room for a generated token.')
                 # Ends on the last recorded segment (a rewritten history with no room never became one).
                 return self._end_agent_truncated(ep, request)
-            params = capped
 
         prompt_tokens = len(ledger.input_feature.get('input_ids') or [])
         try:
@@ -611,8 +611,11 @@ class _AgentProgramMixin:
         ledger = ep.ledger
         params = self._request_params(ep, request.params)
         if ledger.unfit(params):
-            # The turn is already banked: no room ends the episode truncated, as in _serve.
-            return self._end_agent_truncated(ep, request)
+            # Same rule as the turn's first request: cap to the room left; no room ends the episode
+            # truncated on the banked turn.
+            params = ledger.capped_turn_params(params)
+            if params is None:
+                return self._end_agent_truncated(ep, request)
         prompt_tokens = len(ledger.input_feature.get('input_ids') or [])
         prev_wire = ep.last_reply['message']
         # Parse on the ledger's RAW contiguous text: the model generated it as one token

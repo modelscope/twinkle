@@ -32,6 +32,14 @@ class TensorLoRARequest(LoRARequest):
         return self.lora_embeddings
 
 
+def is_3d_lora_weight(peft_config: dict) -> bool:
+    """Whether the adapter's LoRA tensors are 3-D: a fused MoE mount (``moe_lora_fused``) or any
+    parameter-targeted mount (``target_parameters``, the fused expert projections) stores one matrix per
+    fused branch. vLLM's native worker stamps the request's flag from here, and a 3-D adapter loaded through
+    the 2-D wrapper skips the 3-D -> 2-D conversion."""
+    return bool(peft_config.get('moe_lora_fused', False)) or bool(peft_config.get('target_parameters'))
+
+
 def make_tensor_lora_request(*, lora_name: str, lora_int_id: int, lora_path: str, peft_config: dict, lora_tensors: dict,
                              **kwargs):
     """Build an in-memory adapter request, using vLLM's native private class when available."""

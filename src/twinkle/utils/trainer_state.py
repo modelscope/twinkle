@@ -21,6 +21,13 @@ _SCALARS = (str, int, float, bool, type(None))
 _JSON_KEYS = (str, int, float, bool, type(None))
 
 
+def resume_timeout_s() -> int:
+    """Hang guard (seconds) on a checkpoint restore. Restore time scales with checkpoint size and
+    storage bandwidth, so it is configurable through ``TWINKLE_RESUME_TIMEOUT_S``: a large checkpoint
+    over NFS legitimately outlasts the default hour."""
+    return int(os.environ.get('TWINKLE_RESUME_TIMEOUT_S', 3600))
+
+
 def dump_trainer_state(trainer_state: Dict[str, Any], path: str, **json_kwargs: Any) -> None:
     """Write ``trainer_state`` to ``path`` as JSON, with its ``component_states`` tensors in the sidecar.
 

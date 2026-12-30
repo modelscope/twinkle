@@ -432,7 +432,8 @@ def _megatron_head_wrapper(chunk):
     )
     for name in ('_save_task_head_checkpoint', '_load_task_head_checkpoint',
                  '_task_head_state', '_restore_task_head_state', '_attached_head',
-                 '_task_head_host', '_task_head_is_master', '_task_head_carries_on_this_rank'):
+                 '_task_head_host', '_task_head_is_master', '_task_head_carries_on_this_rank',
+                 '_params_read_scope'):
         setattr(wrapper, name, getattr(MegatronModel, name).__get__(wrapper))
     return wrapper
 

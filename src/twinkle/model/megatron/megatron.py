@@ -33,7 +33,7 @@ from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, set_vision_tower_checkpointing,
-                                stage_checkpoint_args)
+                                stage_checkpoint_args, with_head_modules_to_save)
 from twinkle.model.megatron.lora_export import hf_export_kwargs, prune_frozen_sharded_entries
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
                                        global_loss_normalizer, plan_micro_batches_contiguous,
@@ -52,7 +52,7 @@ from twinkle.utils import (construct_class, get_logger, pad_and_stack_tensors, s
                            token_logps_from_logits)
 from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import WriteLease, is_remote_url, to_local
-from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from twinkle.utils.transformers_utils import unwrap_tokenizer
 from twinkle.utils.vocab_parallel import vocab_parallel_context
 from .moe.router_replay import RouterReplay
@@ -611,9 +611,18 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         return MegatronOptimizerGroup(
             loss_instance=CrossEntropyLoss(reduction='sum'),
             template=Template(self.tokenizer_id),
-            processor=InputProcessor(self.device_mesh, framework='megatron'),
+            processor=InputProcessor(self.device_mesh, framework='megatron', **self._processor_kwargs()),
             _device_mesh=self.device_mesh,
         )
+
+    def _processor_kwargs(self) -> dict:
+        """The model-owned input-layout knobs the processor must cut the batch with: the CP layout
+        lives on the mcore config (``cp_partition_mode_of``), so the processor's split and the
+        model's gather undo the same cut instead of both defaulting separately."""
+        from mcore_bridge.utils import cp_partition_mode_of
+
+        config = getattr(getattr(self.strategy, 'bridge', None), 'config', None)
+        return {'cp_partition_mode': cp_partition_mode_of(config)}
 
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
@@ -2059,7 +2068,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 self._merge_lora_adapters(optimizer_config.adapter_name)
                 self._save_hf_format(checkpoint_dir, _default_adapter_name, lease, max_shard_size=max_shard_size)
                 lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
-                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                lease.run(self._save_task_head_checkpoint, checkpoint_dir, adapter_name)
                 self._unmerge_lora_adapters()
             else:
                 # Unify the attached head into the adapter's modules_to_save keys (local == remote):
@@ -2076,7 +2085,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     head_module_names=head_module_names)
                 lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
                 if not head_adapter_keys:
-                    self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                    lease.run(self._save_task_head_checkpoint, checkpoint_dir, adapter_name)
 
             # Optionally save mcore optimizer state (for training resumption).
             async_request = None
@@ -2229,7 +2238,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         collect='first',
         sync=True,
         lazy_collect=False,
-        timeout=int(os.environ.get('TWINKLE_RESUME_TIMEOUT_S', 3600)))
+        timeout=resume_timeout_s())
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
@@ -2485,30 +2494,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         logger.info(f'Saved mcore optimizer state at iteration {iteration} '
                     f'to {checkpoint_dir}')
 
-    @staticmethod
-    def _restore_opt_param_scheduler(scheduler, state):
-        """Resume under the NEW schedule horizon, as the torch-side ScheduleShapeGuardMixin does."""
-        # Megatron defaults to use_checkpoint_opt_param_scheduler=True, so a finished cosine restores
-        # its old decay horizon and pins every resumed step to min_lr. Rewrite the shape entries to the
-        # live plan rather than dropping them: load_state_dict reads these keys unconditionally, and its
-        # closing step(increment=num_steps) then re-applies lr at the restored point under that plan.
-        shape_aliases = {
-            'lr_decay_steps': ('end_iter', 'decay_steps', 'lr_decay_steps'),
-            'lr_warmup_steps': ('warmup_iter', 'warmup_steps', 'lr_warmup_steps'),
-            'wd_incr_steps': ('wd_incr_steps', ),
-        }
-        sd = dict(state)
-        for attr, aliases in shape_aliases.items():
-            live = getattr(scheduler, attr)
-            for key in aliases:
-                if key not in sd:
-                    continue
-                if sd[key] != live:
-                    logger.warning(f'Resume: checkpoint {key}={sd[key]} is discarded in favour of the new plan '
-                                   f'{attr}={live}; the schedule horizon follows the current max_steps.')
-                sd[key] = live
-        scheduler.load_state_dict(sd)
-
     def _load_mcore_optimizer(
         self,
         checkpoint_dir: str,
@@ -2591,7 +2576,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             with torch.no_grad():
                 optimizer.load_state_dict(state_dict['optimizer'])
             if (opt_param_scheduler is not None and 'opt_param_scheduler' in state_dict):
-                self._restore_opt_param_scheduler(opt_param_scheduler, state_dict['opt_param_scheduler'])
+                from twinkle.module.scheduler import restore_opt_param_scheduler
+                restore_opt_param_scheduler(opt_param_scheduler, state_dict['opt_param_scheduler'])
 
         if not no_load_rng and 'rng_state' in state_dict:
             rng = state_dict['rng_state']
@@ -2754,11 +2740,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 config = self._adapter_config_for_save(model[0].peft_config[adapter_name],
                                                        mount_scope(saved_keys) if mount_scope else None)
                 if head_adapter_keys:
-                    from dataclasses import replace
                     from safetensors.torch import load_file, save_file
-                    existing = list(config.modules_to_save or [])
-                    config = replace(
-                        config, modules_to_save=existing + [n for n in head_module_names if n not in existing])
+
+                    config = with_head_modules_to_save(config, head_module_names)
                     adapter_path = os.path.join(output_dir, 'adapter_model.safetensors')
                     state = load_file(adapter_path)
                     overlap = set(state) & set(head_adapter_keys)
@@ -3007,6 +2991,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         kwargs['framework'] = 'megatron'
         # processor/base.py: self.device_mesh.cp_world_size
         kwargs['device_mesh'] = kwargs.get('device_mesh', self.device_mesh)
+        kwargs = {**self._processor_kwargs(), **kwargs}
         processor = construct_class(processor_cls, InputProcessor, twinkle.processor, **kwargs)
         if processor.padding_free and not self.variable_seq_lengths:
             raise ValueError('padding_free=True requires variable_seq_lengths=True in MegatronModel. '
