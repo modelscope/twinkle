@@ -1047,8 +1047,14 @@ class TrainableModel(ABC):
                     # values; a silent override would mask a stale parallel list.
                     raise ValueError(f'kwarg {field!r} is also set on the trajectories and disagrees; '
                                      'pass one of them, not two different values')
-        keys = InputProcessor.FEATURE_KEYS
-        features = [{key: value for key, value in row.items() if key in keys} for row in rows]
+        # The processor's model view is the text whitelist PLUS the family payload its template
+        # staged (decision_meta, target_probs, ...); the text whitelist alone would drop that
+        # payload here, before collate can read it, and the readout then sees no meta at all.
+        from twinkle.template.contract.encoding import model_payload_keys
+        features = []
+        for row in rows:
+            keys = InputProcessor.FEATURE_KEYS | model_payload_keys(row)
+            features.append({key: value for key, value in row.items() if key in keys})
         return (features if isinstance(inputs, list) else features[0]), kwargs
 
     # -- response-framed forward_only output (shared by both backends) ------------------
