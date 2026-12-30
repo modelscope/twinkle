@@ -431,9 +431,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         """
         from twinkle.utils import deep_getattr
         for chunk in self.model:
-            core = chunk
-            while hasattr(core, 'module'):  # unwrap DDP / Float16Module down to the mcore model
-                core = core.module
+            core = self._unwrap_mcore_model(chunk)
             visual = getattr(core, 'visual', None)
             if visual is None:  # not the first pipeline stage, or a plain LLM
                 continue
@@ -472,9 +470,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         """
         from twinkle.utils import deep_getattr
         for chunk in self.model:
-            model = chunk
-            while hasattr(model, 'module'):  # unwrap DDP / Float16Module down to the mcore model
-                model = model.module
+            model = self._unwrap_mcore_model(chunk)
             init_method = model.config.init_method
             if hasattr(model, 'language_model'):  # multimodal: the decoder carries the embeddings
                 model = model.language_model
@@ -2554,69 +2550,55 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         freeze_vit = kwargs.pop('freeze_vit', True)
         freeze_aligner = kwargs.pop('freeze_aligner', True)
         model = self.strategy.unwrap_model(self.model)
-        original_target_modules: Union[str, List[str]] = []
-        original_modules_to_save: List[str] = []
-        loaded_config = None
         if isinstance(config_or_dir, str):
             config_or_dir = HubOperation.download_model(config_or_dir)
             # A saved adapter records the caller's target spec (e.g. 'all-linear') or an expansion
             # from another chunk; re-expand it per chunk below instead of letting PEFT match it blind
             # (a directory holding 'all-linear' would otherwise wrap ModelMeta-excluded modules).
-            loaded_config = PeftConfig.from_pretrained(config_or_dir)
+            loaded_dir = config_or_dir
+            config_or_dir = PeftConfig.from_pretrained(config_or_dir)
         else:
             if isinstance(config_or_dir, dict):
                 config_or_dir = LoraConfig(**config_or_dir)
-            # Capture the caller's target spec BEFORE the per-chunk expansion loop (each chunk has its
-            # own names); a str stays a str so a regex reaches PEFT as re.fullmatch, not suffix matching.
-            original_target_modules = config_or_dir.target_modules or []
-            original_modules_to_save = list(config_or_dir.modules_to_save or [])
-            # The loop overwrites target_modules on this very object with each chunk's expansion. The
-            # request stays reachable beside it: it is what a saved adapter_config has to record.
-            config_or_dir._requested_target_modules = original_target_modules
+            loaded_dir = None
+        # Capture the caller's target spec BEFORE the per-chunk expansion loop (each chunk has its
+        # own names); a str stays a str so a regex reaches PEFT as re.fullmatch, not suffix matching.
+        original_target_modules: Union[str, List[str]] = config_or_dir.target_modules or []
+        original_modules_to_save: List[str] = list(config_or_dir.modules_to_save or [])
+        # The loop overwrites target_modules on this object with each chunk's expansion. The
+        # request stays reachable beside it: it is what a saved adapter_config has to record.
+        config_or_dir._requested_target_modules = original_target_modules
 
         _models = []
         for _model in model:
-            if loaded_config is not None:
-                config = deepcopy(loaded_config)
-                requested_target_modules = getattr(config, 'target_modules', None) or []
-                config._requested_target_modules = requested_target_modules
-                if requested_target_modules:
-                    config.target_modules = self.get_target_modules(
-                        _model,
-                        requested_target_modules,
-                        freeze_llm=freeze_llm,
-                        freeze_vit=freeze_vit,
-                        freeze_aligner=freeze_aligner)
-                modules_to_save = getattr(config, 'modules_to_save', None)
-                if modules_to_save:
-                    config.modules_to_save = self.get_modules_to_save(_model, list(modules_to_save))
-                with peft_config_snapshot(getattr(_model, 'config', None)):
+            config = deepcopy(config_or_dir) if loaded_dir is not None else config_or_dir
+            if loaded_dir is not None:
+                config._requested_target_modules = original_target_modules
+            # Expand target_modules (e.g., 'all-linear' -> this chunk's actual module names) per chunk.
+            if original_target_modules:
+                config.target_modules = self.get_target_modules(
+                    _model,
+                    original_target_modules,
+                    freeze_llm=freeze_llm,
+                    freeze_vit=freeze_vit,
+                    freeze_aligner=freeze_aligner)
+            # Expand the modules_to_save shorthands per chunk too ('all-embedding'; 'all-norm' is
+            # rejected inside get_modules_to_save -- mcore fuses norm into its linear layers).
+            if original_modules_to_save:
+                config.modules_to_save = self.get_modules_to_save(_model, original_modules_to_save)
+
+            # peft's config snapshot reads per-layer attributes globally; weights are per-layer
+            # correct, so the read is scoped to the get_peft_model/from_pretrained call.
+            with peft_config_snapshot(getattr(_model, 'config', None)):
+                if loaded_dir is not None:
                     _model = PeftModel.from_pretrained(
                         _model,
-                        config_or_dir,
+                        loaded_dir,
                         adapter_name=adapter_name,
                         is_trainable=kwargs.get('is_trainable', True),
                         config=config)
-                config = _model.peft_config
-            else:
-                config = config_or_dir
-
-                # Expand target_modules (e.g., 'all-linear' -> this chunk's actual module names) per chunk.
-                if original_target_modules:
-                    config.target_modules = self.get_target_modules(
-                        _model,
-                        original_target_modules,
-                        freeze_llm=freeze_llm,
-                        freeze_vit=freeze_vit,
-                        freeze_aligner=freeze_aligner)
-                # Expand the modules_to_save shorthands per chunk too ('all-embedding'; 'all-norm' is
-                # rejected inside get_modules_to_save -- mcore fuses norm into its linear layers).
-                if original_modules_to_save:
-                    config.modules_to_save = self.get_modules_to_save(_model, original_modules_to_save)
-
-                # peft's config snapshot reads per-layer attributes globally; weights are per-layer
-                # correct, so the read is scoped to the get_peft_model call.
-                with peft_config_snapshot(getattr(_model, 'config', None)):
+                    config = _model.peft_config
+                else:
                     _model = get_peft_model(_model, config, adapter_name=adapter_name)  # noqa
             _models.append(_model)
         self.model = _models
@@ -2965,19 +2947,25 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         # after the tower filter, which keeps only tower-prefixed names. Explicit names stay verbatim.
         meta = MegatronModel._model_meta(model)
         if meta is not None:
-            excludes = tuple(getattr(meta, 'lora_exclude_modules', ()) or ())
+            excludes = meta.lora_exclude_modules
             if excludes:
                 expanded = [name for name in expanded if not any(key in name for key in excludes)]
             if 'all-linear' in target_modules:
-                expanded += [name for name in (getattr(meta, 'lora_extra_modules', ()) or ()) if name not in expanded]
+                expanded += [name for name in meta.lora_extra_modules if name not in expanded]
         return list(set(explicit + expanded))
+
+    @staticmethod
+    def _unwrap_mcore_model(model: 'torch.nn.Module') -> 'torch.nn.Module':
+        """Unwrap DDP / Float16Module down to the mcore model chunk."""
+        core = model
+        while hasattr(core, 'module'):
+            core = core.module
+        return core
 
     @staticmethod
     def _model_meta(model: 'torch.nn.Module'):
         """The mcore-bridge ``ModelMeta`` of a Megatron model chunk, or None for other backends."""
-        core = model
-        while hasattr(core, 'module'):  # unwrap DDP / Float16Module down to the mcore model
-            core = core.module
+        core = MegatronModel._unwrap_mcore_model(model)
         meta = getattr(core, 'model_meta', None)
         if meta is None:
             meta = getattr(getattr(core, 'config', None), 'model_meta', None)
