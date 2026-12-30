@@ -3,7 +3,7 @@ import inspect
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pytest
 import torch
@@ -16,6 +16,7 @@ from transformers import PreTrainedTokenizerFast, Qwen2Config, Qwen2ForCausalLM
 from twinkle import Platform, initialize
 from twinkle.model.transformers.multi_lora_transformers import MultiLoraTransformersModel
 from twinkle.model.transformers.transformers import TransformersModel
+from twinkle.utils.storage import S3Storage, WriteLease
 
 
 @pytest.mark.parametrize('async_save', [False, True])
@@ -87,7 +88,7 @@ class CheckpointWriterRankTest(unittest.TestCase):
                     wrapper._task_head_state = Mock(return_value={})
                     wrapper.submit_async_write = Mock()
                     with patch(f'{module}.Platform.is_master', return_value=rank == 0), \
-                            patch(f'{module}.stage_checkpoint_args'), patch(f'{module}.rotate_checkpoints'):
+                            patch(f'{module}.stage_checkpoint_args'):
                         result = inspect.unwrap(TransformersModel.save)(
                             wrapper, name='checkpoint-final', output_dir='/unused',
                             save_optimizer=True, async_save=async_save)
@@ -124,7 +125,6 @@ class CheckpointWriterRankTest(unittest.TestCase):
         wrapper.strategy.unwrap_model.assert_not_called()
 
     def test_non_master_async_object_storage_flushes_before_deferred_seal(self):
-        module = 'twinkle.model.transformers.transformers'
         wrapper = object.__new__(TransformersModel)
         model = Mock()
         model.config.distributed_config = None
@@ -135,13 +135,13 @@ class CheckpointWriterRankTest(unittest.TestCase):
         wrapper._task_head_state = Mock(return_value={})
         wrapper.submit_async_write = Mock()
         target = 's3://test-bucket/output/checkpoint-1'
-        lease = Mock(path='/unused/staging', target=target, storage=SimpleNamespace(remote=True))
+        lease = MagicMock(spec=WriteLease, path='/unused/staging', target=target, storage=S3Storage())
 
-        with patch(f'{module}.Platform.is_master', return_value=False), \
-                patch(f'{module}.Storage.from_url') as storage:
-            storage.return_value.write_lease.return_value = lease
+        with patch.object(Platform, 'is_master', return_value=False), \
+                patch.object(S3Storage, 'write_lease', return_value=lease) as write_lease:
             result = inspect.unwrap(TransformersModel.save)(
-                wrapper, output_dir='s3://test-bucket/output', async_save=True)
+                wrapper, name='checkpoint-1', output_dir='s3://test-bucket/output', async_save=True)
+            write_lease.assert_called_once_with(target, markers=())
             self.assertEqual(result, target)
             wrapper._task_head_state.assert_called_once_with('')
             self.assertEqual(wrapper._pending_write_leases, [lease])

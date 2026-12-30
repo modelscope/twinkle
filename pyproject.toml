@@ -43,8 +43,8 @@ test = [
   "pytest-xdist",
   "rouge",
   "grimp>=3.0",
-  # object-storage tests: s3fs is the s3:// filesystem, moto serves a local mock S3
-  "s3fs",
+  # The mock S3 tests use S3FileSystem(max_concurrency=...), added in s3fs 2024.3.0.
+  "s3fs>=2024.3.0",
   "moto[server]>=5",
 ]
 docs = [
