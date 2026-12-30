@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from ray.exceptions import RayActorError, RayTaskError
 from typing import Any
 
 from twinkle.protocol.types.errors import ErrorCategory, ErrorPayload
@@ -56,6 +57,22 @@ class FailureResponse:
 _ERROR_MAX = 1024
 _TRACEBACK_MAX = 65536
 _TRUNCATION_MARKER = '...[traceback truncated, tail kept]...\n'
+
+
+def exception_summary(exc: BaseException) -> str:
+    """Build a ``Type: message`` summary that survives the payload's first-line cut.
+
+    Only Ray's transport wrapper is unwrapped: elsewhere ``raise X from e`` is a deliberate
+    message. A dead actor's reason sits below its first line, so its lines are joined.
+    """
+    if isinstance(exc, RayTaskError):
+        cause = exc.cause if isinstance(exc.cause, BaseException) else exc.__cause__
+        if isinstance(cause, BaseException):
+            exc = cause
+    message = str(exc)
+    if isinstance(exc, RayActorError):
+        message = ' '.join(line.strip() for line in message.splitlines() if line.strip())
+    return f'{type(exc).__name__}: {message}'
 
 
 def trim_traceback(text: str) -> str:
