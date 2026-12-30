@@ -266,6 +266,9 @@ def _renamed_model(weights):
     from transformers.conversion_mapping import WeightRenaming
 
     renaming = WeightRenaming(source_patterns='checkpoint', target_patterns='internal')
+    # Like from_pretrained, exercise the forward rename before exporting the loaded model.
+    runtime_name, _ = renaming.rename_source_key('checkpoint.weight')
+    assert runtime_name in weights
     return SimpleNamespace(state_dict=lambda: weights, config=SimpleNamespace(), named_modules=lambda: [],
                            _weight_conversions=[renaming], parameters=lambda: iter(weights.values()))
 
@@ -380,7 +383,9 @@ def test_trainer_prepare_reuses_engine_between_workflow_rounds():
 def test_trainer_validation_failure_releases_metadata_group(monkeypatch):
     from twinkle.checkpoint_engine.delta import DeltaSyncConfig
     from twinkle.checkpoint_engine.delta.trainer import mixin as delta_trainer
+    from twinkle.utils.platforms.gpu import GPU
 
+    monkeypatch.setattr(Platform, 'get_platform', staticmethod(lambda: GPU))
     trainer = FSDPDeltaTrainer()
     group = object()
     monkeypatch.setattr(delta_trainer.dist, 'is_initialized', lambda: True)
