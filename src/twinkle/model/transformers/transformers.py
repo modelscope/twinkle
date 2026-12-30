@@ -59,6 +59,7 @@ from twinkle.utils import (construct_class, get_logger, prepare_replayed_selecti
                            replayed_selective_log_softmax, selective_log_softmax, torch_util)
 from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
+from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import is_remote_url, to_local, write_dir
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
 from twinkle.utils.transformers_utils import (_full_param_shape, convert_weight_keys, ensure_input_embedding_vocab,
@@ -1202,7 +1203,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                                   recorded_routing,
                                   output_frame='sequence',
                                   output_fields=None,
-                                  response_rows=None):
+                                  response_rows=None,
+                                  keep_logits_on_device: bool = False):
         """Shared forward/forward_only tail: SP postprocess, unpack, status recording, and the return copy.
 
         ``output_frame='response'`` projects THE RETURN COPY ONLY onto per-sample response rows
@@ -1237,7 +1239,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 labels=inputs.get('labels'),
                 completion_mask=inputs.get('completion_mask'),
                 rows=response_rows,
-                tokenizer=optimizer_config.template)
+                tokenizer=optimizer_config.template,
+                keep_logits_on_device=keep_logits_on_device)
         if output_fields:
             for name in output_fields:
                 if return_outputs.get(name) is None:
@@ -1557,9 +1560,20 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                     embeddings/routed_experts); derivation follows the request instead of the
                     loss's require_* flags. Requesting a field this forward cannot produce
                     fails loudly.
+                _stash_fields: Internal response-frame channels to lift to worker-side object
+                    references so a heavy forward result is not serialized twice by a caller.
+                _keep_logits_on_device: Internal flag requesting device IPC transport for
+                    response logits; ignored when the platform cannot provide it.
         Returns:
             The output of the model forward.
         """
+        stash_fields = tuple(kwargs.pop('_stash_fields', ()) or ())
+        if kwargs.get('_keep_logits_on_device'):
+            from twinkle.utils.ipc import cuda_ipc_supported
+
+            if not cuda_ipc_supported():
+                kwargs.pop('_keep_logits_on_device', None)
+        keep_logits_on_device = bool(kwargs.get('_keep_logits_on_device', False))
         config = MicroBatchConfig.from_kwargs(kwargs)
         _, output_fields, _ = self.resolve_output_frame_request(kwargs)
         if output_fields is not None:
@@ -1577,9 +1591,18 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if config is None and is_precollated(inputs):
             config = MicroBatchConfig(micro_batch_size=1)
         if config is None:
-            return self._forward_only_single(inputs=inputs, optimizer_config=optimizer_config, **kwargs)
-        return self._forward_only_micro_batches(
-            inputs=inputs, config=config, optimizer_config=optimizer_config, **kwargs)
+            result = self._forward_only_single(inputs=inputs, optimizer_config=optimizer_config, **kwargs)
+        else:
+            result = self._forward_only_micro_batches(
+                inputs=inputs, config=config, optimizer_config=optimizer_config, **kwargs)
+        if stash_fields:
+            if keep_logits_on_device and result.get('logits') is not None and all(
+                    isinstance(row, torch.Tensor) and row.device.type == 'cuda' for row in result['logits']):
+                from twinkle.utils.ipc import export_cuda_ipc_rows
+                result['logits'] = export_cuda_ipc_rows(result['logits'])
+            from twinkle.infra.dispatch import _stash_channels
+            result = _stash_channels(result, stash_fields)
+        return result
 
     def _prepare_forward_only_inputs(self, inputs, optimizer_config):
         """Normalize and encode the local batch once, before optional micro-batching."""
@@ -1658,6 +1681,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         output_frame = kwargs.pop('output_frame', 'sequence')
         output_fields = frozenset(kwargs.pop('output_fields', None) or ())
         response_rows = kwargs.pop('_response_rows', None)
+        keep_logits_on_device = bool(kwargs.pop('_keep_logits_on_device', False))
+        if keep_logits_on_device:
+            from twinkle.utils.ipc import cuda_ipc_supported
+
+            keep_logits_on_device = cuda_ipc_supported()
         # Accepted for backend parity with Megatron's empty-loss probe; this path never calls the
         # loss, so just pop it so it does not linger in eval_status.forward_kwargs.
         kwargs.pop('compute_loss', None)
@@ -1773,6 +1801,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                 output_frame=output_frame,
                 output_fields=output_fields,
                 response_rows=response_rows,
+                keep_logits_on_device=keep_logits_on_device,
             )
 
     @remote_function(dispatch='slice_dp', collect='dp_flatten', lazy_collect=False)
@@ -1954,6 +1983,7 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         inputs = status.inputs
         outputs = status.outputs
         assert inputs is not None and outputs is not None, 'Cannot calculate loss of empty inputs and outputs'
+        kwargs = materialize_transport_kwargs(kwargs, outputs, inputs)
         result = loss_instance(inputs, outputs, **kwargs)
         main_loss = result['loss']
         raw_counts = result['num_tokens']
