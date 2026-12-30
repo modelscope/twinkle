@@ -332,6 +332,14 @@ def test_sampler_receive_weights_selects_direct_or_checkpoint_stream(sampler_bac
         def __init__(self):
             self.loaded = None
             self.invalidated = False
+            self.synced_lora_name = 'previous'
+            self.unloaded = []
+
+        def take_pending_lora_tensors(self):
+            return None
+
+        async def unload_lora_adapter(self, name):
+            self.unloaded.append(name)
 
         async def update_weights(self, weights, **kwargs):
             self.loaded = (list(weights), kwargs)
@@ -363,6 +371,10 @@ def test_sampler_receive_weights_selects_direct_or_checkpoint_stream(sampler_bac
     assert sampler.engine.loaded == (expected_weights, {'peft_config': None, 'base_sync_done': False})
     assert len(checkpoint_engine_calls) == (0 if provide_weights else 1)
     assert sampler.engine.invalidated is (sampler_backend == 'vllm')
+    if sampler_backend == 'sglang':
+        # A full update must retire the previous adapter for both transport paths.
+        assert sampler.engine.unloaded == ['previous']
+        assert sampler.engine.synced_lora_name is None
 
 
 def test_auto_ray_actor_sync_keeps_standalone_checkpoint_engine_lifecycle(monkeypatch):
