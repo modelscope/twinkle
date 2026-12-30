@@ -58,7 +58,7 @@ def test_lending_export_preserves_merge_until_reclaim(close_early):
         weights = TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)
         name, tensor = next(weights)
         assert name == "linear.weight"
-        torch.testing.assert_close(tensor, torch.full((2, 2), 2.0))
+        torch.testing.assert_close(tensor, torch.full((2, 2), 2.0, device=Torch.get_device(None)))
         if close_early:
             weights.close()
         else:
@@ -104,7 +104,7 @@ def test_ordinary_export_still_unmerges_when_finished(close_early):
     wrapper = _wrapper(model)
     weights = TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)
     _, tensor = next(weights)
-    torch.testing.assert_close(tensor, torch.full((2, 2), 2.0))
+    torch.testing.assert_close(tensor, torch.full((2, 2), 2.0, device=Torch.get_device(None)))
     assert layer.merged
     if close_early:
         weights.close()
@@ -148,7 +148,7 @@ def test_merged_publication_publishes_the_merge_and_unmerges_within_bf16(use_dor
                 TransformersModel._get_weight_generator(wrapper, base_sync_done=True, merge_and_sync=True)}
 
     assert set(published) == {"0.weight"}
-    assert torch.equal(published["0.weight"], expected)
+    assert torch.equal(published["0.weight"], expected.to(Torch.get_device(None)))
     assert not layer.merged
     _assert_frozen_parameters_close(model, frozen)
     assert not torch.equal(frozen["base_model.model.0.base_layer.weight"], expected), "adapter delta must be nonzero"
