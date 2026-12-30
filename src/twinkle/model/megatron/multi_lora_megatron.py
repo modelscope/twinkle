@@ -568,7 +568,8 @@ class MultiLoraMegatronModel(MegatronModel):
             # avoiding Megatron-vs-HF key format mismatch in save_lora_converter.
             with self.multi_adapter.hf_lora_key_context(real_adapter_name):
                 if save_format == 'hf':
-                    self._save_hf_format(
+                    lease.run(
+                        self._save_hf_format,
                         checkpoint_dir,
                         real_adapter_name,
                         lease,
@@ -576,14 +577,16 @@ class MultiLoraMegatronModel(MegatronModel):
                         head_adapter_keys=head_adapter_keys,
                         head_module_names=head_module_names)
                 else:
-                    self._save_megatron_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
+                    lease.run(
+                        self._save_megatron_format, checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
             if save_format != 'hf' or not head_adapter_keys:
-                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                lease.run(self._save_task_head_checkpoint, checkpoint_dir, adapter_name)
 
-            self._save_tokenizer(checkpoint_dir, adapter_name=adapter_name)
+            lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
             if save_optimizer:
                 with self.optimizer_context(adapter_name):
-                    self._save_multi_lora_optimizer(
+                    lease.run(
+                        self._save_multi_lora_optimizer,
                         checkpoint_dir,
                         optimizer_config=optimizer_config,
                         **kwargs,
@@ -598,12 +601,15 @@ class MultiLoraMegatronModel(MegatronModel):
                 rank = dist.get_rank() if dist.is_initialized() else 0
                 if rank == 0:
                     os.makedirs(checkpoint_dir, exist_ok=True)
-                    dump_trainer_state(trainer_state, os.path.join(checkpoint_dir, 'trainer_state.json'), indent=2)
-            # Final synchronization to ensure all ranks complete save
+                    lease.run(
+                        dump_trainer_state, trainer_state, os.path.join(checkpoint_dir, 'trainer_state.json'), indent=2)
+            # Commit this rank's files, then the seal orders barrier + markers before rotation; the final
+            # barrier guards rotation. Without it a remote save stays in staging and never completes.
+            lease.commit()
             if dist.is_initialized():
                 dist.barrier()
 
-            return checkpoint_dir
+        return lease.target
 
     @remote_function(dispatch='all')
     def load(self, name: str, output_dir: Optional[str] = None, **kwargs):
@@ -618,6 +624,7 @@ class MultiLoraMegatronModel(MegatronModel):
         else:
             checkpoint_dir = os.path.join(output_dir, name)
         bridge = self.strategy.bridge
+
         # Unified head keys ride the task-head slot, not the LoRA base: drop them at the converter
         # boundary (the bridge would not match them against any tenant module) and restore them
         # into the bound slot after the bridge load. Unrecognized modules_to_save keys fail loudly.
@@ -633,11 +640,7 @@ class MultiLoraMegatronModel(MegatronModel):
         ):
             model = self.strategy.unwrap_model(self.model)
             bridge.load_weights(
-                model,
-                checkpoint_dir,
-                peft_format=True,
-                adapter_name=real_adapter_name,
-                converter=_converter)
+                model, checkpoint_dir, peft_format=True, adapter_name=real_adapter_name, converter=_converter)
         self._load_task_head(checkpoint_dir, adapter_name)
 
         optimizer_config = self.optimizer_group.get(adapter_name)

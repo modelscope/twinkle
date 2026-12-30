@@ -100,6 +100,10 @@ class VLLMLoraWeights(Patch):
                         expected_lora_modules.extend(packed_modules_mapping[module])
                     else:
                         expected_lora_modules.append(module)
+                    # Upstream keeps "experts" itself alongside its packed projections; dropping it
+                    # makes a fused MoE adapter report unexpected modules.
+                    if module == 'experts':
+                        expected_lora_modules.append(module)
                 expected_lora_modules = list(set(expected_lora_modules))
                 lora_tensors = None
                 from vllm.lora.peft_helper import PEFTHelper
