@@ -134,6 +134,7 @@ def _megatron_dpo_loss_callback(*,
                                 return_logits=False,
                                 micro_batch_scales=None):
     from twinkle.loss import DPOLoss
+    from twinkle.utils.ipc import materialize_transport_kwargs
 
     path = Path(__file__).resolve().parents[2] / 'src/twinkle/model/megatron/megatron.py'
     model_class = next(node for node in ast.parse(path.read_text()).body
@@ -146,6 +147,7 @@ def _megatron_dpo_loss_callback(*,
                     if isinstance(node, ast.FunctionDef) and node.name == 'post_loss_function')
     namespace = {
         'torch': torch, 'ModelOutput': dict,
+        'cp_size': 1, 'tp_size': 1, 'materialize_transport_kwargs': materialize_transport_kwargs,
         'Platform': SimpleNamespace(get_local_device=lambda: 'cpu'),
         'forward_only': forward_only, 'disable_lora': disable_lora, 'kwargs': dict(kwargs or {}),
         '_mb_counter': [0], 'return_logits': return_logits, 'loss_instance': DPOLoss(),

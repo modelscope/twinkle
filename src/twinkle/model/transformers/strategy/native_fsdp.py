@@ -484,13 +484,53 @@ class NativeFSDPStrategy(TransformerStrategyBase):
             return None, 1
         return ep_fsdp_mesh['ep'].get_group(), ep_fsdp_mesh['ep'].size()
 
+    def expert_weight_reader(self, model, adapter_name=None):
+        """Reconstruct one EP-partitioned weight at a time for the sampler."""
+        group, size = self._ep_gather_context()
+        if size == 1:
+            return None
+        from twinkle.model.state_dict_utils import normalize_adapter_keys
+
+        specs = _collect_ep_expert_shard_specs(model)
+        aliases = normalize_adapter_keys({n: n for n in specs}, adapter_name) if adapter_name else {}
+
+        def read(name, tensor):
+            name = aliases.get(name, name)
+            if name not in specs:
+                return tensor
+            if _ep_expert_state_dict_gather_dim(name) == 1:
+                # PEFT flattens B as [out, rank * experts]. Gather each rank's expert columns separately.
+                local = tensor.reshape(-1, specs[name]['experts_per_rank'])
+                full = self._gather_ep_state_tensor(name, local, group, size, cpu=False)
+                return full.reshape(tensor.shape[0], -1)
+            return self._gather_ep_state_tensor(name, tensor, group, size, cpu=False)
+
+        return read
+
     @staticmethod
-    def _gather_ep_state_tensor(name, tensor, ep_group, ep_world_size):
-        """All-gather one EP-sharded expert tensor back to the full expert dim-0."""
+    def expert_publication_chunks(model, state_dict):
+        """Keep a block's packed experts together, with at most one block gathered at a time."""
+        expert_names = _detect_ep_expert_names(model)
+        dense, blocks = {}, {}
+        for name in sorted(state_dict):
+            if name in expert_names:
+                block = name.rpartition('experts.')[0]
+                blocks.setdefault(block, {})[name] = state_dict[name]
+            else:
+                dense[name] = state_dict[name]
+        if dense:
+            yield dense, False
+        for block in blocks.values():
+            yield block, True
+
+    @staticmethod
+    def _gather_ep_state_tensor(name, tensor, ep_group, ep_world_size, *, cpu=True):
+        """Gather on the expert axis. Keep rollout weights on device and stage saved weights on CPU."""
         tensor = tensor.contiguous().to(Platform.get_local_device())
         gathered = [torch.empty_like(tensor) for _ in range(ep_world_size)]
         dist.all_gather(gathered, tensor, group=ep_group)
-        return torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name)).cpu()
+        full = torch.cat(gathered, dim=_ep_expert_state_dict_gather_dim(name))
+        return full.cpu() if cpu else full
 
     def get_full_state_dict(self, model) -> dict:
         """Collect full state dict (with persistent buffers), EP-aware for expert parameters.
