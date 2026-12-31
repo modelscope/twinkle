@@ -1185,7 +1185,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     # Later gathered: SUM loss -> global_num_tokens; PER-TOKEN-MEAN loss ->
                     # gradient_accumulation_steps * world_size; grad is divided by the gathered value.
                     counts = torch.tensor(1, device=losses.device)
-            reduced = self.strategy.reduce_loss(losses, counts, reported_logits, logps)
+            # Transactional pre-scales by 1/global_normalizer and skips the finalize token division, so
+            # the cp compensation that pairs with that division must be skipped here as well.
+            reduced = self.strategy.reduce_loss(losses, counts, reported_logits, logps, compensate_cp=not transactional)
             if reported_loss is not None:
                 reduced[2]['loss'] = reported_loss.detach().clone()
             # Report the ORIGINAL num_tokens (0 for MEAN-contract losses) so the aggregator averages;
