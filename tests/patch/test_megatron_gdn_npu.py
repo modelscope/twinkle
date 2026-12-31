@@ -46,7 +46,9 @@ def test_bind_only_missing_fla_imports(monkeypatch, consumers, already_bound):
 
 
 def test_missing_fla_does_not_install_substitutes(monkeypatch, consumers):
+    monkeypatch.setitem(sys.modules, 'fla.modules.norm.l2norm', SimpleNamespace(l2norm=object()))
     monkeypatch.setitem(sys.modules, 'fla.modules.causal_conv1d', None)
+    monkeypatch.setitem(sys.modules, 'fla.modules.convolution', None)
     patch_megatron_gdn()
     assert not consumers[0].HAVE_FLA
     assert all(module.chunk_gated_delta_rule is None for module in consumers)
