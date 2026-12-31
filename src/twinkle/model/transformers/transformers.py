@@ -792,8 +792,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             tower = deep_getattr(self.model, tower_name)
             if tower is None:
                 continue
-            if enabled and isinstance(tower, torch.nn.Module) and not any(
-                    parameter.requires_grad for parameter in tower.parameters()):
+            if enabled and isinstance(tower, torch.nn.Module) and not any(parameter.requires_grad
+                                                                          for parameter in tower.parameters()):
                 set_vision_tower_checkpointing(tower, tower_name, False, gradient_checkpointing_kwargs)
                 logger.info_once(f'vision-tower gradient checkpointing skipped for {tower_name}: the tower is frozen')
                 continue
