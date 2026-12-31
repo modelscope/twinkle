@@ -63,6 +63,8 @@ def encode_tensor(value: Any) -> TensorPayload | None:
     torch = sys.modules.get('torch')
     if isinstance(value, np.ndarray):
         dtype = value.dtype.name
+        if dtype == 'bfloat16':
+            value = value.view(np.dtype('uint16').newbyteorder(value.dtype.byteorder))
     elif torch is not None and isinstance(value, torch.Tensor):
         dtype = str(value.dtype).removeprefix('torch.')
     else:
@@ -81,7 +83,7 @@ def encode_tensor(value: Any) -> TensorPayload | None:
 
 
 def decode_tensor(payload: TensorPayload | dict[str, Any]) -> Any:
-    """Return writable CPU storage. NumPy-only clients widen bfloat16 to float32."""
+    """Return writable CPU storage; keep bfloat16 compact on lightweight clients."""
     payload = TensorPayload.model_validate(payload)
     raw = base64.b64decode(payload.data, validate=True)
     if len(raw) != _byte_count(payload.dtype, payload.shape):
@@ -92,9 +94,8 @@ def decode_tensor(payload: TensorPayload | dict[str, Any]) -> Any:
         import torch
     except ImportError:
         if payload.dtype == 'bfloat16':
-            bits = array.astype(np.uint32)
-            bits <<= 16
-            return bits.view(np.float32)
+            from ml_dtypes import bfloat16
+            return array.view(bfloat16)
         return array
 
     tensor = torch.from_numpy(array)

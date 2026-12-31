@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 from twinkle.protocol.types import model as model_types
 from twinkle.protocol.types.component import DataRef
+from twinkle.protocol.types.data import encode_tensor_batch
 from twinkle.protocol.types.lifecycle import UploadProgress
 from twinkle.utils.logger import get_logger
 from twinkle_client._request_builder import build_request, to_wire_value
@@ -136,9 +137,9 @@ class MultiLoraTransformersModel:
             if 'seq_id' in values:
                 raise TypeError('seq_id is managed by the client')
             values['seq_id'] = self._next_seq_id()
-        if 'inputs' in model_cls.model_fields:
-            self._ensure_created()
-        body = build_request(model_cls, self._tensor_wire_v1, **values)
+        if self._tensor_wire_v1 and 'inputs' in model_cls.model_fields and 'inputs' in values:
+            values['inputs'], _ = encode_tensor_batch(values['inputs'])
+        body = build_request(model_cls, **values)
         self._ensure_created()
         url = f'{self.server_url}/{endpoint}'
         if on_outcome_unknown is None:

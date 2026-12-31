@@ -57,4 +57,22 @@ def test_numpy_only_client(monkeypatch):
     grid = np.array([[1, 3, 5]], dtype=np.int32)
     np.testing.assert_array_equal(decode_tensor(encode_tensor(grid)), grid, strict=True)
     pixels = decode_tensor({'format': 'twinkle.tensor.v1', 'dtype': 'bfloat16', 'shape': [2], 'data': 'gD8AwA=='})
-    np.testing.assert_array_equal(pixels, np.array([1., -2.], dtype=np.float32), strict=True)
+    assert pixels.dtype.name == 'bfloat16'
+    assert pixels.nbytes == 4
+    np.testing.assert_array_equal(pixels.astype(np.float32), [1., -2.])
+    assert encode_tensor(pixels).data == 'gD8AwA=='
+
+
+def test_numpy_bfloat16_bits_and_capacity(monkeypatch):
+    import ml_dtypes
+    from twinkle.protocol import tensor_wire
+
+    source = np.array([1., -2.], dtype=ml_dtypes.bfloat16)
+    monkeypatch.setattr(tensor_wire, '_MAX_BYTES', source.nbytes)
+    payload = encode_tensor(source)
+    assert base64.b64decode(payload.data) == bytes.fromhex('803f 00c0')
+    torch.testing.assert_close(decode_tensor(payload), torch.tensor([1., -2.], dtype=torch.bfloat16))
+    monkeypatch.setitem(sys.modules, 'torch', None)
+    assert encode_tensor(decode_tensor(payload)) == payload
+    with pytest.raises(ValueError, match='exceeds'):
+        encode_tensor(source.astype(np.float32))

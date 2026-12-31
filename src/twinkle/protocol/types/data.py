@@ -13,7 +13,7 @@ from pydantic import BeforeValidator, Field, StrictBool, StrictInt, model_valida
 from typing import Annotated, Any, Literal, Union
 
 from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
-from twinkle.protocol.tensor_wire import TensorPayload, encode_tensor
+from twinkle.protocol.tensor_wire import TensorPayload, decode_tensor, encode_tensor
 from twinkle.protocol.types.base import DataModel
 
 # Leaf types: shallowest-first, ``StrictInt`` for tensor ``tolist()`` values (lax int would
@@ -66,15 +66,41 @@ VLM_TENSOR_FIELDS: frozenset[str] = frozenset({
 })
 
 
-def encode_tensor_fields(row: dict[str, Any]) -> list[str]:
-    """Encode declared tensor fields in a wire copy and return their names."""
-    keys = []
-    for key in VLM_TENSOR_FIELDS.intersection(row):
-        payload = encode_tensor(row[key])
-        if payload is not None:
-            row[key] = payload
-            keys.append(key)
-    return keys
+def encode_tensor_batch(batch: Any) -> tuple[Any, list[tuple[list[int], str]]]:
+    """Copy batch rows and mark only fields converted by this call."""
+    fields = []
+
+    def encode(item, path):
+        if isinstance(item, (list, tuple)):
+            return [encode(child, [*path, i]) for i, child in enumerate(item)]
+        if not isinstance(item, Mapping) or ('messages' in item
+                                             and all(item.get(k) is None for k in ENCODED_INPUT_KEYS)):
+            return item
+        row = dict(item)
+        for key in VLM_TENSOR_FIELDS.intersection(row):
+            payload = encode_tensor(row[key])
+            if payload is not None:
+                row[key] = payload
+                fields.append((path, key))
+        return row
+
+    return encode(batch, []), fields
+
+
+def decode_tensor_batch(batch: Any, fields: list[tuple[list[int], str]] | None) -> Any:
+    """Restore the marked fields in a freshly deserialized batch."""
+    for path, key in fields or ():
+        if key not in VLM_TENSOR_FIELDS:
+            raise ValueError(f'Unexpected tensor field: {key}')
+        row = batch
+        for i in path:
+            if not isinstance(row, list) or not 0 <= i < len(row):
+                raise ValueError('Invalid tensor batch index')
+            row = row[i]
+        if not isinstance(row, dict) or key not in row:
+            raise ValueError(f'Missing tensor field: {key}')
+        row[key] = decode_tensor(row[key])
+    return batch
 
 
 class WireMessage(DataModel):

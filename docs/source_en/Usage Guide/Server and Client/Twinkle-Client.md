@@ -60,7 +60,7 @@ model = client.model(f'ms://{base_model}')
 
 ### Multimodal batches
 
-When both peers support it, the remote DataLoader and inline model requests transfer declared multimodal tensors such as `pixel_values` as Base64 bytes with shape and dtype. The remote loader returns these fields as CPU tensors (NumPy arrays without PyTorch, with bfloat16 widened to float32). Pass the batch directly to the model. Use `.tolist()` only if downstream code needs lists.
+When both peers support it, the remote DataLoader and inline model requests transfer declared multimodal tensors such as `pixel_values` as Base64 bytes with shape and dtype. The remote loader returns these fields as CPU tensors (NumPy arrays without PyTorch, using ml-dtypes to keep bfloat16 at two bytes per element). Pass the batch directly to the model. Use `.tolist()` only if downstream code needs lists.
 
 Older peers use JSON lists. Text, media paths and existing list inputs are unchanged. Each binary tensor is limited to 8 dimensions and 256 MiB before Base64 encoding.
 

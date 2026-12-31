@@ -60,7 +60,7 @@ model = client.model(f'ms://{base_model}')
 
 ### 多模态批次
 
-客户端和服务端都支持时，远程 DataLoader 和模型请求会把 `pixel_values` 等已声明的多模态张量编码成 Base64，随数据类型和形状一起传输。远程 DataLoader 返回的这些字段是 CPU 张量（未安装 PyTorch 时为 NumPy 数组，bfloat16 转为 float32）。可以直接将批次传给模型，只有下游需要列表时才调用 `.tolist()`。
+客户端和服务端都支持时，远程 DataLoader 和模型请求会把 `pixel_values` 等已声明的多模态张量编码成 Base64，随数据类型和形状一起传输。远程 DataLoader 返回的这些字段是 CPU 张量（未安装 PyTorch 时为 NumPy 数组，通过 ml-dtypes 保留 bfloat16，每个元素仍占两个字节）。可以直接将批次传给模型，只有下游需要列表时才调用 `.tolist()`。
 
 与旧版本通信时仍使用 JSON 列表。文本、媒体路径和已有列表输入保持不变。单个二进制张量最多 8 维，Base64 编码前不超过 256 MiB。
 
