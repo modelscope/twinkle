@@ -26,8 +26,9 @@ def json_safe(obj: Any) -> Any:
     tolist = getattr(obj, 'tolist', None)
     if callable(tolist) and not isinstance(obj, _PRIMITIVE_TYPES):
         try:
+            torch = sys.modules.get('torch')
             # Native tensors yield Python scalars; object arrays can still contain tensors.
-            if type(obj) is getattr(sys.modules.get('torch'), 'Tensor', None):
+            if torch is not None and type(obj) is torch.Tensor:
                 return tolist()
             return json_safe(tolist())
         except Exception:
