@@ -3,7 +3,7 @@ import os
 import torch.nn as nn
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
-from typing import Any, Dict, Literal, Mapping, Optional
+from typing import Any, Dict, Literal, Optional
 
 from twinkle.model.state_dict_utils import collect_local_state, key_belongs_to_adapter
 from twinkle.patch import apply_context, apply_patch
@@ -326,18 +326,11 @@ class DeepSpeedStrategy(TransformerStrategyBase):
 
     # -- state queries ------------------------------------------------------
 
-    def is_zero_stage(self, stage: int) -> bool:
+    def _is_zero_stage(self, stage: int) -> bool:
         cfg = self._deepspeed_plugin.deepspeed_config
         if not isinstance(cfg, dict):
             cfg = getattr(cfg, 'config', {})
         return cfg.get('zero_optimization', {}).get('stage', 0) == stage
-
-    @property
-    def zero_stage(self) -> int:
-        cfg = self._deepspeed_plugin.deepspeed_config
-        if not isinstance(cfg, dict):
-            cfg = getattr(cfg, 'config', {})
-        return cfg.get('zero_optimization', {}).get('stage', 0)
 
     def param_lane_status(self) -> str:
         cfg = self._deepspeed_plugin.deepspeed_config
@@ -358,7 +351,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def pretrained_load_context(self):
         """Context manager for loading pretrained weights: ``deepspeed.zero.Init`` under ZeRO-3
         (partition during ``from_pretrained``); no special context for ZeRO-1/2."""
-        if self.is_zero_stage(3):
+        if self._is_zero_stage(3):
             if not self._deepspeed_plugin.is_zero3_init_enabled():
                 return self._deferred_zero3_context()
 
@@ -390,7 +383,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         then DeepSpeedHookReorderPatch and DeepSpeedParamWrapperPatch (active only during
         ``accelerator.prepare``; the wrapper restores originals on exit).
         """
-        if self.is_zero_stage(3):
+        if self._is_zero_stage(3):
             self._force_reentrant_gradient_checkpointing(model)
             if not self._deepspeed_plugin.is_zero3_init_enabled():
                 import deepspeed
@@ -788,16 +781,6 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         clear_offload_record(self)
         Torch.synchronize()
 
-    def load_peft_weights(
-        self,
-        model,
-        adapter_weights: Mapping[str, Any],
-        adapter_name: str,
-    ) -> None:
-        from peft.utils import set_peft_model_state_dict
-
-        set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
-
     def needs_wrapped_optimizer_state(self) -> bool:
         return True
 
@@ -1027,7 +1010,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def load_full_state_dict(self, model, state_dict) -> None:
         """Load a full state dict into the (possibly partitioned) model."""
         unwrapped = self.unwrap_model(model)
-        if self.is_zero_stage(3):
+        if self._is_zero_stage(3):
             from deepspeed.runtime.zero import GatheredParameters
 
             params = list(unwrapped.parameters())
@@ -1046,7 +1029,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         copying it back into ``ds_tensor``, so a merge/unmerge round trip is safe for training.
         """
         zero_params = [p for p in params if hasattr(p, 'ds_id')]
-        if not (self.is_zero_stage(3) and zero_params):
+        if not (self._is_zero_stage(3) and zero_params):
             yield
             return
         self._gather_for_read(model, zero_params)
@@ -1058,7 +1041,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
     def read_chunk_bytes(self) -> Optional[int]:
         # A read scope allocates the gathered form of every parameter it is handed before the first
         # collective, so one scope over the whole model peaks at a full model copy.
-        return _READ_CHUNK_BYTES if self.is_zero_stage(3) else None
+        return _READ_CHUNK_BYTES if self._is_zero_stage(3) else None
 
     def _gather_for_read(self, model, zero_params) -> None:
         """Drain in-flight gathers, then bring ``zero_params`` to the full gathered state.
@@ -1110,20 +1093,3 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         # ZeRO-3 partitions parameters only; buffers are plain tensors and pass through it.
         with self.params_for_read(model, list(selected.values())):
             return {n: t.cpu() for n, t in selected.items()}
-
-    # -- DeepSpeed-specific -------------------------------------------------
-
-    def gather_parameters(self, params):
-        """Context manager to gather ZeRO-3 partitioned parameters.
-
-        Usage::
-
-            with strategy.gather_parameters(list(model.parameters())):
-                # params are fully gathered here
-                ...
-        """
-        if self.is_zero_stage(3):
-            from deepspeed.runtime.zero import GatheredParameters
-
-            return GatheredParameters(params)
-        return nullcontext()

@@ -66,6 +66,17 @@ class AccelerateStrategy(TransformerStrategyBase):
     def pretrained_load_context(self):
         return fsdp_pretrained_load_context(self._memory_efficient_init and self.device_mesh is not None)
 
+    def adjust_gradient_checkpointing_kwargs(self, kwargs):
+        # Match v4's trainer default: plain DDP needs non-reentrant checkpointing (reentrant + DDP marks
+        # a variable ready twice); FSDP and single-process runs keep the transformers default.
+        if (kwargs and 'use_reentrant' in kwargs) or self._get_fsdp_plugin() is not None \
+                or self.accelerator.num_processes <= 1:
+            return kwargs
+        return {**(kwargs or {}), 'use_reentrant': False}
+
+    def uses_dtensor_sharding(self) -> bool:
+        return True
+
     def init_kwargs(self) -> Dict[str, Any]:
         """Extra kwargs the model construction call needs for this strategy.
 

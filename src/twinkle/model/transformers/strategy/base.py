@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from contextlib import contextmanager, nullcontext
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Mapping, Optional
 
 from twinkle.utils import get_logger
 
@@ -181,6 +181,9 @@ def fsdp_pretrained_load_context(enabled: bool):
 class TransformerStrategyBase(ABC):
     """Required face + shared defaults for accelerate/deepspeed/native_fsdp strategies."""
 
+    # The expert-parallel mesh (``ep`` x ``ep_fsdp``) of a strategy that runs EP; None elsewhere.
+    ep_fsdp_device_mesh = None
+
     # ── layer 1: required, engine-specific ─────────────────────────────────
 
     @abstractmethod
@@ -317,6 +320,57 @@ class TransformerStrategyBase(ABC):
     def capture_pre_ep_state_if_needed(self, model, *, enable_ep: bool) -> None:
         """Snapshot pre-expert-parallel weights; only needed where EP rewrites modules."""
         return
+
+    def use_rank0_pretrained_broadcast(self) -> bool:
+        """Whether only the loading-source ranks read pretrained weights, the rest building on meta
+        until ``wrap_model`` broadcasts the shards."""
+        return False
+
+    def is_pretrained_loading_source(self) -> bool:
+        """Whether this rank reads pretrained weights from disk."""
+        return True
+
+    def adjust_gradient_checkpointing_kwargs(self, kwargs: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The ``gradient_checkpointing_kwargs`` this strategy's wrapper can run with."""
+        return kwargs
+
+    def fill_auto(self, micro_batch_size: int, gradient_accumulation_steps: int) -> None:
+        """Receive the call's batch geometry before the first wrap, for configs that size themselves by it."""
+        return
+
+    def adjust_optimizer_kwargs(self, optimizer_cls, kwargs: dict[str, Any]) -> dict[str, Any]:
+        """The optimizer constructor kwargs this strategy's parameter layout can step with."""
+        return kwargs
+
+    def get_ep_clip_kwargs(self, model) -> dict[str, Any]:
+        """Extra kwargs for ``normalize_and_clip_grad_norm`` when expert parameters live on their own mesh."""
+        return {}
+
+    def load_peft_weights(self, model, adapter_weights: Mapping[str, Any], adapter_name: str) -> None:
+        """Load adapter weights into the (possibly wrapped) model in-place."""
+        from peft.utils import set_peft_model_state_dict
+
+        set_peft_model_state_dict(model, adapter_weights, adapter_name=adapter_name)
+
+    def needs_wrapped_optimizer_state(self) -> bool:
+        """Whether optimizer state can only be saved or restored once the model is wrapped."""
+        return False
+
+    def uses_dtensor_sharding(self) -> bool:
+        """Whether sharded parameters are FSDP2 DTensors (a single rank holds plain tensors).
+
+        False for engines that partition parameters their own way, whose ``state_dict()`` does
+        not expose the trained values without an engine-specific gather.
+        """
+        return False
+
+    def keeps_adapter_merged_while_lent(self) -> bool:
+        """Whether a LoRA merge can stay folded into the weights while the devices are lent out.
+
+        A strategy that only materializes full parameters inside a read scope cannot hold the
+        merge across the lending window.
+        """
+        return False
 
     def prepare_adapter_config(self, config_or_dir, model):
         """Guard a PEFT LoRA config against what ``ParamWrapper`` cannot do, judging its FINAL shape.
