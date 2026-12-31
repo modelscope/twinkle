@@ -94,7 +94,7 @@ def test_kernelize_loads_hub_ref(monkeypatch):
 
 
 def test_worker_resolves_serialized_mapping(monkeypatch):
-    from twinkle.kernel.core import resolve_kernel_mapping
+    from twinkle.kernel.core import build_kernel_mapping
 
     def resolve(op, backends, **kwargs):
         assert op.name == 'rms_norm' and backends == ('liger', 'npu')
@@ -110,38 +110,44 @@ def test_worker_resolves_serialized_mapping(monkeypatch):
     monkeypatch.setattr('twinkle.kernel.core._load_hub_ref', load)
 
     target = f'{__name__}._SrcLayer'
-    mapping = resolve_kernel_mapping({
+    mapping = build_kernel_mapping({
         target: f'{__name__}:_DstLayer',
         'torch.nn.LayerNorm': {'op': 'rms_norm', 'backends': ['liger', 'npu']},
         'torch.nn.Linear': {'hub': 'org/repo:Layer', 'version': '2'},
     })
-    assert mapping.pop('torch.nn.LayerNorm') is _DstLayer
-    assert mapping.pop('torch.nn.Linear') is _DstLayer
-    assert kernelize(_SrcLayer(), mapping)(1) == 101
+    model = nn.ModuleList([_SrcLayer(), nn.LayerNorm(1), nn.Linear(1, 1)])
+    kernelize(model, mapping)
+    assert all(type(layer) is _DstLayer for layer in model)
+    assert model[0](1) == 101
 
 
-def test_worker_merges_before_kernelize(monkeypatch):
-    from twinkle.kernel import DEFAULT_KERNEL_CONFIG
-    from twinkle.model.transformers import TransformersModel
+def test_worker_merges_before_kernelize():
+    from twinkle.kernel import DEFAULT_KERNEL_CONFIG, build_kernel_mapping
 
-    target = next(k for k, choice in DEFAULT_KERNEL_CONFIG.items() if choice.op == 'rms_norm')
-    calls = []
-    monkeypatch.setattr('twinkle.kernel.kernelize', lambda model, mapping=None: calls.append(mapping))
-    worker = object.__new__(TransformersModel)
-    nn.Module.__init__(worker)
-    worker.model = _SrcLayer()
-    TransformersModel._apply_kernels(worker, {target: f'{__name__}:_DstLayer'}, True,
-                                     {'rotary': False})
-    assert len(calls) == 1
-    assert calls[0].pop(target) is _DstLayer
-    assert calls[0] == {
-        key: choice for key, choice in DEFAULT_KERNEL_CONFIG.items() if key != target and choice.op != 'rotary'
-    }
-    assert DEFAULT_KERNEL_CONFIG[target].op == 'rms_norm'
-    TransformersModel._apply_kernels(worker, ['fla'], True, None)
-    assert calls[1] is None and set(calls[2]) == {'fla'}
-    TransformersModel._apply_kernels(worker, ['fla'], True, {'fla': False})
-    assert 'fla' not in calls[3] and set(calls[4]) == {'fla'}
+    assert build_kernel_mapping() == {}
+    assert build_kernel_mapping('default') == build_kernel_mapping(['default']) == DEFAULT_KERNEL_CONFIG
+    liger = build_kernel_mapping(use_liger_kernel=True, liger_kernel_config={'rotary': False})
+    assert set(liger) == {k for k, v in DEFAULT_KERNEL_CONFIG.items() if 'liger' in v.backends and v.op != 'rotary'}
+    assert all(v.backends == ('liger', ) for v in liger.values())
+    target = next(k for k, v in liger.items() if v.op == 'rms_norm')
+    mapping = build_kernel_mapping({target: f'{__name__}:_DstLayer'}, True, {'rotary': False})
+    assert mapping == {**liger, target: _DstLayer}
+    named = build_kernel_mapping(['fla', 'rms_norm'], True, {'fla': False})
+    assert named['fla'] == DEFAULT_KERNEL_CONFIG['fla']
+    assert named[target] == DEFAULT_KERNEL_CONFIG[target]
+
+
+def test_worker_rejects_class_chain_before_installation():
+    from twinkle.kernel import build_kernel_mapping
+
+    model = _SrcLayer()
+    mapping = build_kernel_mapping({
+        f'{__name__}._SrcLayer': f'{__name__}:_DstLayer',
+        f'{__name__}._DstLayer': 'torch.nn:Identity',
+    })
+    with pytest.raises(ValueError, match='another target'):
+        kernelize(model, mapping)
+    assert type(model) is _SrcLayer
 
 
 def _policy_forward(self, x):
@@ -179,10 +185,10 @@ def test_method_install_preserves_accelerate_hook():
     ('torch.nn.functional.relu', 'swiglu', 'shared across models'),
 ])
 def test_worker_rejects_invalid_target(target, op, reason):
-    from twinkle.kernel.core import resolve_kernel_mapping
+    from twinkle.kernel.core import build_kernel_mapping
 
     with pytest.raises(ValueError, match=reason):
-        resolve_kernel_mapping({target: {'op': op, 'backends': ['npu']}})
+        build_kernel_mapping({target: {'op': op, 'backends': ['npu']}})
 
 
 def _custom_linear(self, x):

@@ -178,7 +178,7 @@ Only two are kept:
 
 ## Worker installation
 
-`TransformersModel(kernels=...)` accepts a list of op names or a serializable target dictionary. A list selects entries from the default table. A dictionary alone installs only the listed targets. With `use_liger_kernel=True`, the worker merges explicit targets into the defaults filtered by `liger_kernel_config` before installation and optimizer creation. Make custom modules importable on every worker. Hub references require the `kernels` package and either revision or version. Only load trusted code.
+`TransformersModel` and `MultiLoraTransformersModel` share `twinkle.kernel.build_kernel_mapping`. Use `kernels='default'` for the full table, a list for named ops with their default priorities, or a dictionary for specific targets. With `use_liger_kernel=True`, the base includes only Liger implementations allowed by `liger_kernel_config`. Explicit selections take precedence, including the full table for `'default'`. When Liger is unavailable, Liger-only entries leave the layer unchanged.
 
 For a layer or `forward` in the default table, use the matching `op`. Select `rotary` and `multimodal_rotary` by name in a list. With a custom output layer or output `forward`, fused losses use full logits to preserve the custom computation. This may increase memory usage.
 
@@ -188,7 +188,7 @@ A module class implementation replaces the whole layer, even for a `forward` tar
 
 When a matching MoE layer is present, router replay and expert parallelism reject explicit `moe_block` selection. Expert parallelism also rejects conflicting `moe_experts` selection. Use `forward` for custom calls. Special methods such as `__call__` and chained class replacements are unsupported.
 
-Lists preserve the original order. If Liger is enabled, filtered defaults are installed first, followed by the named ops. Multi-LoRA accepts lists only.
+The worker resolves trusted implementations before installation. Make custom modules importable on every worker. Hub references require the `kernels` package and exactly one of `revision` or `version`. Multi-LoRA applies the mapping to the shared base model for all adapters.
 
 ```python
 kernels = {

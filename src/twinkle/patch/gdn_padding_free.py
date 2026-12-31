@@ -36,6 +36,14 @@ def _find_gdn_class_pairs(module: Optional[torch.nn.Module], enable_sp: bool):
     return tuple(class_pairs)
 
 
+def check_gdn_kernel_conflicts(model, mapping, enable_sp):
+    for decoder, _ in _find_gdn_class_pairs(model, enable_sp):
+        if decoder is not None:
+            path = f'{decoder.__module__}.{decoder.__qualname__}'
+            if path in mapping or f'{path}.forward' in mapping:
+                raise ValueError(f'{path} conflicts with GatedDeltaNet decoder padding-free handling.')
+
+
 def _get_flash_linear_attention_kernels():
     if not is_flash_linear_attention_available():
         raise NotImplementedError(

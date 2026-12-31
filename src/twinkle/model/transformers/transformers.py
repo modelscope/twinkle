@@ -370,13 +370,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         ddp_config: The DDP config to use.
         fsdp_config: The fsdp config to use.
         grad_scaler_config: The gradient scaler config to use.
-        kernels: Op names from the default table or a serializable mapping of dotted targets to implementations.
+        kernels: "default", op names or a serializable mapping of dotted targets to implementations.
         kwargs: Any kwargs used in `from_pretrained` or `__init__`.
 
     If model_id is passed in, `from_pretrained` will be used, else `__init__` will be used.
     """
-
-    supports_kernels_dict = True
 
     @overload
     def __init__(self, *, model_cls: Type[PreTrainedModel], config: PretrainedConfig, remote_group, **kwargs) -> None:
@@ -411,10 +409,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             init_strategy: Optional[str] = None,
             use_liger_kernel: bool = False,
             liger_kernel_config: Optional[Dict[str, Any]] = None,
-            kernels: Optional[Union[List[str], Dict[str, Any]]] = None,
+            kernels: Optional[Union[Literal['default'], List[str], Dict[str, Any]]] = None,
             **kwargs):
-        if kernels is not None and not isinstance(kernels, (list, dict)):
-            raise TypeError('kernels must be a list of op names or a mapping of dotted targets.')
+        if kernels is not None and kernels != 'default' and not isinstance(kernels, (list, dict)):
+            raise TypeError("kernels must be 'default', a list of op names or a mapping of dotted targets.")
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
         # Before the first CUDA allocation: shape-varying packed batches fragment the default
         # allocator (see enable_expandable_segments_if_requested).
@@ -577,83 +575,21 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         embeddings.register_forward_hook(neftune_post_forward_hook)
 
     def _apply_kernels(self, kernels, use_liger_kernel, liger_kernel_config) -> None:
-        from twinkle.kernel import DEFAULT_KERNEL_CONFIG, kernelize, select_kernel_ops
-        from twinkle.kernel.core import resolve_kernel_mapping
+        from twinkle.kernel import build_kernel_mapping, kernelize
 
-        mapping = kernels if isinstance(kernels, dict) else None
-        named = select_kernel_ops(kernels) if kernels and mapping is None else {}
-
-        # These wrappers run after kernel installation and own the corresponding methods.
-        protected = {}
-        if mapping:
-            from twinkle.patch.gdn_padding_free import _find_gdn_class_pairs
+        mapping = build_kernel_mapping(kernels, use_liger_kernel, liger_kernel_config)
+        if isinstance(kernels, dict) and kernels:
+            from twinkle.patch.gdn_padding_free import check_gdn_kernel_conflicts
             sp = getattr(self, '_enable_sp', False)
-            for decoder, _ in _find_gdn_class_pairs(self.model, sp):
-                if decoder is not None:
-                    protected[decoder, 'forward'] = 'GatedDeltaNet decoder padding-free handling'
-            if sp and any(isinstance(t, str) and t.endswith('._deepstack_process') for t in mapping):
-                from twinkle.utils.transformers_utils import get_llm_model
-                from .strategy.sequence_parallel import is_qwen3_vl
-                llm = get_llm_model(self.model)
-                if is_qwen3_vl(llm):
-                    for layer in llm.modules():
-                        if callable(getattr(layer, '_deepstack_process', None)):
-                            protected[type(layer), '_deepstack_process'] = 'Qwen3-VL sequence parallelism'
+            check_gdn_kernel_conflicts(self.model, mapping, sp)
+            if sp:
+                from .strategy.sequence_parallel import check_sp_kernel_conflicts
+                check_sp_kernel_conflicts(self.model, mapping)
         ep = getattr(self, '_enable_expert_parallel', False)
         if kernels and (ep or getattr(self, '_router_replay_enabled', False)):
-            from .moe.expert_parallel import find_moe_blocks_with_names
-            for _, block in find_moe_blocks_with_names(self.model):
-                reason = 'expert parallel block forward' if ep else 'router replay block forward'
-                protected[type(block), 'forward'] = reason
-                if ep and not isinstance(block.experts, torch.nn.ModuleList):
-                    protected[type(block.experts), 'forward'] = 'expert parallel tensor experts forward'
-        if named:
-            for (cls, method), reason in protected.items():
-                if method != 'forward':
-                    continue
-                path = f'{cls.__module__}.{cls.__qualname__}'
-                choice = named.get(path) or named.get(f'{path}.forward')
-                if choice is not None:
-                    raise ValueError(f'Kernel {choice.op} conflicts with {reason} on {path}.')
-
-        if mapping:
-            base = self._liger_kernel_mapping(liger_kernel_config) if use_liger_kernel else {}
-            if base is None:
-                base = DEFAULT_KERNEL_CONFIG
-            kernelize(self.model, resolve_kernel_mapping(mapping, base=base, protected_methods=protected))
-        else:
-            # Preserve the original Twinkle API: explicitly requested ops run after Liger defaults.
-            if use_liger_kernel:
-                self._apply_liger_kernel(liger_kernel_config)
-            if named:
-                kernelize(self.model, named)
-
-    def _apply_liger_kernel(self, liger_kernel_config: Optional[Dict[str, Any]] = None) -> None:
-        """Patch the HF module's per-layer ops with Liger kernels via the mapping-driven ``kernelize``.
-
-        ``liger_kernel_config`` (an ``{op: bool}`` dict) switches individual ops off; None keeps the
-        default. ``kernelize`` mutates in place, so it runs at the end of construction, before the
-        optimizer is built.
-        """
-        from twinkle.kernel import kernelize
-        kernelize(self.model, self._liger_kernel_mapping(liger_kernel_config))
-
-    @staticmethod
-    def _liger_kernel_mapping(liger_kernel_config: Optional[Dict[str, Any]]) -> Optional[dict]:
-        """DEFAULT_KERNEL_CONFIG minus any op the config switches off; None keeps the built-in default.
-
-        Returning None (not a copy) keeps ``kernelize``'s DEBUG-level family-skips instead of
-        WARNING. 'fused_linear_cross_entropy' is not a kernelize op; the recipe maps it to the
-        fused-linear loss's ``fused_lm_head`` flag.
-        """
-        if not liger_kernel_config:
-            return None
-        from twinkle.kernel.config import DEFAULT_KERNEL_CONFIG
-        disabled = {op for op, enabled in liger_kernel_config.items() if not enabled}
-        return {
-            target: choice
-            for target, choice in DEFAULT_KERNEL_CONFIG.items() if getattr(choice, 'op', None) not in disabled
-        }
+            from .moe.expert_parallel import check_moe_kernel_conflicts
+            check_moe_kernel_conflicts(self.model, mapping, ep)
+        kernelize(self.model, mapping)
 
     def _apply_new_special_tokens(self, new_special_tokens: List[str]) -> None:
         """Grow the tokenizer's vocabulary with ``new_special_tokens`` and resize the embeddings to match.

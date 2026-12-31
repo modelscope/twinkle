@@ -82,6 +82,19 @@ def _merge_config(config: dict[str, Any] | None) -> ExpertParallelConfig:
     return cfg
 
 
+def check_moe_kernel_conflicts(model: nn.Module, mapping: dict, ep: bool) -> None:
+    """EP and router replay take ownership of block.forward after kernel installation."""
+    for _, block in find_moe_blocks_with_names(model):
+        layers = [block]
+        if ep and not isinstance(block.experts, nn.ModuleList):
+            layers.append(block.experts)
+        for layer in layers:
+            path = f'{type(layer).__module__}.{type(layer).__qualname__}'
+            if path in mapping or f'{path}.forward' in mapping:
+                owner = 'expert parallelism' if ep else 'router replay'
+                raise ValueError(f'Kernel selection conflicts with {owner} on {path}.forward.')
+
+
 def find_moe_blocks_with_names(model: nn.Module) -> Iterable[tuple[str, nn.Module]]:
     blocks = []
     for name, module in model.named_modules():

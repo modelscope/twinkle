@@ -1,8 +1,11 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-def test_public_exports_exactly_five_symbols():
+def test_public_kernel_exports():
     import twinkle.kernel as k
-    assert sorted(k.__all__) == ['DEFAULT_KERNEL_CONFIG', 'KernelChoice', 'hub', 'kernelize', 'select_kernel_ops']
+    assert sorted(k.__all__) == ['DEFAULT_KERNEL_CONFIG', 'KernelChoice', 'build_kernel_mapping', 'has_kernel',
+                                'hub', 'kernelize', 'select_kernel_ops']
+    assert callable(k.build_kernel_mapping)
+    assert callable(k.has_kernel)
     assert callable(k.kernelize)
     assert callable(k.hub)
     assert isinstance(k.DEFAULT_KERNEL_CONFIG, dict)

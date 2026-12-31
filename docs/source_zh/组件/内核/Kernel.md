@@ -178,7 +178,7 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 
 ## Worker 端安装
 
-`TransformersModel(kernels=...)` 接受算子名列表或可序列化的目标字典。列表按默认表选算子。字典单独使用时只安装列出的目标。与 `use_liger_kernel=True` 合用时，worker 先根据 `liger_kernel_config` 过滤默认表，再合并字典中的显式目标，并在创建优化器前安装。所有 worker 均须能导入自定义模块。Hub 引用需要安装 `kernels` 并指定 revision 或 version。只加载可信代码。
+`TransformersModel` 和 `MultiLoraTransformersModel` 共用 `twinkle.kernel.build_kernel_mapping`。传 `kernels='default'` 选择完整默认表，列表按名称选择并保留默认后端优先级，字典只选择指定目标。开启 `use_liger_kernel=True` 时，基础表只含 `liger_kernel_config` 允许的 Liger 实现。显式配置优先，包括选择完整默认表的 `'default'`。仅指定 Liger 且不可用时保留原层。
 
 默认表中已有的层和 `forward` 必须使用匹配的 `op`。请用列表选择 `rotary` 和 `multimodal_rotary`。自定义输出层或其 `forward` 时，融合损失会保留完整 logits，以确保自定义实现生效，显存占用可能增加。
 
@@ -188,7 +188,7 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 
 启用路由回放或专家并行时，点名选择与实际 MoE 层冲突的 `moe_block` 会报错。专家并行也会拒绝冲突的 `moe_experts`。自定义映射不能绑定 `__call__` 等特殊方法，请改用 `forward`。替换后的类不能再作为另一条替换的目标。
 
-列表形式保留原调用顺序。开启 Liger 时先安装过滤后的默认项，再安装列表中的算子。Multi-LoRA 仅支持列表。
+worker 在安装前解析实现。只加载可信代码，每个 worker 都需能导入自定义模块。Hub 引用需要安装 `kernels` 并指定 `revision` 或 `version` 其中一项。Multi-LoRA 的所有适配器共享同一个基础模型的算子配置。
 
 ```python
 kernels = {
