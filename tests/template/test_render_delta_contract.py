@@ -234,6 +234,36 @@ def test_append_completion_rejects_a_non_assistant_decoded_message():
 
 # ---------------------------------------------------------------- project_sliced_messages input
 
+@pytest.mark.parametrize('blocks', [False, True])
+def test_truncated_messages_keep_arrow_content_type(blocks):
+    from datasets import Dataset
+
+    def render(messages, generation_prompt):
+        text = ''.join(block['text'] for msg in messages for block in msg['content'])
+        return {'input_ids': list(map(ord, text)), 'assistant_masks': [0] * len(text)}
+
+    template = _template(_CharTokenizer(render))
+    template.media_types = frozenset({'image'})
+    template.use_chat_template = True
+    template._template_support_assistant_tokens_mask = True
+    template.preserve_thinking = None
+    template.default_system = None
+    template.task_type = 'causal_lm'
+    template.max_length = 3
+    template.truncation_strategy = 'right'
+
+    def message(role, text):
+        return {'role': role, 'content': [{'type': 'text', 'text': text}] if blocks else text}
+
+    system = message('system', 's')
+    short = [system, message('user', 'x'), message('assistant', 'a')]
+    long = [system, message('user', 'xyz'), message('assistant', 'a')]
+    data = Dataset.from_dict({'messages': [long, short]})
+    encoded = data.map(template.batch_encode, batched=True, fn_kwargs={'add_generation_prompt': False})
+    assert encoded[0]['messages'] == [system, message('user', 'xy')]
+    assert encoded[1]['messages'] == short
+
+
 _QWEN3 = '/mnt/nas3/.cache/modelscope/Qwen/Qwen3-0.6B'
 
 

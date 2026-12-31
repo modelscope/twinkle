@@ -936,6 +936,16 @@ class Template:
                             render_prefix=render_prefix,
                             span_cache=span_cache,
                             decode=lambda values: self.tokenizer.decode(values, skip_special_tokens=True))
+                        # Unsliced rows keep the source schema. Rendering may wrap text in blocks,
+                        # while decoding a partial turn always returns a string.
+                        blocks = any(isinstance(m.get('content'), list) for m in source['messages'])
+                        for message in result['messages']:
+                            content = message.get('content')
+                            if blocks and isinstance(content, str):
+                                message['content'] = [{'type': 'text', 'text': content}]
+                            elif not blocks and isinstance(content, list) and all(
+                                    block.get('type') == 'text' for block in content):
+                                message['content'] = ''.join(block.get('text') or '' for block in content)
                     engine_ids = list(self._engine_ids_tuple(self._engine_input_ids(ids)))
                     if not intent.expand_media:
                         result['input_ids'] = engine_ids
