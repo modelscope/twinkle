@@ -40,7 +40,7 @@ def to_wire_value(value: Any) -> Any:
     return json_safe(value)
 
 
-def to_wire_inputs(value: Any) -> list[Any]:
+def to_wire_inputs(value: Any, *, tensor_wire_v1: bool = False) -> list[Any]:
     """The wire's inline ``inputs`` field: a batch of raw trajectories or encoded entries.
 
     Raw trajectories go through ``wire_trajectory``; encoded entries keep their tensors
@@ -48,7 +48,7 @@ def to_wire_inputs(value: Any) -> list[Any]:
     """
     from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
     from twinkle.protocol.json_utils import media_ref, wire_trajectory
-    from twinkle.protocol.types.data import _as_batch
+    from twinkle.protocol.types.data import _as_batch, encode_tensor_fields
 
     def dataset_reference(item: Any) -> bool:
         return isinstance(item, Mapping) and ('bytes' in item or 'path' in item)
@@ -60,7 +60,7 @@ def to_wire_inputs(value: Any) -> list[Any]:
         if isinstance(entry, list):
             # A packed list group stays one batch item; members take the same per-entry
             # conversion. A tuple item is not a group and keeps the generic conversion.
-            entries.append(to_wire_inputs(entry))
+            entries.append(to_wire_inputs(entry, tensor_wire_v1=tensor_wire_v1))
             continue
         if not isinstance(entry, Mapping):
             entries.append(to_wire_value(entry))
@@ -70,6 +70,8 @@ def to_wire_inputs(value: Any) -> list[Any]:
             entries.append(wire_trajectory(entry))
             continue
         entry = dict(entry)
+        if encoded and tensor_wire_v1:
+            encode_tensor_fields(entry)
         for key in ('images', 'videos', 'audios'):
             media = entry.get(key)
             if media is None:
@@ -80,7 +82,7 @@ def to_wire_inputs(value: Any) -> list[Any]:
     return entries
 
 
-def build_request(model_cls: type[BaseModel], /, **values: Any) -> BaseModel:
+def build_request(model_cls: type[BaseModel], tensor_wire_v1: bool = False, /, **values: Any) -> BaseModel:
     """Instantiate ``model_cls`` from caller arguments, routing undeclared names.
 
     ``None`` values for undeclared names are dropped, never routed into a passthrough region.
@@ -102,7 +104,7 @@ def build_request(model_cls: type[BaseModel], /, **values: Any) -> BaseModel:
             if value is None:
                 body[name] = None
             elif name == 'inputs':
-                body[name] = to_wire_inputs(value)
+                body[name] = to_wire_inputs(value, tensor_wire_v1=tensor_wire_v1)
             else:
                 body[name] = to_wire_value(value)
         elif value is None:

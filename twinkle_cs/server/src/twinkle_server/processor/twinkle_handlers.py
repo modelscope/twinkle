@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from fastapi import Depends, FastAPI, HTTPException, Request
 from typing import TYPE_CHECKING
 
@@ -19,11 +19,23 @@ from twinkle_server.telemetry.tracing import traced_operation
 import twinkle.protocol.types as types
 from twinkle.protocol.json_utils import json_safe
 from twinkle.protocol.serialize import deserialize_object
+from twinkle.protocol.types.data import encode_tensor_fields
+from twinkle.protocol.types.processor import DATALOADER_TENSORS_V1, H_DATALOADER_TENSORS
 from twinkle.utils.logger import get_logger
 
 logger = get_logger()
 
 _PROCESSOR_TYPES = ['dataset', 'dataloader', 'preprocessor', 'processor', 'reward', 'template', 'weight_loader']
+
+
+def _encode_loader_batch(batch, tensor_fields, indices=()):
+    if isinstance(batch, (list, tuple)):
+        return [_encode_loader_batch(item, tensor_fields, (*indices, i)) for i, item in enumerate(batch)]
+    if not isinstance(batch, Mapping):
+        return batch
+    row = dict(batch)
+    tensor_fields.extend((indices, key) for key in encode_tensor_fields(row))
+    return row
 
 
 def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorManagement]) -> None:
@@ -111,7 +123,7 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
             raise
         return types.ProcessorCreateResponse(processor_id='pid:' + processor_id)
 
-    @app.post('/twinkle/call', response_model=types.ProcessorCallResponse)
+    @app.post('/twinkle/call', response_model=types.ProcessorCallResponse, response_model_exclude_unset=True)
     async def call(
         request: Request, body: types.ProcessorCallRequest,
         self: ProcessorManagement = Depends(self_fn)) -> types.ProcessorCallResponse:
@@ -141,6 +153,10 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                 value = deserialize_object(value)
                 resolved_kwargs[key] = value
 
+        encode_batch = function_name == '__next__' and request.headers.get(
+            H_DATALOADER_TENSORS) == DATALOADER_TENSORS_V1
+        tensor_fields = []
+
         # Run in a thread; StopIteration cannot cross coroutine boundaries (Python 3.7+ turns
         # it into RuntimeError), so capture it as a sentinel tuple.
         def _do_call():
@@ -150,6 +166,8 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                 # (ObjectRef / LazyCollect) here, at the serialization boundary.
                 from twinkle.infra._ray import RayHelper
                 (result, ), _ = RayHelper.do_get_and_collect([result], {})
+                if encode_batch:
+                    result = _encode_loader_batch(result, tensor_fields)
                 return False, json_safe(result)
             except StopIteration:
                 return True, None
@@ -165,7 +183,8 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
             if is_exhausted:
                 # HTTP 410 Gone signals iterator exhausted
                 raise HTTPException(status_code=410, detail='Iterator exhausted')
-            return types.ProcessorCallResponse(result=result)
+            if tensor_fields:
+                return types.ProcessorCallResponse(result=result, tensor_fields=tensor_fields)
 
         if function_name == '__iter__':
             return types.ProcessorCallResponse(result='ok')

@@ -19,9 +19,13 @@ Class names are prefixed with ``Processor`` to avoid collisions when importing f
 from __future__ import annotations
 
 from pydantic import JsonValue
-from typing import Any, Dict
+from typing import Any
 
+from twinkle.protocol.tensor_wire import TENSOR_FORMAT
 from .base import ResponseModel, StrictRequest, passthrough
+
+H_DATALOADER_TENSORS = 'X-Twinkle-DataLoader-Tensors'
+DATALOADER_TENSORS_V1 = TENSOR_FORMAT
 
 
 class ProcessorCreateRequest(StrictRequest):
@@ -53,3 +57,5 @@ class ProcessorHeartbeatResponse(ResponseModel):
 class ProcessorCallResponse(ResponseModel):
     """Response body for the /call endpoint."""
     result: Any
+    # Only these (batch indices, field name) pairs are encoded, even if another value looks like a payload.
+    tensor_fields: list[tuple[list[int], str]] | None = None

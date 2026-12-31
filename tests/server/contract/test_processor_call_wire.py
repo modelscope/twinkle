@@ -7,6 +7,8 @@ import torch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from twinkle_client.dataloader import DataLoader
+from twinkle_client.http import ClientContext, ClientTransport
 from twinkle_server.processor.twinkle_handlers import _register_processor_routes
 
 
@@ -25,6 +27,7 @@ def test_next_returns_tensor_fields_as_nested_lists():
     # A lazily encoded Qwen3.5 row keeps its mrope position_ids as a [4, 1, T] tensor.
     batch = [{
         'input_ids': [1, 2, 3],
+        'pixel_values': torch.tensor([[0.5]], dtype=torch.float16),
         'position_ids': torch.arange(3).expand(4, 1, 3),
         'mm_token_type_ids': np.zeros(3, dtype=np.int64),
         'length': np.int64(3),
@@ -39,10 +42,44 @@ def test_next_returns_tensor_fields_as_nested_lists():
 
     assert response.status_code == 200, response.text
     row = response.json()['result'][0]
+    assert 'tensor_fields' not in response.json()
+    assert row['pixel_values'] == [[0.5]]
     assert row['position_ids'] == [[[0, 1, 2]]] * 4
     assert row['mm_token_type_ids'] == [0, 0, 0]
     assert row['length'] == 3
     assert row['input_ids'] == [1, 2, 3]
+
+
+def test_loader_negotiates_packed_tensor_fields_and_decodes_only_listed_paths():
+    pixels = torch.tensor([[1., -2.]], dtype=torch.bfloat16)
+    payload = {'format': 'twinkle.tensor.v1', 'dtype': 'bfloat16', 'shape': [1, 2], 'data': 'gD8AwA=='}
+    metadata = {'input_ids': [1], 'pixel_values': payload}
+    source = {'input_ids': [2], 'pixel_values': pixels, 'position_ids': torch.tensor([0])}
+
+    def __next__():
+        return [[metadata, source]]
+
+    __next__._execute = 'first'
+    client = _client(SimpleNamespace(__next__=__next__))
+
+    def post(url, *, headers, data, timeout):
+        if url.endswith('/create'):
+            return SimpleNamespace(ok=True, status_code=200, json=lambda: {'processor_id': 'pid:dl'})
+        response = client.post('/twinkle/call', headers=headers, content=data)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body['tensor_fields'] == [[[0, 1], 'pixel_values']]
+        assert body['result'][0][1]['pixel_values'] == payload
+        return SimpleNamespace(ok=True, status_code=200, json=response.json)
+
+    context = ClientContext(base_url='http://server', api_key='test-key')
+    transport = ClientTransport(context, session=SimpleNamespace(post=post))
+    loader = DataLoader('pid:dataset', transport=transport)
+    [[first, second]] = next(loader)
+    assert first == metadata
+    assert second['position_ids'] == [0]
+    torch.testing.assert_close(second['pixel_values'], pixels, rtol=0, atol=0)
+    assert source['pixel_values'] is pixels
 
 
 def test_plain_results_pass_through_unchanged():

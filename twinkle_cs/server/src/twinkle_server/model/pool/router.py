@@ -128,7 +128,7 @@ class TrainingRouter(TaskQueueMixin, LazyCleanupMixin):
         if endpoint == 'create':
             if not body.training_handles:
                 raise ProtocolMismatchError('Upgrade Twinkle SDK: training_handles handshake is required')
-            return native.CreateResponse(training_handles=True)
+            return native.CreateResponse(training_handles=True, tensor_wire_v1=True)
         if endpoint == 'add_adapter_to_model':
             if not body.client_create_id:
                 raise ProtocolMismatchError('Upgrade Twinkle SDK: client_create_id is required')

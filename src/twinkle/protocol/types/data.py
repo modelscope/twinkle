@@ -4,16 +4,16 @@
 Strict on declared fields, open on the field set: unknown JSON-native keys are kept and
 re-exported. Unions MUST stay shallowest-first (nesting depth encodes tensor rank; deepest-first
 is ~40x slower on large 2-D inputs) -- ``test_wire_schema.py`` checks the ordering structurally.
-The target shape is a flat ``{dtype, shape, data}`` tensor envelope; do not paper over the
-current debt with hand-written depth checks or extra union branches.
+VLM fields also accept a versioned tensor envelope without traversing individual values.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 from pydantic import BeforeValidator, Field, StrictBool, StrictInt, model_validator
-from typing import Annotated, Any, List, Literal, Optional, Union
+from typing import Annotated, Any, Literal, Union
 
 from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
+from twinkle.protocol.tensor_wire import TensorPayload, encode_tensor
 from twinkle.protocol.types.base import DataModel
 
 # Leaf types: shallowest-first, ``StrictInt`` for tensor ``tolist()`` values (lax int would
@@ -66,6 +66,17 @@ VLM_TENSOR_FIELDS: frozenset[str] = frozenset({
 })
 
 
+def encode_tensor_fields(row: dict[str, Any]) -> list[str]:
+    """Encode declared tensor fields in a wire copy and return their names."""
+    keys = []
+    for key in VLM_TENSOR_FIELDS.intersection(row):
+        payload = encode_tensor(row[key])
+        if payload is not None:
+            row[key] = payload
+            keys.append(key)
+    return keys
+
+
 class WireMessage(DataModel):
     """One conversation turn, as sent over HTTP."""
 
@@ -114,16 +125,15 @@ class WireInputFeature(_WireConversation):
     # Some training templates use images for encoded tensors. Raw trajectories still use media references.
     images: MediaList | Numbers1to4 | None = None
 
-    # VLM tensors: float values are normal here, so no strict-int leaves.
-    pixel_values: Numbers1to4 | None = None
-    image_position_ids: Ints1to3 | None = None
-    image_grid_thw: Numbers1to4 | None = None
-    pixel_values_videos: Numbers1to4 | None = None
-    video_grid_thw: Numbers1to4 | None = None
-    input_features: Numbers1to4 | None = None
-    input_features_mask: Numbers1to4 | None = None
-    feature_attention_mask: Numbers1to4 | None = None
-    grid_thws: Numbers1to4 | None = None
+    pixel_values: TensorPayload | Numbers1to4 | None = None
+    image_position_ids: TensorPayload | Ints1to3 | None = None
+    image_grid_thw: TensorPayload | Numbers1to4 | None = None
+    pixel_values_videos: TensorPayload | Numbers1to4 | None = None
+    video_grid_thw: TensorPayload | Numbers1to4 | None = None
+    input_features: TensorPayload | Numbers1to4 | None = None
+    input_features_mask: TensorPayload | Numbers1to4 | None = None
+    feature_attention_mask: TensorPayload | Numbers1to4 | None = None
+    grid_thws: TensorPayload | Numbers1to4 | None = None
 
     @model_validator(mode='after')
     def require_encoded_key(self) -> WireInputFeature:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pydantic import UUID4, Field, JsonValue, StrictBool, StrictInt, field_validator, model_validator
-from typing import Annotated, Any, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Literal
 
 from .base import ResponseModel, StrictRequest, backend_kwarg, backend_only, passthrough
 from .component import DataRef
@@ -417,3 +417,4 @@ class CreateResponse(ResponseModel):
     """Response for /create endpoint."""
     status: str = 'ok'
     training_handles: bool = False
+    tensor_wire_v1: bool = False

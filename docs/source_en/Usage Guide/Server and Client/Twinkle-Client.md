@@ -58,6 +58,12 @@ model = client.model(f'ms://{base_model}')
 
 `client.model(...)` binds the session and authentication of the current client. Data processing and the training loop can keep using the operations that the model service supports; check the loss, optimizer, scheduler, and resume capabilities before you migrate.
 
+### Multimodal batches
+
+When both peers support it, the remote DataLoader and inline model requests transfer declared multimodal tensors such as `pixel_values` as Base64 bytes with shape and dtype. The remote loader returns these fields as CPU tensors (NumPy arrays without PyTorch, with bfloat16 widened to float32). Pass the batch directly to the model. Use `.tolist()` only if downstream code needs lists.
+
+Older peers use JSON lists. Text, media paths and existing list inputs are unchanged. Each binary tensor is limited to 8 dimensions and 256 MiB before Base64 encoding.
+
 ## SFT training example
 
 This example needs a model service with Qwen3.5-4B, LoRA, `CrossEntropyLoss`, and `Adam` enabled.
