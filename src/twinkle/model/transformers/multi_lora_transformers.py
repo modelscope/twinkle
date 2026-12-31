@@ -28,6 +28,7 @@ logger = get_logger()
 
 @remote_class()
 class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
+
     # Class-level defaults so a subclass overriding __init__ wholesale (no super()) still reads
     # as a slot-less host instead of hitting AttributeError on the head-slot machinery.
 
@@ -58,8 +59,10 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
-            kernels: Optional[List[str]] = None,
+            kernels: Optional[Union[Literal['default'], List[str], Dict[str, Any]]] = None,
             fused_log_probs: bool = False,
+            use_liger_kernel: bool = False,
+            liger_kernel_config: Optional[Dict[str, Any]] = None,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -146,9 +149,8 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         # Initialize expert parallel attributes (required by set_optimizer in TransformersModel)
         self.optimizer_group: Dict[str, OptimizerGroup] = {}
         self.multi_adapter = MultiLora(max_loras=max_loras, max_r=max_r, max_length=max_length)
-        if kernels:
-            from twinkle.kernel import kernelize, select_kernel_ops
-            kernelize(self.model, select_kernel_ops(kernels))
+        if kernels is not None or use_liger_kernel:
+            self._apply_kernels(kernels, use_liger_kernel, liger_kernel_config)
         if gradient_checkpointing:
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={
                 'use_reentrant': False,

@@ -462,6 +462,40 @@ def test_op_definition_holds_implementations_and_installer():
     assert definition.installer is _installer
 
 
+@pytest.mark.parametrize('family', ['phi3', 'glm4', 'mixtral'])
+def test_llama_style_defaults_omit_incompatible_swiglu(family):
+    from twinkle.kernel import DEFAULT_KERNEL_CONFIG
+
+    prefix = f'transformers.models.{family}.modeling_{family}.'
+    ops = {choice.op for path, choice in DEFAULT_KERNEL_CONFIG.items() if path.startswith(prefix)}
+    assert ops == {'rms_norm', 'rotary'}
+
+
+def test_gemma4_falls_through_to_liger_and_preserves_unscaled_norm(monkeypatch):
+    import torch
+    from unittest.mock import patch
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
+
+    op = get_op('rms_norm')
+    for backend in ('npu', 'liger'):
+        loader = op.implementations[backend].load
+        monkeypatch.setitem(op.implementations, backend, KernelImpl(loader, lambda: (True, None)))
+    target = 'transformers.models.gemma4.modeling_gemma4.Gemma4RMSNorm'
+    assert resolve_impl(op, ('npu', ), warn=True, target=Gemma4RMSNorm) == (None, None)
+    assert resolve_impl(op, ('npu', ), warn=True, target=target + '.forward') == (None, None)
+    ops = types.ModuleType('liger_kernel.ops')
+    ops.LigerRMSNormFunction = None  # The unscaled variant must never invoke Liger.
+    layer = Gemma4RMSNorm(8, with_scale=False)
+    x = torch.randn(2, 8)
+    expected = layer(x)
+    with patch.dict(sys.modules, {'liger_kernel.ops': ops}):
+        mapping = core.build_kernel_mapping({target: {'op': 'rms_norm', 'backends': ['npu', 'liger']}})
+        kernelize(layer, mapping)
+    assert type(layer).__name__ == 'LigerRMSNormGemma4Replacement'
+    torch.testing.assert_close(layer(x), expected)
+    assert 'with_scale=False' in repr(layer)
+
+
 def test_lazy_import_defers_module_import_until_called():
     import twinkle.kernel.registry as registry_module
 

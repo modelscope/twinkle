@@ -53,10 +53,18 @@ def test_loader_builds_architecture_outside_transformers(tmp_path, monkeypatch, 
 
     loader = Loader()
     cls = MultiLoraTransformersModel if multi else TransformersModel
-    wrapper = cls(model_id=str(tmp_path), model_loader=loader, mixed_precision='no',
+    kernels = {'transformers.models.qwen2.modeling_qwen2.Qwen2MLP.forward': f'{__name__}:_identity'}
+    wrapper = cls(model_id=str(tmp_path), model_loader=loader, mixed_precision='no', kernels=kernels,
                   gradient_checkpointing=False, **({'max_loras': 2, 'max_r': 4,
                                                    'target_modules': ['q_proj']} if multi else {}))
     assert calls == ['processor', 'model']
+    mlp = next(layer for layer in wrapper.model.modules() if type(layer).__name__ == 'Qwen2MLP')
+    assert mlp.forward.__func__ is _identity
+    assert type(mlp).forward is not _identity
     empty = wrapper._init_empty_model_from_config(None, model_loader=loader, processor=tokenizer)
     assert all(p.device.type == 'meta' for p in empty.parameters())
     assert calls[-1] == 'meta'
+
+
+def _identity(self, hidden_states):
+    return hidden_states

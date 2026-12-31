@@ -34,12 +34,13 @@ _QWEN35_ROPE_NPU_ONLY = (
 )
 
 # ── llama families x8 (liger only) ──────────────────────────────────────
+# Phi3 and GLM4 fuse gate/up projections, and transformers 5 no longer exposes the Mixtral MLP.
 _LLAMA_STYLE = [
     ('transformers.models.llama.modeling_llama', 'LlamaRMSNorm', 'LlamaMLP'),
     ('transformers.models.mistral.modeling_mistral', 'MistralRMSNorm', 'MistralMLP'),
-    ('transformers.models.mixtral.modeling_mixtral', 'MixtralRMSNorm', 'MixtralBlockSparseTop2MLP'),
-    ('transformers.models.phi3.modeling_phi3', 'Phi3RMSNorm', 'Phi3MLP'),
-    ('transformers.models.glm4.modeling_glm4', 'Glm4RMSNorm', 'Glm4MLP'),
+    ('transformers.models.mixtral.modeling_mixtral', 'MixtralRMSNorm', None),
+    ('transformers.models.phi3.modeling_phi3', 'Phi3RMSNorm', None),
+    ('transformers.models.glm4.modeling_glm4', 'Glm4RMSNorm', None),
     ('transformers.models.olmo2.modeling_olmo2', 'Olmo2RMSNorm', 'Olmo2MLP'),
     ('transformers.models.granite.modeling_granite', 'GraniteRMSNorm', 'GraniteMLP'),
     ('transformers.models.internvl.modeling_internvl', 'InternVLRMSNorm', 'InternVLMLP'),
@@ -84,11 +85,12 @@ def _build() -> dict[Any, Any]:
     cfg['transformers.models.qwen2_5_vl.modeling_qwen2_5_vl.apply_multimodal_rotary_pos_emb'] = KernelChoice(
         op='multimodal_rotary', backends=('npu', ))
 
-    # llama families x3 ops, gemma families x2 ops (liger only)
+    # Llama and Gemma families (liger only)
     for mod, rms, mlp in _LLAMA_STYLE:
         cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('liger', ))
         cfg[f'{mod}.apply_rotary_pos_emb'] = KernelChoice(op='rotary', backends=('liger', ))
-        cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='swiglu', backends=('liger', ))
+        if mlp is not None:
+            cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='swiglu', backends=('liger', ))
     for mod, rms, mlp in _GEMMA_STYLE:
         cfg[f'{mod}.{rms}'] = KernelChoice(op='rms_norm', backends=('liger', ))
         cfg[f'{mod}.{mlp}.forward'] = KernelChoice(op='geglu', backends=('liger', ))

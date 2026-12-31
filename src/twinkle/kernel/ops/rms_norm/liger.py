@@ -87,13 +87,21 @@ class LigerRMSNormGemma4Replacement(_LigerRMSNormBase):
     """gemma4: offset=0.0, casting_mode='gemma', in_place=False.
 
     Note: Gemma4RMSNorm has a ``with_scale=False`` variant (no weight, used for
-    attention ``v_norm``). That path falls back to a plain torch RMSNorm; this
-    adapter is only wired onto the scale-bearing variants — see ``config.py``.
+    attention ``v_norm``). That path uses plain torch RMSNorm.
     """
 
     _liger_offset = 0.0
     _liger_casting_mode = 'gemma'
     _liger_in_place = False
+
+    def forward(self, hidden_states):
+        if not self.with_scale:
+            return nn.functional.rms_norm(
+                hidden_states.float(), (hidden_states.shape[-1], ), eps=self.eps).to(hidden_states.dtype)
+        return super().forward(hidden_states)
+
+    def extra_repr(self):
+        return super().extra_repr() if self.with_scale else f'eps={self.eps}, with_scale=False'
 
 
 class LigerRMSNormQwen35Replacement(_LigerRMSNormBase):

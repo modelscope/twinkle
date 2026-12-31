@@ -16,10 +16,12 @@ import importlib
 import logging
 import torch.nn as nn
 from dataclasses import dataclass
+from inspect import getattr_static, isfunction
+from types import MethodType
 from typing import Any
 
 from twinkle import get_logger
-from .registry import KernelChoice, get_op, resolve_impl
+from .registry import KernelChoice, get_op, lazy_import, resolve_impl
 
 logger = get_logger()
 
@@ -51,21 +53,143 @@ def hub(
     """
     if (revision is None) == (version is None):
         raise ValueError('Exactly one of `revision` or `version` must be specified.')
-    if ':' not in ref:
+    if isinstance(version, str) and version.isdecimal():
+        version = int(version)
+    if version is not None and type(version) is not int:
+        raise ValueError('Expected an integer Hub version')
+    for value in (revision, backend):
+        if value is not None and (not isinstance(value, str) or not value):
+            raise ValueError('Expected a non-empty Hub revision or backend string')
+    if not isinstance(ref, str) or ':' not in ref or not all(ref.rsplit(':', 1)):
         raise ValueError(f"Hub ref must be 'repo_id:LayerName', got: {ref!r}")
     repo_id, layer_name = ref.rsplit(':', 1)
     return HubRef(repo_id, layer_name, revision, version, backend)
 
 
-def _replace_class(model: nn.Module, target_cls: type, impl_cls: type) -> None:
+def _local_kernel_target(target: str) -> tuple[type, str | None]:
+    """Return the actual class so aliases and Class.forward share one override."""
+    from twinkle.utils.transformers_utils import GATED_DELTA_NET_CLASSES
+
+    try:
+        owner, name = _resolve_dotted(target)
+        obj = getattr(owner, name)
+    except (ImportError, AttributeError, ValueError) as error:
+        raise ValueError(f'Cannot resolve kernel target {target!r}') from error
+    if isinstance(obj, type) and issubclass(obj, nn.Module):
+        cls, method = obj, None
+    elif isinstance(owner, type) and issubclass(owner, nn.Module) and isfunction(getattr_static(owner, name)):
+        if name.startswith('__') and name.endswith('__'):
+            raise ValueError(f'{target}: cannot bind a special method on an instance. Use forward instead.')
+        cls, method = owner, name
+    else:
+        raise ValueError(f'{target}: kernels requires an nn.Module class or an instance method. '
+                         'Module functions are shared across models.')
+    if method in (None, 'forward') and (cls.__module__, cls.__name__) in GATED_DELTA_NET_CLASSES:
+        raise ValueError(f'{target}: overriding GatedDeltaNet bypasses packed sequence handling. '
+                         'Use TransformersModel(kernels=["fla"]).')
+    return cls, method
+
+
+def _deserialize(target, spec):
+    if isinstance(spec, str):
+        module, _, name = spec.partition(':')
+        if not name.isidentifier() or not all(p.isidentifier() for p in module.split('.')):
+            raise ValueError(f'Expected module:func for {target}, got {spec!r}')
+        return lazy_import(spec)()
+    if isinstance(spec, dict) and set(spec) == {'op', 'backends'}:
+        op, backends = spec['op'], spec['backends']
+        if not isinstance(op, str) or not isinstance(backends, list) or not backends or not all(
+                isinstance(b, str) and b for b in backends):
+            raise ValueError(f'Expected an op and non-empty list of backend names for {target}')
+        if get_op(op).installer is not None:
+            raise ValueError(f'{target}: {op} uses its own installer. Select it by name.')
+        if op in ('rotary', 'multimodal_rotary'):
+            raise ValueError(f'{target}: {op} replaces a module function. Select it by name.')
+        return KernelChoice(op, tuple(backends))
+    if isinstance(spec, dict) and 'hub' in spec and set(spec) <= {'hub', 'revision', 'version', 'backend'}:
+        return hub(spec['hub'], revision=spec.get('revision'), version=spec.get('version'), backend=spec.get('backend'))
+    raise ValueError(f'Invalid kernel mapping for {target}: expected module:func, op/backends or hub')
+
+
+def build_kernel_mapping(kernels=None, use_liger_kernel=False, liger_kernel_config=None):
+    """Combine a Liger-only base with explicit worker selections. Explicit choices win."""
+    from .config import DEFAULT_KERNEL_CONFIG, select_kernel_ops
+
+    if kernels == 'default' or kernels == ['default']:
+        return DEFAULT_KERNEL_CONFIG.copy()
+    result = {}
+    if use_liger_kernel:
+        switches = liger_kernel_config or {}
+        result = {
+            target: KernelChoice(choice.op, ('liger', ), choice.installer)
+            for target, choice in DEFAULT_KERNEL_CONFIG.items()
+            if 'liger' in choice.backends and switches.get(choice.op, True)
+        }
+    if kernels is None:
+        return result
+    if isinstance(kernels, list):
+        result.update(select_kernel_ops(kernels))
+        return result
+    if not isinstance(kernels, dict):
+        raise TypeError("kernels must be 'default', a list of op names or a mapping of dotted targets.")
+
+    explicit = {}
+    for target, spec in kernels.items():
+        if not isinstance(target, str) or '.' not in target or not all(p.isidentifier() for p in target.split('.')):
+            raise ValueError(f'Expected a dotted kernel target, got {target!r}. Select logical ops by name.')
+        cls, method = _local_kernel_target(target)
+        path = _target_name(cls)
+        methods = explicit.setdefault(path, set())
+        if method in methods or None in methods or (method is None and methods):
+            raise ValueError(f'Conflicting kernel entries for {path}: specify the class or its methods.')
+        methods.add(method)
+        choice = _deserialize(target, spec)
+        # A class replacement would discard the original methods, including a user's override.
+        result.pop(path, None)
+        if method in (None, 'forward'):
+            result.pop(f'{path}.forward', None)
+            expected = DEFAULT_KERNEL_CONFIG.get(path) or DEFAULT_KERNEL_CONFIG.get(f'{path}.forward')
+            if isinstance(choice, KernelChoice) and expected and expected.op != choice.op:
+                raise ValueError(f'{target}: expected op {expected.op!r}, got {choice.op!r}.')
+        # Resolve aliases before dispatch so family-specific factories see the defining class.
+        result[f'{path}.{method}' if method else path] = choice
+    return result
+
+
+def has_kernel(module: nn.Module, method: str = 'forward') -> bool:
+    """Whether kernel installation replaced this module or the indicated method."""
+    attrs = vars(module)
+    return bool(attrs.get('_twinkle_kernel_class_replaced') or method in attrs.get('_twinkle_kernel_methods', {}))
+
+
+def _check_method_bindings(layers: list[nn.Module], name: str) -> None:
+    # Check all matches before changing any of them. A loader or Accelerate may own the current method.
+    for layer in layers:
+        attrs = vars(layer)
+        installed = attrs.get('_twinkle_kernel_methods', {})
+        if name in attrs and (name not in installed or attrs[name] is not installed[name]):
+            raise ValueError(f'Cannot replace {type(layer).__name__}.{name}: an instance binding already exists.')
+
+
+def _replace_class(model: nn.Module, target_cls: type, impl_cls: type) -> bool:
     """Rewrite ``__class__`` of every module whose exact type is ``target_cls``.
 
     Uses ``type(m) is target_cls`` (not ``isinstance``) so user-defined
     subclasses of ``target_cls`` are deliberately left alone.
     """
-    for m in model.modules():
-        if type(m) is target_cls:
-            m.__class__ = impl_cls
+    layers = [m for m in model.modules() if type(m) is target_cls]
+    if impl_cls is target_cls:
+        return bool(layers)
+    _check_method_bindings(layers, 'forward')
+    for layer in layers:
+        attrs = vars(layer)
+        for name, bound in attrs.pop('_twinkle_kernel_methods', {}).items():
+            # Leave methods rebound by the user or another wrapper alone.
+            if attrs.get(name) is bound:
+                delattr(layer, name)
+        layer.__class__ = impl_cls
+        layer._twinkle_kernel_class_replaced = True
+    return bool(layers)
 
 
 def _resolve_dotted(dotted_path: str) -> tuple[Any, str]:
@@ -135,7 +259,7 @@ def resolve_direct_value(replacement: Any) -> Any:
 
 
 def _install_dotted(model: nn.Module, target: str, impl, *, warn: bool = False) -> bool:
-    """Dispatch a dotted-path target. Returns True = installed, False = family missing, skipped.
+    """Dispatch a dotted-path target. Return False for a missing family or no matching layer.
 
     - resolves to an ``nn.Module`` subclass -> ``_replace_class(model, cls, impl)``
       (exactly equivalent to a class-object key, exact type match)
@@ -143,7 +267,8 @@ def _install_dotted(model: nn.Module, target: str, impl, *, warn: bool = False) 
       subclass (e.g. liger's ``LigerExperts`` on a ``...Experts.forward``
       target) -> ``_replace_class(model, owner_cls, impl)``; setattr'ing a
       class onto ``forward`` would fail on the first call
-    - otherwise -> ``setattr`` (module function / class method)
+    - nn.Module method -> bind to matching instances in this model only
+    - module function -> process-wide ``setattr``
     - unresolvable ``transformers.*`` family path (missing module/attr) ->
       skip, return False (a missing family is normal). ``warn=False``
       (default config path) -> DEBUG; ``warn=True`` (explicit mapping) ->
@@ -165,12 +290,33 @@ def _install_dotted(model: nn.Module, target: str, impl, *, warn: bool = False) 
         raise ValueError(f'Cannot resolve mapping target {target!r} with the default installer '
                          f'(logical targets require a custom installer): {e!r}') from e
     if isinstance(resolved, type) and issubclass(resolved, nn.Module):
-        _replace_class(model, resolved, impl)
+        if not isinstance(impl, type) or not issubclass(impl, nn.Module):
+            raise ValueError(f'{target}: a layer requires an nn.Module class implementation.')
+        return _replace_class(model, resolved, impl)
     elif isinstance(impl, type) and issubclass(impl, nn.Module) and isinstance(owner, type):
+        if final_attr != 'forward':
+            raise ValueError(f'{target}: a class implementation can only replace a layer or its forward.')
         # function target (e.g. ``...Experts.forward``) with a Module-class impl
         # (e.g. liger's LigerExperts): setattr'ing a class onto ``forward`` would
         # fail on first call -> replace the owner class instead
-        _replace_class(model, owner, impl)
+        return _replace_class(model, owner, impl)
+    elif isinstance(owner, type) and issubclass(owner, nn.Module):
+        if isinstance(impl, type) or not callable(impl) and not isinstance(impl, (staticmethod, classmethod)):
+            raise TypeError(f'{target}: expected a method implementation.')
+        # Preserve descriptor binding without changing other models sharing this layer type.
+        descriptor = getattr_static(owner, final_attr)
+        if isinstance(descriptor, (staticmethod, classmethod)) and not isinstance(impl, (staticmethod, classmethod)):
+            impl = type(descriptor)(impl)
+        layers = [layer for layer in model.modules() if type(layer) is owner]
+        _check_method_bindings(layers, final_attr)
+        for layer in layers:
+            if isinstance(impl, (staticmethod, classmethod)):
+                bound = impl.__get__(layer, owner)
+            else:
+                bound = MethodType(impl, layer)
+            setattr(layer, final_attr, bound)
+            vars(layer).setdefault('_twinkle_kernel_methods', {})[final_attr] = bound
+        return bool(layers)
     else:
         setattr(owner, final_attr, impl)
     return True
@@ -184,8 +330,7 @@ def default_installer(model: nn.Module, target: Any, impl, *, warn: bool = False
     signature, with kernelize dispatching between the two call shapes.
     """
     if isinstance(target, type) and issubclass(target, nn.Module):
-        _replace_class(model, target, impl)
-        return True
+        return _replace_class(model, target, impl)
     if isinstance(target, str):
         return _install_dotted(model, target, impl, warn=warn)
     raise TypeError(f'Unsupported mapping target: {target!r}')
@@ -222,7 +367,8 @@ def kernelize(model: nn.Module, mapping: dict | None = None) -> nn.Module:
       - ``str`` dotted path: resolved by the default installer — an
         ``nn.Module`` subclass resolves to class replacement; a Module-class
         impl on a function target (e.g. ``...Experts.forward``) replaces the
-        owner class; anything else resolves to ``setattr``. Unresolvable
+        owner class. Module methods bind to exact-type instances in this model.
+        Python module functions remain process-wide. Unresolvable
         ``transformers.*`` family paths are skipped: DEBUG on the default
         path, WARNING (with typo hint) for explicit mappings.
 
@@ -239,15 +385,17 @@ def kernelize(model: nn.Module, mapping: dict | None = None) -> nn.Module:
     fully *replaces* the default config — merge with
     ``{**DEFAULT_KERNEL_CONFIG, ...}`` to customize on top of it.
     """
-    default_mapping = mapping is None
-    if default_mapping:
-        from .config import DEFAULT_KERNEL_CONFIG  # in-function import, avoids the core<->config cycle
+    from .config import DEFAULT_KERNEL_CONFIG
+    if mapping is None:
         mapping = DEFAULT_KERNEL_CONFIG
 
     if not mapping:
         return model
 
-    warn = not default_mapping
+    warn = mapping != DEFAULT_KERNEL_CONFIG
+    # Resolve before installing so A -> B and B -> C cannot silently convert A twice.
+    plan = []
+    targets = {_target_name(key).removesuffix('.forward') for key in mapping}
     for target, replacement in mapping.items():
         if isinstance(replacement, KernelChoice):
             op = get_op(replacement.op)  # unregistered -> ValueError
@@ -261,6 +409,13 @@ def kernelize(model: nn.Module, mapping: dict | None = None) -> nn.Module:
             backend = None
             installer = default_installer
 
+        if installer is default_installer and isinstance(impl, type) and issubclass(impl, nn.Module):
+            dest = _target_name(impl)
+            if dest in targets and dest != _target_name(target).removesuffix('.forward'):
+                raise ValueError(f'Conflicting kernel: {target} replaces layers with another target {dest}.')
+        plan.append((target, replacement, impl, backend, installer))
+
+    for target, replacement, impl, backend, installer in plan:
         # custom installers keep the three-arg signature; warn is only forwarded to default_installer
         if installer is default_installer:
             installed = installer(model, target, impl, warn=warn)
@@ -270,8 +425,8 @@ def kernelize(model: nn.Module, mapping: dict | None = None) -> nn.Module:
         if installed is False:
             continue
         if isinstance(replacement, KernelChoice):
-            logger.info('[kernelize] target=%s op=%s backend=%s installer=%s', _target_name(target), op.name, backend,
-                        _installer_name(installer))
+            logger.info('[kernelize] target=%s op=%s backend=%s installer=%s', _target_name(target), replacement.op,
+                        backend, _installer_name(installer))
         else:
             impl_repr = getattr(impl, '__qualname__', repr(impl))
             logger.info('[kernelize] target=%s impl=%s installer=%s', _target_name(target), impl_repr,

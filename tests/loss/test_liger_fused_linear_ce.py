@@ -95,6 +95,29 @@ def test_fallback_matches_cross_entropy_loss_when_no_lm_head():
     assert torch.allclose(out_fused['loss'], out_ce['loss'], atol=1e-6)
 
 
+@pytest.mark.parametrize('project', [True, False])
+@pytest.mark.parametrize('smoothing,cap', [(0.2, None), (0., 1.), (0.2, 1.)])
+def test_fallback_keeps_loss_and_gradients(project, smoothing, cap):
+    x = torch.tensor([[[2., -1.], [0., 1.], [1., 3.]]], requires_grad=True)
+    labels = torch.tensor([[0, 1, -100]])
+    head = torch.nn.Linear(2, 2, bias=False)
+    with torch.no_grad():
+        head.weight.copy_(torch.eye(2))
+    outputs = {'logits': x, 'logps': torch.zeros_like(labels, dtype=x.dtype)}
+    if project:
+        outputs['lm_head'] = head
+    criterion = LigerFusedLinearCrossEntropyLoss(reduction='mean', label_smoothing=smoothing, softcap=cap)
+    criterion._fused_broken = True
+    loss = criterion({'labels': labels}, outputs)['loss']
+    logits = head(x) if project else x
+    if cap:
+        logits = cap * torch.tanh(logits / cap)
+    expected = torch.nn.functional.cross_entropy(logits.flatten(0, 1), labels.flatten(), label_smoothing=smoothing)
+    torch.testing.assert_close(loss, expected)
+    torch.testing.assert_close(torch.autograd.grad(loss, x)[0], torch.autograd.grad(expected, x)[0])
+    assert outputs['logits'] is x and outputs['logps'] is not None
+
+
 def test_fallback_reduction_sum_num_tokens():
     labels, logits = _make_logits_batch()
     fused = LigerFusedLinearCrossEntropyLoss(ignore_index=-100, reduction='sum')

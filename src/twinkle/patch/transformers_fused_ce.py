@@ -8,6 +8,7 @@ with the loss's ``lm_head.weight`` gather and deadlock the first backward.
 from types import MethodType
 from typing import TYPE_CHECKING, Optional
 
+from twinkle.kernel import has_kernel
 from twinkle.patch import Patch
 
 if TYPE_CHECKING:
@@ -38,6 +39,11 @@ class TransformersFusedCEPatch(Patch):
                 head = getattr(lm_head_model, name)
                 break
         assert head is not None, 'Cannot find the proper lm_head name'
+
+        # A weight-only projection would bypass a custom head, including one inside a wrapper.
+        # Leave logits intact so the loss uses its ordinary materialized-logits path.
+        if any(has_kernel(layer) for layer in head.modules()):
+            return module
 
         # Save originals BEFORE mutation so unpatch can restore them verbatim.
         self._head = head

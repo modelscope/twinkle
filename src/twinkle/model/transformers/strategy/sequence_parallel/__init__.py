@@ -75,6 +75,17 @@ def _call_flash_attention(origin, *args, **kwargs):
     return origin(*args, **kwargs)
 
 
+def check_sp_kernel_conflicts(model, mapping):
+    if not any(target.endswith('._deepstack_process') for target in mapping):
+        return
+    llm = get_llm_model(model)
+    if is_qwen3_vl(llm):
+        for layer in llm.modules():
+            path = f'{type(layer).__module__}.{type(layer).__qualname__}._deepstack_process'
+            if path in mapping:
+                raise ValueError(f'{path} conflicts with Qwen3-VL sequence parallelism.')
+
+
 def is_qwen3_vl(model):
     mt = getattr(getattr(model, 'config', None), 'model_type', '')
     return 'qwen3_vl' in mt

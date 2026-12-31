@@ -14,6 +14,16 @@ from typing import Any
 from ...registry import KernelImpl, is_liger_available, is_npu_available, lazy_import, register_op
 
 
+def _npu_rms_norm_load(target=None):
+    from ...core import _target_name
+
+    # Gemma4 uses weight directly despite having eps, and v_norm can have no weight at all.
+    if _target_name(target).removesuffix('.forward') == 'transformers.models.gemma4.modeling_gemma4.Gemma4RMSNorm':
+        raise ValueError('NPU RMSNorm does not support Gemma4 scaling')
+    from .npu import NpuRMSNorm
+    return NpuRMSNorm
+
+
 def _liger_rms_norm_load(target: Any):
     name = target if isinstance(target, str) else f'{target.__module__}.{target.__qualname__}'
     if 'gemma4' in name:
@@ -31,7 +41,7 @@ register_op(
     'rms_norm',
     implementations={
         'npu': KernelImpl(
-            load=lazy_import('twinkle.kernel.ops.rms_norm.npu:NpuRMSNorm'),
+            load=_npu_rms_norm_load,
             available=is_npu_available,
         ),
         'liger': KernelImpl(
