@@ -5,8 +5,25 @@ import sys
 import numpy as np
 import pytest
 import torch
+from pydantic import ValidationError
 
 from twinkle.protocol.tensor_wire import TensorPayload, decode_tensor, encode_tensor, is_tensor_payload
+from twinkle.protocol.types.data import WireInputFeature
+
+
+@pytest.mark.parametrize('dtype,rank,valid', [
+    (torch.uint8, 1, True), (torch.int32, 2, True), (torch.int64, 3, True),
+    (torch.float32, 1, False), (torch.bool, 2, False), (torch.int32, 0, False), (torch.int64, 4, False),
+])
+def test_image_position_ids_match_list_constraints(dtype, rank, valid):
+    ids = torch.ones((1,) * rank, dtype=dtype)
+    for value in (ids.tolist(), encode_tensor(ids).model_dump()):
+        if valid:
+            feature = WireInputFeature(input_ids=[1], image_position_ids=value)
+            assert feature.model_dump()['image_position_ids'] == value
+        else:
+            with pytest.raises(ValidationError, match='image_position_ids'):
+                WireInputFeature(input_ids=[1], image_position_ids=value)
 
 
 @pytest.mark.parametrize('source,dtype,raw', [

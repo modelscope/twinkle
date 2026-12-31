@@ -9,7 +9,7 @@ VLM fields also accept a versioned tensor envelope without traversing individual
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pydantic import BeforeValidator, Field, StrictBool, StrictInt, model_validator
+from pydantic import BeforeValidator, Field, StrictBool, StrictInt, field_validator, model_validator
 from typing import Annotated, Any, Literal, Union
 
 from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
@@ -160,6 +160,14 @@ class WireInputFeature(_WireConversation):
     input_features_mask: TensorPayload | Numbers1to4 | None = None
     feature_attention_mask: TensorPayload | Numbers1to4 | None = None
     grid_thws: TensorPayload | Numbers1to4 | None = None
+
+    @field_validator('image_position_ids')
+    @classmethod
+    def validate_image_position_ids(cls, value):
+        if isinstance(value, TensorPayload):
+            if not value.dtype.startswith(('int', 'uint')) or not 1 <= len(value.shape) <= 3:
+                raise ValueError('image_position_ids must be a 1D to 3D integer tensor')
+        return value
 
     @model_validator(mode='after')
     def require_encoded_key(self) -> WireInputFeature:
