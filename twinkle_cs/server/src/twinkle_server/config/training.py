@@ -49,7 +49,9 @@ class TrainingArguments(BaseModel):
     max_replicas: int | None = Field(default=None, gt=0, strict=True)
     idle_timeout_s: float = Field(default=1800, gt=0, allow_inf_nan=False)
     adapter_config: AdapterConfig = Field(default_factory=AdapterConfig)
-    strategy: Literal['accelerate', 'native_fsdp'] | None = None
+    strategy: Literal['accelerate', 'native_fsdp', 'deepspeed'] | None = None
+    # Forwarded verbatim to the model ctor, which already accepts both (transformers.py:393/398).
+    deepspeed_config: dict[str, Any] | None = None
     queue_config: TaskQueueConfig = Field(default_factory=TaskQueueConfig)
     node_selector: dict[str, str] = Field(default_factory=dict)
     max_length: int | None = Field(default=None, gt=0, strict=True)

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 from twinkle.data_format import LossOutput
 from .grpo import GRPOLoss
+from .utils import reference_kl_per_token
 
 if TYPE_CHECKING:
     import torch
@@ -54,7 +55,7 @@ class DPPOTVLoss(GRPOLoss):
         per_token_loss = -advantages * truncated_ratio * logps * valid_mask
 
         if self.beta > 0.0 and ref_logps is not None:
-            per_token_kl = (torch.exp(ref_logps - logps) - (ref_logps - logps) - 1)
+            per_token_kl = reference_kl_per_token(ref_logps, logps)
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
         loss = self._aggregate_loss(per_token_loss, loss_mask, **kwargs)
@@ -106,7 +107,7 @@ class DPPOKLLoss(GRPOLoss):
         per_token_loss = -advantages * truncated_ratio * logps * valid_mask
 
         if self.beta > 0.0 and ref_logps is not None:
-            per_token_kl = (torch.exp(ref_logps - logps) - (ref_logps - logps) - 1)
+            per_token_kl = reference_kl_per_token(ref_logps, logps)
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
         loss = self._aggregate_loss(per_token_loss, loss_mask, **kwargs)

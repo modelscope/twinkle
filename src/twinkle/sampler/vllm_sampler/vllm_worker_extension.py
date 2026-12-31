@@ -616,21 +616,15 @@ class TwinkleWorkerExtension:
                 'vllm_worker', 'recv', _seq, _name, _tensor, tag=f'rank{getattr(self, "local_rank", 0)}')
 
         if peft_config and base_sync_done:
-            from twinkle.patch.vllm_lora_weights import make_tensor_lora_request
-            from .moe_lora_layout import fuse_packed_expert_lora, has_fused_expert_lora, has_packed_expert_lora
+            from twinkle.patch.vllm_lora_weights import is_3d_lora_weight, make_tensor_lora_request
 
             converted = {self._convert_peft_to_vllm_lora_name(n): t for n, t in weights}
-            is_3d_lora_weight = False
-            if has_packed_expert_lora(converted):
-                if not self._mixed_moe_lora_format_enabled():
-                    raise RuntimeError(
-                        'packed per-expert MoE LoRA needs vLLM enable_mixed_moe_lora_format=True, but the '
-                        'engine was started with it disabled; the fused MoE LoRA path is unavailable')
-                converted, is_3d_lora_weight = fuse_packed_expert_lora(converted)
-            elif has_fused_expert_lora(converted):
-                # Already in vLLM's fused layout: the request must say so, or the universal 2D wrapper
-                # would try to pack it as per-expert tensors.
-                is_3d_lora_weight = True
+            # The sender's format owner already publishes directly consumable keys (mcore-bridge for
+            # Megatron, PEFT for transformers); this path forwards them plus the declared layout flag.
+            fused_3d = is_3d_lora_weight(peft_config)
+            if fused_3d and not self._mixed_moe_lora_format_enabled():
+                raise RuntimeError('the sender declares fused (3D) MoE LoRA, which vLLM loads only through its mixed '
+                                   'format, but the engine was started with enable_mixed_moe_lora_format=False')
             lora_request = make_tensor_lora_request(
                 lora_name=VLLM_LORA_NAME,
                 lora_int_id=VLLM_LORA_INT_ID,
@@ -638,7 +632,7 @@ class TwinkleWorkerExtension:
                 peft_config=peft_config,
                 lora_tensors=converted,
                 load_inplace=True,
-                is_3d_lora_weight=is_3d_lora_weight,
+                is_3d_lora_weight=fused_3d,
             )
             if not getattr(self.__class__, '_lora_names_logged', False):
                 self.__class__._lora_names_logged = True

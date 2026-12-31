@@ -120,6 +120,14 @@ def test_pretrained_partition_timing(monkeypatch, stage, flag, partitioned):
     from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
     from twinkle.model.transformers.strategy.deepspeed import DeepSpeedStrategy
 
+    # ZeRO-3 zero.Init on the CPU accelerator drives DeepSpeed's shared-memory comm op
+    # (deepspeed_shm_comm). When that extension is not built in this environment the op cannot
+    # load, so skip the zero3 cases rather than fail on a missing optional backend.
+    if stage == 3:
+        from deepspeed.git_version_info import installed_ops
+        if not installed_ops.get('deepspeed_shm_comm', False):
+            pytest.skip('deepspeed CPU shm_comm op (deepspeed_shm_comm) is not built in this environment')
+
     _dist_env(monkeypatch)
     if flag is None:
         monkeypatch.delenv('ACCELERATE_DEEPSPEED_ZERO3_INIT', raising=False)

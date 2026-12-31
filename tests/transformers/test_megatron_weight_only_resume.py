@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from twinkle.model.base import TrainableModel
 from twinkle.model.megatron.megatron import MegatronModel
 from twinkle.model.megatron.multi_lora_megatron import MultiLoraMegatronModel
 from twinkle.model.megatron.strategy.megatron import MegatronStrategy
@@ -94,7 +95,10 @@ def test_multi_lora_load_uses_the_same_target_modules_as_save(tmp_path, monkeypa
                              config=SimpleNamespace(task_type='causal_lm'))
     wrapper = SimpleNamespace(model=[model], strategy=SimpleNamespace(unwrap_model=lambda layers: layers, bridge=bridge),
                               optimizer_group={}, multi_adapter=adapters, _tenant_grads={},
+                              _load_task_head_from_adapter=lambda *args: False,
                               _load_task_head_checkpoint=lambda *args: None)
+    # The dispatcher the model classes inherit (the stub replaces only its two collaborators).
+    wrapper._load_task_head = TrainableModel._load_task_head.__get__(wrapper)
 
     original_proj = model['linear_proj'].weight.detach().clone()
     MultiLoraMegatronModel.load(wrapper, str(tmp_path), adapter_name='target')

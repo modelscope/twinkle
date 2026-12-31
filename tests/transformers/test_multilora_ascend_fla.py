@@ -191,7 +191,11 @@ def test_legacy_instance_callables(fake_ascend, monkeypatch):
     assert fake_ascend == []
 
 
-def test_gdn_patch_preserves_decoder_recomputation(tiny_model, monkeypatch):
+def test_gdn_patch_preserves_decoder_recomputation(tiny_model, fake_ascend, monkeypatch):
+    # This checks the patch preserves reentrant-checkpoint recomputation (grad off then on), not
+    # kernel numerics: run the torch reference path (fake_ascend) on CPU so it is deterministic and
+    # does not depend on the real fla/causal_conv1d kernel's CUDA + channel-divisible-by-8 constraints,
+    # which the tiny fixture model cannot satisfy.
     decoder = tiny_model.model.layers[0]
     _preserve_patches(monkeypatch, decoder)
     tiny_model.train()

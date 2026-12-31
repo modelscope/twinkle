@@ -129,8 +129,18 @@ class RateLimiter:
                 pass
             logger.debug('[RateLimiter] Background cleanup task stopped')
 
-    async def check_and_record(self, token: str, input_tokens: int) -> tuple[bool, str | None]:
-        """Check if the request is allowed and record it if so; returns (allowed, reason)."""
+    async def check_and_record(self,
+                               token: str,
+                               input_tokens: int,
+                               *,
+                               apply_tps: bool = True) -> tuple[bool, str | None]:
+        """Check if the request is allowed and record it if so; returns (allowed, reason).
+
+        ``apply_tps=False`` skips the token-rate check for serial compute tasks: the serial queue
+        already bounds throughput by running one task at a time, and a single packed training batch
+        legitimately carries more tokens than the per-second sampling budget (it is processed over
+        several seconds, not one). RPS admission still applies.
+        """
         async with self._lock:
             current_time = time.time()
             self._cleanup_old_requests(token, current_time)
@@ -146,7 +156,7 @@ class RateLimiter:
             if self.rps_limit > 0 and request_count >= self.rps_limit:
                 return False, f'RPS limit exceeded: {request_count}/{self.rps_limit} requests/s'
 
-            if self.tps_limit > 0 and token_count + input_tokens > self.tps_limit:
+            if apply_tps and self.tps_limit > 0 and token_count + input_tokens > self.tps_limit:
                 return False, f'TPS limit exceeded: {token_count + input_tokens}/{self.tps_limit} tokens/s'
 
             self._token_requests[token].append((current_time, input_tokens))

@@ -6,6 +6,7 @@ import numpy as np
 import os
 import random
 import re
+import shutil
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -33,7 +34,7 @@ from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, set_vision_tower_checkpointing,
-                                stage_checkpoint_args)
+                                stage_checkpoint_args, with_head_modules_to_save)
 from twinkle.model.megatron.lora_export import hf_export_kwargs, prune_frozen_sharded_entries
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
                                        global_loss_normalizer, plan_micro_batches_contiguous,
@@ -52,7 +53,7 @@ from twinkle.utils import (construct_class, get_logger, pad_and_stack_tensors, s
                            token_logps_from_logits)
 from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import WriteLease, is_remote_url, to_local
-from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from twinkle.utils.transformers_utils import unwrap_tokenizer
 from twinkle.utils.vocab_parallel import vocab_parallel_context
 from .moe.router_replay import RouterReplay
@@ -398,7 +399,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         import mcore_bridge  # noqa: F401
         finalize_megatron_npu_patches()
         # Route batched pipeline P2P through the WORLD group to avoid subgroup-P2P PP hangs.
-        from twinkle.patch.megatron_p2p import MegatronBatchedP2PGroupPatch
+        # Forward-first op order first: the WORLD patch wraps _batched_p2p_ops and must wrap that order.
+        from twinkle.patch.megatron_p2p import MegatronBatchedP2PGroupPatch, MegatronP2PForwardFirstPatch
+        apply_patch(None, MegatronP2PForwardFirstPatch())
         apply_patch(None, MegatronBatchedP2PGroupPatch())
         # Parallelize torch DCP checkpoint reads (mcore optimizer/RNG resume) for faster loading.
         from twinkle.patch.torch_dcp_reader import TorchDCPParallelReaderPatch
@@ -609,9 +612,18 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         return MegatronOptimizerGroup(
             loss_instance=CrossEntropyLoss(reduction='sum'),
             template=Template(self.tokenizer_id),
-            processor=InputProcessor(self.device_mesh, framework='megatron'),
+            processor=InputProcessor(self.device_mesh, framework='megatron', **self._processor_kwargs()),
             _device_mesh=self.device_mesh,
         )
+
+    def _processor_kwargs(self) -> dict:
+        """The model-owned input-layout knobs the processor must cut the batch with: the CP layout
+        lives on the mcore config (``cp_partition_mode_of``), so the processor's split and the
+        model's gather undo the same cut instead of both defaulting separately."""
+        from mcore_bridge.utils import cp_partition_mode_of
+
+        config = getattr(getattr(self.strategy, 'bridge', None), 'config', None)
+        return {'cp_partition_mode': cp_partition_mode_of(config)}
 
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
@@ -2057,13 +2069,24 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 self._merge_lora_adapters(optimizer_config.adapter_name)
                 self._save_hf_format(checkpoint_dir, _default_adapter_name, lease, max_shard_size=max_shard_size)
                 lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
-                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                lease.run(self._save_task_head_checkpoint, checkpoint_dir, adapter_name)
                 self._unmerge_lora_adapters()
             else:
+                # Unify the attached head into the adapter's modules_to_save keys (local == remote):
+                # SeqClsHead under the native head name, decision/custom under scoring_head; a head-less
+                # task ({} keys) falls back to the sidecar below.
+                head_state = self._task_head_state(adapter_name) if is_lora else {}
+                head_adapter_keys, head_module_names = self._task_head_adapter_keys(adapter_name, head_state)
                 self._save_hf_format(
-                    checkpoint_dir, optimizer_config.adapter_name, lease, max_shard_size=max_shard_size)
+                    checkpoint_dir,
+                    optimizer_config.adapter_name,
+                    lease,
+                    max_shard_size=max_shard_size,
+                    head_adapter_keys=head_adapter_keys,
+                    head_module_names=head_module_names)
                 lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
-                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                if not head_adapter_keys:
+                    lease.run(self._save_task_head_checkpoint, checkpoint_dir, adapter_name)
 
             # Optionally save mcore optimizer state (for training resumption).
             async_request = None
@@ -2173,7 +2196,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 checkpoint_dir,
                 peft_format=(adapter_name != _default_adapter_name),
             )
-            self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+            # A native-head model leaves the unified keys to the bridge (already loaded).
+            self._load_task_head(checkpoint_dir, adapter_name)
             optimizer_config = self.optimizer_group.get(adapter_name)
             if optimizer_config is not None and optimizer_config.optimizer is not None:
                 self._refresh_optimizer_weights(optimizer_config.optimizer)
@@ -2208,7 +2232,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
     # lazy_collect=False: the driver consumes the returned training-state dict immediately
     # (loop.resume subscripts state['cur_step']); a lazy callable default would break it.
-    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
+    # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable
+    # (TWINKLE_RESUME_TIMEOUT_S); a large checkpoint over NFS legitimately outlasts a fixed hour.
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=resume_timeout_s())
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
@@ -2540,13 +2566,15 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 key = f'model{i}'
                 if key in state_dict:
                     m.load_state_dict(state_dict[key], strict=False)
+        self._reload_offloaded_ple_tables()
 
         # Restore optimizer + LR scheduler.
         if not no_load_optim and optimizer is not None and 'optimizer' in state_dict:
             with torch.no_grad():
                 optimizer.load_state_dict(state_dict['optimizer'])
             if (opt_param_scheduler is not None and 'opt_param_scheduler' in state_dict):
-                opt_param_scheduler.load_state_dict(state_dict['opt_param_scheduler'], )
+                from twinkle.module.scheduler import restore_opt_param_scheduler
+                restore_opt_param_scheduler(opt_param_scheduler, state_dict['opt_param_scheduler'])
 
         if not no_load_rng and 'rng_state' in state_dict:
             rng = state_dict['rng_state']
@@ -2573,6 +2601,16 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         logger.info(f'Resumed from mcore checkpoint at iteration {iteration} '
                     f'from {checkpoint_dir}')
+
+    def _reload_offloaded_ple_tables(self) -> None:
+        """Repopulate the CPU-offloaded PLE n-gram host tables after a distcp load.
+
+        With ``NGRAM_EMBEDDING_CPU_OFFLOAD=1`` the tables are unregistered host tensors, so a Megatron
+        checkpoint never carries them; they come from the HF model directory instead.
+        """
+        load_tables = getattr(self.strategy.bridge, 'load_offloaded_ple_tables', None)
+        if load_tables is not None:
+            load_tables(self.model, self._model_path)
 
     @staticmethod
     def _read_iteration(tracker_path: str) -> int:
@@ -2637,7 +2675,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         adapter_name: str,
                         lease: WriteLease,
                         lora_converter=None,
-                        max_shard_size: str = '5GB'):
+                        max_shard_size: str = '5GB',
+                        head_adapter_keys=None,
+                        head_module_names=()):
         """Save in HuggingFace format using bridge adapter.
 
         For distributed training:
@@ -2676,14 +2716,55 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             supports_missing_weights = False
         if supports_missing_weights:
             save_kwargs['save_missing_weights'] = True
-        save_weights(model, output_dir, **save_kwargs)
+        saved_keys = save_weights(model, output_dir, **save_kwargs)
+
+        # The attached head lives on the last PP stage while the adapter writer is global rank 0:
+        # gather every rank's head keys (empty off the head stage) so rank 0 can unify them into
+        # adapter_model.safetensors as modules_to_save keys -- the same on-disk form a native-head
+        # adapter stores (base.py split_head_adapter_key is the load-side inverse).
+        if is_peft_format:
+            local = (head_adapter_keys or {}, list(head_module_names or ()))
+            if dist.is_initialized():
+                gathered = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, local)
+            else:
+                gathered = [local]
+            head_adapter_keys, head_module_names = {}, []
+            for keys, names in gathered:
+                head_adapter_keys.update(keys)
+                for name in names:
+                    if name not in head_module_names:
+                        head_module_names.append(name)
 
         def _write_configs() -> None:
             self._export_hf_config().save_pretrained(output_dir)
+            # Inference engines take their default sampling knobs from generation_config.json, which
+            # save_pretrained writes only when the config carries one: backfill the source model's file.
+            generation_config = os.path.join(output_dir, 'generation_config.json')
+            source = os.path.join(self._model_path, 'generation_config.json')
+            if not os.path.exists(generation_config) and os.path.isfile(source):
+                shutil.copy(source, generation_config)
             # Only write adapter_config for a real PEFT adapter: merge_lora saves merged weights with
             # adapter_name='' while still PeftModel-wrapped; peft_config[''] would raise KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
+                # The bridge owns the adapter's key format, so it reports the mount scope; an older
+                # bridge that reports none falls back to the caller's requested targets below.
+                mount_scope = getattr(self.strategy.bridge, 'peft_mount_scope', None)
+                config = self._adapter_config_for_save(model[0].peft_config[adapter_name],
+                                                       mount_scope(saved_keys) if mount_scope else None)
+                if head_adapter_keys:
+                    from safetensors.torch import load_file, save_file
+
+                    config = with_head_modules_to_save(config, head_module_names)
+                    adapter_path = os.path.join(output_dir, 'adapter_model.safetensors')
+                    state = load_file(adapter_path)
+                    overlap = set(state) & set(head_adapter_keys)
+                    if overlap:
+                        raise ValueError(f'head keys {sorted(overlap)} already written by the bridge; the attached '
+                                         'head and a native modules_to_save head cannot both ride one adapter.')
+                    state.update({k: v.contiguous() for k, v in head_adapter_keys.items()})
+                    save_file(state, adapter_path)
+                config.save_pretrained(output_dir)
 
         # Rank 0 alone writes the configs (avoid concurrent writers); its failure goes to the lease's seal,
         # which raises it on every rank.
@@ -2691,17 +2772,39 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             lease.run(_write_configs)
 
     @staticmethod
-    def _adapter_config_for_save(config: PeftConfig) -> PeftConfig:
+    def _adapter_config_for_save(config: PeftConfig, mount_scope=None) -> PeftConfig:
         """The adapter config a checkpoint records, carrying the LoRA scope its reload can act on.
 
         The config in use holds this host's expansion of the caller's target spec (per chunk, with
-        backend-specific module names), which means nothing where the adapter is reloaded. The
-        caller's request, kept on the config as ``_requested_target_modules``, is recorded instead;
-        an adapter added from a directory carries none and keeps the widest keyword.
+        backend-specific module names), which means nothing where the adapter is reloaded. The bridge
+        owns the exported key format and reports ``mount_scope`` (target_modules / target_parameters),
+        so the config names exactly what the file holds and PEFT injects nothing the file does not
+        carry -- a keyword such as ``all-linear`` would also wrap the layers that were not trained.
+        Without a scope (a bridge that reports none, a Megatron-format checkpoint) the caller's
+        request, kept on the config as ``_requested_target_modules``, is recorded instead; an adapter
+        added from a directory carries none and keeps the widest keyword.
         """
         from dataclasses import replace
 
-        return replace(config, target_modules=getattr(config, '_requested_target_modules', None) or 'all-linear')
+        changes = {}
+        if mount_scope and (mount_scope['target_modules'] or mount_scope['target_parameters']):
+            changes['target_modules'] = mount_scope['target_modules']
+            if mount_scope['target_parameters']:
+                if 'target_parameters' not in config.__dataclass_fields__:
+                    raise ValueError('This adapter adapts the stacked experts of a layer, which the installed peft '
+                                     'loads through LoraConfig.target_parameters; upgrade peft to load or merge '
+                                     'it.')
+                changes['target_parameters'] = mount_scope['target_parameters']
+        if 'target_modules' not in changes:
+            changes['target_modules'] = getattr(config, '_requested_target_modules', None) or 'all-linear'
+        from twinkle.model.tasks import NATIVE_HEAD_MODULE_NAMES
+        requested = getattr(config, '_requested_modules_to_save', None) or []
+        hf_head = next((n for n in requested if n in NATIVE_HEAD_MODULE_NAMES and n != 'output_layer'), None)
+        mts = list(config.modules_to_save or [])
+        if hf_head and 'output_layer' in mts:
+            # Reload (peft on the HF model, vLLM's whitelist) knows the HF name, not mcore's.
+            changes['modules_to_save'] = [hf_head if n == 'output_layer' else n for n in mts]
+        return replace(config, **changes)
 
     def _save_megatron_format(self, output_dir: str, adapter_name: str, lora_converter=None):
         """Save in Megatron checkpoint format."""
@@ -2810,6 +2913,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # The loop overwrites target_modules on this very object with each chunk's expansion. The
             # request stays reachable beside it: it is what a saved adapter_config has to record.
             config_or_dir._requested_target_modules = original_target_modules
+            config_or_dir._requested_modules_to_save = original_modules_to_save
 
         _models = []
         for _model in model:
@@ -2900,6 +3004,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         kwargs['framework'] = 'megatron'
         # processor/base.py: self.device_mesh.cp_world_size
         kwargs['device_mesh'] = kwargs.get('device_mesh', self.device_mesh)
+        kwargs = {**self._processor_kwargs(), **kwargs}
         processor = construct_class(processor_cls, InputProcessor, twinkle.processor, **kwargs)
         if processor.padding_free and not self.variable_seq_lengths:
             raise ValueError('padding_free=True requires variable_seq_lengths=True in MegatronModel. '
@@ -3094,6 +3199,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
         config.target_modules = target_modules
         _peft_config['target_modules'] = target_modules
+        # The bridge owns the exported expert layout; declare it so the sampler forwards the tensors
+        # without inspecting them. vLLM's PEFTHelper drops unknown keys, so this ride-along is safe.
+        hf_experts_fused = getattr(self.strategy.bridge, 'hf_experts_fused', None)
+        _peft_config['moe_lora_fused'] = bool(hf_experts_fused()) if hf_experts_fused else False
         return _peft_config
 
     def _tower_prefixes(self):
@@ -3136,8 +3245,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from megatron.core.extensions.transformer_engine import (TEGroupedLinear, TELayerNormColumnParallelLinear,
                                                                      TELinear)
 
+            from twinkle.model.tasks import ALL_HEAD_MODULE_NAMES
+
             def _cond(name: str, module: torch.nn.Module) -> bool:
-                if name == 'output_layer' or 'lora' in name:
+                # A readout head is trained in full through modules_to_save; LoRA-wrapping it leaves the
+                # random base head unsaved. Exclude the whole head subtree, as the transformers path does.
+                if any(seg in ALL_HEAD_MODULE_NAMES for seg in name.split('.')) or 'lora' in name:
                     return False
                 if isinstance(module, (TELinear, TELayerNormColumnParallelLinear, TEGroupedLinear, torch.nn.Linear)):
                     return True
@@ -3191,10 +3304,19 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             raise ValueError("modules_to_save 'all-norm' is not supported on the megatron backend: mcore fuses the "
                              'normalization into its linear layers, so there is no standalone norm module to save. '
                              'List the concrete module names to save instead.')
-        if 'all-embedding' not in modules_to_save:
-            return list(modules_to_save)
-        explicit = [m for m in modules_to_save if m != 'all-embedding']
-        found = _find_embedding(model)
-        if not found:
-            logger.warning("modules_to_save 'all-embedding' matched no mcore embedding module; ignored.")
-        return list(dict.fromkeys(explicit + found))
+        names = list(modules_to_save)
+        if 'all-embedding' in names:
+            names = [m for m in names if m != 'all-embedding']
+            found = _find_embedding(model)
+            if not found:
+                logger.warning("modules_to_save 'all-embedding' matched no mcore embedding module; ignored.")
+            names += found
+        from twinkle.model.tasks import HEAD_MODULE_NAMES, NATIVE_HEAD_MODULE_NAMES
+        if any(n in NATIVE_HEAD_MODULE_NAMES for n in names):
+            # mcore calls the readout head 'output_layer'; the caller asks for the HF name, which
+            # matches no module here and would leave the head frozen and absent from the adapter.
+            leaves = {name.rsplit('.', 1)[-1] for name, _ in model.named_modules()}
+            # An attached readout head rides its own save slot; translating would wrap the LM head.
+            if 'output_layer' in leaves and not leaves & set(HEAD_MODULE_NAMES):
+                names = ['output_layer' if n in NATIVE_HEAD_MODULE_NAMES and n not in leaves else n for n in names]
+        return list(dict.fromkeys(names))

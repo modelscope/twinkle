@@ -55,18 +55,6 @@ def _resolve_engine(model):
                      'model was not prepared by the DeepSpeed strategy.')
 
 
-def _resident_device(module):
-    import torch
-
-    for param in module.parameters():
-        target = getattr(param, 'ds_tensor', None)
-        if torch.is_tensor(target) and target.numel() > 0:
-            return target.device
-        if param.numel() > 0:
-            return param.device
-    return torch.device('cpu')
-
-
 def _offload_parameters(module) -> bool:
     """4.x placement: ZeRO-3 keeps the shard on ``ds_tensor``; everyone else uses ``param.data``."""
     import torch
@@ -100,6 +88,46 @@ def _reload_parameters(module, device) -> None:
         grad = getattr(param, 'grad', None)
         if torch.is_tensor(grad) and grad.numel() > 0 and grad.device.type == 'cpu':
             grad.data = grad.data.to(device, non_blocking=False)
+
+
+_NO_INSTANCE_ATTR = object()
+
+
+def _lp_buffer_params(zero, module):
+    """The parameters the flat lp buffer spans, or None when it spans every module parameter.
+
+    ZeRO-3 names that list ``fp16_groups`` and ZeRO-1/2 ``bit16_groups``; both hold only the trainable
+    partition, so adapter tuning leaves the frozen base outside the buffer. ``reload_states`` remaps
+    the list it defragmented from, while ``offload_states`` remaps every module parameter, so the two
+    disagree and the remap walks off the end of the buffer.
+    """
+    groups = getattr(zero, 'fp16_groups', None)
+    if groups is None:
+        groups = getattr(zero, 'bit16_groups', None)
+    if groups is None:
+        return None
+    covered = [param for sub_group in groups for param in sub_group]
+    covered_ids = {id(param) for param in covered}
+    if all(id(param) in covered_ids for param in module.parameters()):
+        return None
+    return covered
+
+
+@contextmanager
+def _offload_param_view(module, params):
+    """Present ``params`` as the module's parameter list for the duration of the call."""
+    if params is None:
+        yield
+        return
+    saved = module.__dict__.get('parameters', _NO_INSTANCE_ATTR)
+    module.parameters = lambda recurse=True: iter(params)
+    try:
+        yield
+    finally:
+        if saved is _NO_INSTANCE_ATTR:
+            del module.parameters
+        else:
+            module.parameters = saved
 
 
 def _state_owner(zero, optimizer):
@@ -655,7 +683,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         """
         engine = _resolve_engine(model)
         engine.set_gradient_accumulation_boundary(is_boundary=sync_gradients)
-        engine.backward(loss)
+        # twinkle already averaged the loss over the accumulation window, so the engine must not
+        # divide by ga again (DeepSpeed engine.backward scale_wrt_gas defaults to True).
+        engine.backward(loss, scale_wrt_gas=False)
         if sync_gradients:
             # Bracket the update where it happens: a digest taken in the loop's clip_grad_and_step
             # would see an already-updated master on both sides.
@@ -704,55 +734,67 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         """
         import torch
 
-        from twinkle.model.offload import record_offload, release_caching_allocator
+        from twinkle.model.offload import offload_record, record_offload, release_caching_allocator
         from twinkle.utils import get_logger
 
+        # Bookkeeping accumulates until reload_to_gpu clears it. A colocation hand-off can offload the
+        # optimizer before the transfer and the parameters after it; the second call moves nothing new
+        # for the first piece and must not forget what the first call moved.
+        moved_model, moved_optim = offload_record(self)
         if not offload_model and optimizer is None:
-            record_offload(self, model=False, optimizer=False)
             release_caching_allocator()
             return
 
         module = self.unwrap_model(model)
         if getattr(self, '_offload_device', None) is None:
-            self._offload_device = _resident_device(module)
+            # The training device, not wherever the parameters happen to sit: the first offload can
+            # arrive after the engine already left them on CPU, and that reading would strand them there.
+            self._offload_device = self.accelerator.device
         zero = _resolve_zero(model, optimizer)
-        self._ds_used_offload_states = False
-        self._ds_manual_params = False
-        self._ds_manual_optim = False
-        self._ds_manual_flats = None
         include = set()
         manual = False
-        moved_model = False
-        moved_optim = False
 
         if zero is not None:
             include, manual = _select_offload(
                 zero, offload_model=offload_model, offload_optimizer=optimizer is not None)
             if include:
-                zero.offload_states(include=include, pin_memory=True, non_blocking=False)
+                with _offload_param_view(module, _lp_buffer_params(zero, module)):
+                    zero.offload_states(include=include, pin_memory=True, non_blocking=False)
                 self._ds_used_offload_states = True
                 names = {getattr(kind, 'value', str(kind)) for kind in include}
-                moved_model = 'lp_params' in names
-                moved_optim = bool(names.intersection({'hp_params', 'optim_states'}))
+                moved_model = moved_model or 'lp_params' in names
+                moved_optim = moved_optim or bool(names.intersection({'hp_params', 'optim_states'}))
             if manual:
                 flats = getattr(zero, 'fp32_partitioned_groups_flat', ())
-                self._ds_manual_flats = _offload_flats(flats)
-                self._ds_manual_optim = _offload_optimizer_tensors(_state_owner(zero, optimizer))
-                moved_optim = self._ds_manual_flats is not None or self._ds_manual_optim
+                saved = _offload_flats(flats)
+                if saved is not None:
+                    self._ds_manual_flats = saved
+                self._ds_manual_optim = (
+                    _offload_optimizer_tensors(_state_owner(zero, optimizer))
+                    or getattr(self, '_ds_manual_optim', False))
+                moved_optim = moved_optim or self._ds_manual_flats is not None or self._ds_manual_optim
             if not include and not manual:
                 if offload_model:
-                    self._ds_manual_params = _offload_parameters(module)
-                    moved_model = self._ds_manual_params
+                    self._ds_manual_params = _offload_parameters(module) or getattr(self, '_ds_manual_params', False)
+                    moved_model = moved_model or self._ds_manual_params
                 if optimizer is not None:
-                    self._ds_manual_optim = _offload_optimizer_tensors(_state_owner(zero, optimizer))
-                    moved_optim = self._ds_manual_optim
+                    self._ds_manual_optim = (
+                        _offload_optimizer_tensors(_state_owner(zero, optimizer))
+                        or getattr(self, '_ds_manual_optim', False))
+                    moved_optim = moved_optim or self._ds_manual_optim
+            # Frozen base weights sit outside the flat lp buffer, so offload_states leaves them resident.
+            if offload_model and not getattr(self, '_ds_manual_params', False) and _lp_buffer_params(
+                    zero, module) is not None:
+                self._ds_manual_params = _offload_parameters(module)
+                moved_model = moved_model or self._ds_manual_params
         else:
             if offload_model:
-                self._ds_manual_params = _offload_parameters(module)
-                moved_model = self._ds_manual_params
+                self._ds_manual_params = _offload_parameters(module) or getattr(self, '_ds_manual_params', False)
+                moved_model = moved_model or self._ds_manual_params
             if optimizer is not None:
-                self._ds_manual_optim = _offload_optimizer_tensors(optimizer)
-                moved_optim = self._ds_manual_optim
+                self._ds_manual_optim = _offload_optimizer_tensors(optimizer) or getattr(
+                    self, '_ds_manual_optim', False)
+                moved_optim = moved_optim or self._ds_manual_optim
 
         record_offload(self, model=moved_model, optimizer=moved_optim)
         names = sorted(getattr(kind, 'value', str(kind)) for kind in include)
@@ -821,7 +863,69 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             raise ValueError('DeepSpeed engine checkpoints do not support param_name_mapping or param_state_transform.')
         engine = _resolve_engine(model)
         save_dir = os.path.dirname(output_path)
-        engine.save_checkpoint(save_dir)
+        # A frozen base never changes and is rebuilt from the HF model at resume, so storing it next
+        # to the adapter is pure redundancy (a LoRA zero2 checkpoint carried 132.2 GiB of fp32 base).
+        exclude_frozen = self._has_frozen_parameters(engine)
+        handle = self._exclude_frozen_subtrees(engine) if exclude_frozen else None
+        try:
+            engine.save_checkpoint(save_dir, exclude_frozen_parameters=exclude_frozen)
+        finally:
+            if handle is not None:
+                handle.remove()
+
+    @staticmethod
+    def _exclude_frozen_subtrees(engine):
+        """Keep only what a resume cannot rebuild from the HF model; DeepSpeed's filter walks parameters.
+
+        An adapter run keeps its trainable tensors; anything else drops wholly frozen subtrees, which
+        also covers tied aliases and a quantized base's non-parameter quant_state.
+        """
+        module = engine.module
+        trainable = {name for name, p in module.named_parameters(remove_duplicate=False) if p.requires_grad}
+        trainable_ancestors = set()
+        for name in trainable:
+            parts = name.split('.')
+            for i in range(1, len(parts)):
+                trainable_ancestors.add('.'.join(parts[:i]))
+        frozen = {name for name, _ in module.named_modules() if name and name not in trainable_ancestors}
+        # An adapter's module state IS its trainable tensors. A quantized layer also emits the frozen
+        # weights under an alias naming no module (gptqmodel quant_linear_module.*), so keep, not drop.
+        from peft import PeftModel
+        adapter_only = isinstance(module, PeftModel)
+
+        def drop(mod, state_dict, prefix, local_metadata):
+            for key in list(state_dict):
+                if adapter_only:
+                    if key not in trainable:
+                        del state_dict[key]
+                    continue
+                parts = key[len(prefix):].split('.')
+                for i in range(1, len(parts)):
+                    if '.'.join(parts[:i]) in frozen:
+                        del state_dict[key]
+                        break
+
+        return module.register_state_dict_post_hook(drop)
+
+    @staticmethod
+    def _has_frozen_parameters(engine) -> bool:
+        """Whether any parameter is frozen; with none, the checkpoint must keep the full state."""
+        return any(not param.requires_grad for param in engine.module.parameters())
+
+    @staticmethod
+    def _restore_trainable_module_state(src, dst) -> None:
+        """Restore a checkpoint that omits frozen parameters: strict on trainable, frozen may be absent.
+
+        torch's own load_result supplies missing/unexpected, so no validation is duplicated here; a
+        missing trainable key or any unexpected key is real state loss and raises.
+        """
+        result = dst.load_state_dict(src, strict=False)
+        trainable = {name for name, param in dst.named_parameters() if param.requires_grad}
+        missing_trainable = sorted(set(result.missing_keys) & trainable)
+        if result.unexpected_keys or missing_trainable:
+            raise RuntimeError('DeepSpeed checkpoint module state did not restore the trainable model: '
+                               f'missing_trainable={missing_trainable}, '
+                               f'unexpected={sorted(result.unexpected_keys)}')
 
     def _probe_fp32_master(self, engine, load_dir: str) -> None:
         """Compare the live fp32 master weights against the ones in the checkpoint.
@@ -850,6 +954,9 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         paths = (
             sorted(glob.glob(os.path.join(load_dir, 'global_step*', f'*rank_{rank}_*optim_states.pt')))
             or sorted(glob.glob(os.path.join(load_dir, f'*rank_{rank}_*optim_states.pt'))))
+        # A resume leg's output dir need not exist yet when the probe first runs.
+        probe_path = f'{prefix}.rank{rank}.jsonl'
+        os.makedirs(os.path.dirname(probe_path) or '.', exist_ok=True)
         record = {
             'rank': rank,
             'live_attr': live_attr,
@@ -858,7 +965,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         }
         if live is None or not paths:
             record['error'] = 'no live master or no optim-states artifact found'
-            with open(f'{prefix}.rank{rank}.jsonl', 'a') as handle:
+            with open(probe_path, 'a') as handle:
                 handle.write(json.dumps(record) + '\n')
             return
         try:
@@ -898,7 +1005,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
             entry.update(self._compare_moments(live_state, live_group, saved_state, index))
             detail.append(entry)
         record['detail'] = detail
-        with open(f'{prefix}.rank{rank}.jsonl', 'a') as handle:
+        with open(probe_path, 'a') as handle:
             handle.write(json.dumps(record) + '\n')
 
     @staticmethod
@@ -1006,7 +1113,7 @@ class DeepSpeedStrategy(TransformerStrategyBase):
         engine = _resolve_engine(model)
         load_dir = os.path.dirname(input_path)
         try:
-            engine.load_checkpoint(load_dir)
+            engine.load_checkpoint(load_dir, custom_load_fn=self._restore_trainable_module_state)
         except (KeyError, FileNotFoundError, RuntimeError) as e:
             # A resume whose optimizer state did not load looks healthy for one step and then drifts;
             # do not swallow the failure into a warning.

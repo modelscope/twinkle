@@ -134,7 +134,20 @@ class OpenAI(API):
             # OpenAI has no repetition_penalty; frequency_penalty is the
             # closest knob (range -2..2, where 0 == no penalty).
             body['frequency_penalty'] = sampling_params.repetition_penalty - 1.0
+        overrides = dict(overrides)
+        # adapter_uri (server-side LoRA reference) and chat_template_kwargs (rendering switches the
+        # endpoint applies) are not OpenAI spec fields: ride extra_body so they land top-level in the
+        # JSON body the gateway reads.
+        extra_body = dict(body.get('extra_body') or {})
+        adapter_uri = overrides.pop('adapter_uri', None)
+        if adapter_uri:
+            extra_body['adapter_uri'] = adapter_uri
+        chat_template_kwargs = overrides.pop('chat_template_kwargs', None)
+        if chat_template_kwargs:
+            extra_body['chat_template_kwargs'] = chat_template_kwargs
         body.update(overrides)
+        if extra_body:
+            body['extra_body'] = extra_body
         return body
 
     @staticmethod

@@ -84,8 +84,9 @@ class APISampler:
                  **adapter_kwargs) -> SampledSequence:
         """Generate one external turn in the callback's normalized shape.
 
-        ``adapter_kwargs`` (``adapter_path`` / ``use_base_model``) name a weight set
-        the API does not have; they are accepted and ignored.
+        ``adapter_path`` names a server-side adapter the endpoint applies (forwarded as the request's
+        ``adapter_uri``); ``use_base_model`` asks for the bare served model, which is the absence of an
+        ``adapter_uri`` and needs no field. Other adapter kwargs the API lacks are ignored.
         """
         if sampling_params is None:
             sampling_params = SamplingParams()
@@ -102,8 +103,24 @@ class APISampler:
         if tools:
             request['tools'] = list(tools)
 
+        call_kwargs = dict(self.api_kwargs)
+        adapter_path = adapter_kwargs.get('adapter_path')
+        if adapter_path:
+            call_kwargs['adapter_uri'] = adapter_path
+        # The endpoint renders the chat template itself; forward the local template's rendering
+        # switches (enable_thinking / preserve_thinking) so the served generation matches the
+        # template the rollout accounts tokens with, instead of the server's defaults.
+        if self.template is not None:
+            template_kwargs = dict(call_kwargs.get('chat_template_kwargs') or {})
+            if getattr(self.template, '_explicit_enable_thinking', False):
+                template_kwargs.setdefault('enable_thinking', self.template.enable_thinking)
+            preserve_thinking = getattr(self.template, 'preserve_thinking', None)
+            if preserve_thinking is not None:
+                template_kwargs.setdefault('preserve_thinking', preserve_thinking)
+            if template_kwargs:
+                call_kwargs['chat_template_kwargs'] = template_kwargs
         try:
-            reply = self.api(request, sampling_params, **self.api_kwargs)
+            reply = self.api(request, sampling_params, **call_kwargs)
         except Exception as exc:
             raise APIGenerationError(f'{type(exc).__name__}: {exc}') from exc
         if isinstance(reply, list):
@@ -139,5 +156,5 @@ class APISampler:
                inputs: list[Any],
                sampling_params: SamplingParams | None = None,
                **kwargs) -> list[SampleResponse]:
-        """One API turn per input, in the sampler's return shape; kwargs the API lacks are ignored."""
-        return [SampleResponse(sequences=[self(item, sampling_params)]) for item in inputs]
+        """One API turn per input, in the sampler's return shape; adapter kwargs reach the API call."""
+        return [SampleResponse(sequences=[self(item, sampling_params, **kwargs)]) for item in inputs]

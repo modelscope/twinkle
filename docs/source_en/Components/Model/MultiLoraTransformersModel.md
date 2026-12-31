@@ -44,6 +44,13 @@ Besides the arguments shared with the base class, this class provides a few extr
 - lora_config: the LoRA configuration used to pre-allocate slots
 - task / task_head_loader / num_labels: task head configuration; head slots are likewise pre-allocated before the DDP/FSDP wrap, and weights are reset in place on release
 
+**Head checkpoint format (unified).** A tenant's trained readout head is saved as PEFT `modules_to_save` keys
+inside `adapter_model.safetensors` (e.g. `base_model.model.score.weight` for Qwen3.5), with the head name
+registered in `adapter_config.json`'s `modules_to_save`, identical to a local native-head adapter, so
+remote-trained and local-trained checkpoints interchange. `modules_to_save` on `add_adapter_to_model` is
+accepted only for head names (`score`/`classifier`/`output_layer`, `task_head`/`scoring_head`); any other
+name is refused.
+
 The reason max_loras and max_r exist is that twinkle's multi-LoRA design adds up to `max_loras` LoRAs before the DDP wrap, which prevents LoRAs added later from escaping DDP management.
 For this reason, the user's r must be less than or equal to the max_r setting, and during actual training only part of the LoRA ranks take part in the computation.
 

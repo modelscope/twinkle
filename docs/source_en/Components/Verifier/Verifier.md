@@ -88,10 +88,23 @@ report.to_dict()
 
 ### In a rollout
 
-The `checks` column of a task row holds a list of check dicts. `MultiTurnRollout` runs `run_checks` when the episode ends and before the env session is closed, and writes the score into the trajectory's `rewards.check`; rows without a `checks` column do not get that key.
+`MultiTurnRollout` no longer runs checks itself: the `checks` column of a task row is packed into the trajectory's `user_data` with the data, and the `on_episode_end` hook reads it and calls `run_checks` on its own when the episode ends, before the env session is closed. The hook returns `{'scores': [...], 'evidence': {...}}`; the scores are weighted by `episode_end_weights` and folded into `rewards.env`, and the evidence is persisted as the trajectory's `episode_end` column. If the hook raises or returns a malformed shape, the trajectory's env reward becomes None with a warning.
 
 ```python
-traj = {'messages': [...], 'checks': [{'kind': 'file_exists', 'path': 'out.txt'}]}
+from twinkle.data_format import ground_truth, last_assistant_text
+from twinkle_agentic.verifier import CheckContext, checks_from_dicts, run_checks
+
+
+def score_checks(traj, env, episode_id):
+    report = run_checks(
+        checks_from_dicts(ground_truth(traj, 'checks') or []),
+        CheckContext(
+            workspace=env.workspace(episode_id), final_answer=last_assistant_text(traj),
+            env=env, episode_id=episode_id))
+    return {'scores': [report.score], 'evidence': {'check_report': report.to_dict()}}
+
+
+rollout = MultiTurnRollout(..., on_episode_end=score_checks)
 ```
 
 ## Task scoring (rubric_score)

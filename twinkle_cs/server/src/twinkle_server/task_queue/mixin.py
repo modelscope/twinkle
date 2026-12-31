@@ -161,6 +161,8 @@ class TaskQueueMixin:
         batch_size: int | None = None,
         data_world_size: int | None = None,
         batch_size_multiple: int | None = None,
+        max_seq_tokens: int | None = None,
+        apply_tps_limit: bool = True,
     ) -> None:
         """Run rate-limit and validation checks before queuing a task.
 
@@ -170,8 +172,13 @@ class TaskQueueMixin:
         if not token or not self._task_queue_config.enabled:
             return
 
-        if input_tokens > self._task_queue_config.max_input_tokens:
-            raise InputTokensExceededError(f'Input tokens ({input_tokens}) exceed maximum allowed '
+        # The context-window bound applies to a single sequence, not the batch total: a packed
+        # training batch concatenates many sequences (each <= max_model_len) so its token sum
+        # legitimately exceeds max_input_tokens. input_tokens stays the batch total for TPS
+        # rate limiting; max_seq_tokens (longest single sequence) drives this admission check.
+        seq_tokens = input_tokens if max_seq_tokens is None else max_seq_tokens
+        if seq_tokens > self._task_queue_config.max_input_tokens:
+            raise InputTokensExceededError(f'Input tokens ({seq_tokens}) exceed maximum allowed '
                                            f'({self._task_queue_config.max_input_tokens})')
 
         if batch_size is not None and data_world_size is not None:
@@ -184,7 +191,7 @@ class TaskQueueMixin:
                                          f'so each data-parallel shard gets a multiple of '
                                          f'{batch_size_multiple} examples')
 
-        allowed, reason = await self._rate_limiter.check_and_record(token, input_tokens)
+        allowed, reason = await self._rate_limiter.check_and_record(token, input_tokens, apply_tps=apply_tps_limit)
         if not allowed:
             if self._task_metrics:
                 self._task_metrics.rate_limit_rejections.add(1, attributes={'deployment': self._deployment_name})
@@ -202,6 +209,8 @@ class TaskQueueMixin:
         task_type: str | None = None,
         request_id: str | None = None,
         checkpoint_kind: CheckpointKind | None = None,
+        max_seq_tokens: int | None = None,
+        apply_tps_limit: bool = True,
     ) -> dict[str, Any]:
         """Common enqueue path. Always persists status: the future record is the
         single delivery channel for both result and failure."""
@@ -215,6 +224,8 @@ class TaskQueueMixin:
             batch_size=batch_size,
             data_world_size=data_world_size,
             batch_size_multiple=batch_size_multiple,
+            max_seq_tokens=max_seq_tokens,
+            apply_tps_limit=apply_tps_limit,
         )
 
         task = QueuedTask(
@@ -310,6 +321,7 @@ class TaskQueueMixin:
         task_type: str | None = None,
         request_id: str | None = None,
         checkpoint_kind: CheckpointKind | None = None,
+        max_seq_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Schedule a GPU compute task through the serial compute queue.
 
@@ -324,7 +336,12 @@ class TaskQueueMixin:
             batch_size: Optional batch size, validated against data_world_size.
             data_world_size: Optional data world size for batch validation.
             task_type: Label for logging and metrics.
+            max_seq_tokens: Longest single sequence in the batch; bounds the context-window
+                admission check (defaults to input_tokens for single-sequence requests).
         """
+        # The serial queue runs one compute task at a time, so serialization already bounds token
+        # throughput; the per-second TPS budget (a concurrent-sampling guard) must not reject a
+        # single packed training batch whose token total exceeds it. RPS admission still applies.
         return await self._schedule_task(
             coro_factory,
             model_id=model_id,
@@ -336,6 +353,8 @@ class TaskQueueMixin:
             task_type=task_type,
             request_id=request_id,
             checkpoint_kind=checkpoint_kind,
+            max_seq_tokens=max_seq_tokens,
+            apply_tps_limit=False,
         )
 
     async def schedule_concurrent_task(
@@ -350,6 +369,7 @@ class TaskQueueMixin:
         submission_fingerprint: str | None = None,
         track_execution: bool = False,
         training_id: str | None = None,
+        max_seq_tokens: int | None = None,
     ) -> dict[str, Any]:
         """Schedule a compute task that runs now instead of in serial order.
 
@@ -360,7 +380,8 @@ class TaskQueueMixin:
         request_id = request_id or f'req_{uuid.uuid4().hex}'
 
         # Decision_Boundary: raises RequestRejectedError before any state write.
-        await self._perform_preflight_checks(model_id=model_id, token=token, input_tokens=input_tokens)
+        await self._perform_preflight_checks(
+            model_id=model_id, token=token, input_tokens=input_tokens, max_seq_tokens=max_seq_tokens)
 
         task = QueuedTask(
             request_id=request_id,
