@@ -1,12 +1,15 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import inspect
 import torch
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from twinkle import Platform, get_logger, requires
 from twinkle.data_format.sampling import (PoolingParams, PoolingResponse, SampledSequence, SampleResponse,
                                           SamplingParams, StopReason, pooling_to_list)
 from twinkle.sampler.base_engine import BaseSamplerEngine
+from .weight_sync import (DELTA_STREAM_END_MARKER, DELTA_STREAM_START_MARKER, WeightUpdateSession,
+                          assemble_atomic_units_async, atomic_group_specs)
 
 logger = get_logger()
 
@@ -36,6 +39,13 @@ def sglang_engine_arg_names() -> Optional[set]:
     return accepted or None
 
 
+@lru_cache(maxsize=1)
+def _generate_request_field_names() -> frozenset[str]:
+    from sglang.srt.managers.io_struct import GenerateReqInput
+
+    return frozenset(getattr(GenerateReqInput, '__annotations__', {}) or {})
+
+
 class SGLangEngine(BaseSamplerEngine):
     """Token-level inference on sglang's offline engine: token ids in, SampleResponse out.
 
@@ -44,6 +54,9 @@ class SGLangEngine(BaseSamplerEngine):
     the event loop that will drive it**, or requests deadlock against a handle loop attached elsewhere.
     Sleep/wake require ``enable_memory_saver=True`` at startup.
     """
+
+    # Class-level default so lightweight engine doubles created with object.__new__ keep working.
+    pipeline_parallel_size = 1
 
     def __init__(
         self,
@@ -68,6 +81,7 @@ class SGLangEngine(BaseSamplerEngine):
 
         self.model_id = model_id
         self.tensor_parallel_size = tensor_parallel_size
+        self.pipeline_parallel_size = int(engine_kwargs.get('pp_size', 1))
         self._tokenizer = None
         self._memory_saver_enabled = enable_memory_saver
         # Which memory regions sleep() gave up, so wake_up() can ask for exactly those back.
@@ -111,6 +125,10 @@ class SGLangEngine(BaseSamplerEngine):
         """sglang's tokenizer_manager, where the awaitable form of every request lives (see class docstring)."""
         return self.engine.tokenizer_manager
 
+    def _hf_config(self) -> Any:
+        model_config = getattr(self._manager, 'model_config', None)
+        return getattr(model_config, 'hf_config', model_config)
+
     async def get_tokenizer(self):
         if self._tokenizer is None:
             tokenizer = getattr(self.engine, 'tokenizer_manager', None)
@@ -120,6 +138,23 @@ class SGLangEngine(BaseSamplerEngine):
                 tokenizer = AutoTokenizer.from_pretrained(self.model_id, trust_remote_code=True)
             self._tokenizer = tokenizer
         return self._tokenizer
+
+    async def _prompt_token_ids(self, outputs, requested_ids, first_meta, prompt) -> List[int]:
+        returned_ids = next(
+            (output.get('prompt_token_ids')
+             for output in outputs if isinstance(output, dict) and output.get('prompt_token_ids') is not None), None)
+        if returned_ids is not None:
+            return list(returned_ids)
+        if requested_ids is None:
+            tokenizer = await self.get_tokenizer()
+            return tokenizer.encode(prompt, add_special_tokens=False)
+        # Older SGLang without return_prompt_token_ids: recover media-expanded ids from input logprobs.
+        prompt_logprobs = first_meta.get('input_token_logprobs') or []
+        if prompt_logprobs and len(prompt_logprobs) != len(requested_ids):
+            expanded = [int(entry[1]) for entry in prompt_logprobs if len(entry) > 1 and entry[1] is not None]
+            if len(expanded) == len(prompt_logprobs):
+                return expanded
+        return requested_ids
 
     # Core Sampling API
 
@@ -138,6 +173,44 @@ class SGLangEngine(BaseSamplerEngine):
         if inspect.isawaitable(result):
             await result
 
+    def _generate_request(
+        self,
+        prompt: Union[List[int], str],
+        sampling_params: SamplingParams,
+        request_id: Optional[str] = None,
+        *,
+        image_data: Optional[Any] = None,
+        lora_name: Optional[str] = None,
+        disable_lora: bool = False,
+        stream: bool = False,
+        **kwargs,
+    ):
+        from sglang.srt.managers.io_struct import GenerateReqInput
+
+        request: Dict[str, Any] = {'sampling_params': sampling_params.to_sglang(**kwargs)}
+        if stream:
+            request['stream'] = True
+        else:
+            request['return_logprob'] = True
+            request['logprob_start_len'] = 0 if sampling_params.prompt_logprobs is not None else -1
+            top_k = max(sampling_params.logprobs or 0, sampling_params.prompt_logprobs or 0)
+            if top_k > 0:
+                request['top_logprobs_num'] = top_k
+            if 'return_prompt_token_ids' in _generate_request_field_names():
+                request['return_prompt_token_ids'] = True
+        if isinstance(prompt, str):
+            request['text'] = prompt
+        else:
+            request['input_ids'] = list(prompt)
+        if image_data is not None:
+            request['image_data'] = image_data
+        lora_name = self._served_lora_name(lora_name, disable_lora)
+        if lora_name:
+            request['lora_path'] = lora_name
+        if request_id is not None:
+            request['rid'] = request_id
+        return GenerateReqInput(**request)
+
     async def sample(
         self,
         prompt: Union[List[int], str],
@@ -152,8 +225,7 @@ class SGLangEngine(BaseSamplerEngine):
         """Sample completions for one prompt.
 
         Args:
-            prompt: Token ids, or text. Token ids are the path the sampler uses; text is tokenised
-                afterwards only to fill in ``prompt_token_ids``, which sglang does not return.
+            prompt: Token ids, or text.
             sampling_params: Twinkle sampling parameters, or a dict of them.
             request_id: Passed to sglang as ``rid``.
             image_data: Images for multimodal models, in any form sglang accepts (path, URL, base64,
@@ -165,37 +237,21 @@ class SGLangEngine(BaseSamplerEngine):
         """
         if isinstance(sampling_params, dict):
             sampling_params = SamplingParams.from_dict(sampling_params)
-        logprobs_k = sampling_params.logprobs or 0
-        prompt_logprobs_k = sampling_params.prompt_logprobs or 0
-
-        request: Dict[str, Any] = {'sampling_params': sampling_params.to_sglang(**kwargs)}
-        if isinstance(prompt, str):
-            request['prompt'] = prompt
-        else:
-            request['input_ids'] = list(prompt)
-
-        # SGLang exposes actual sampled IDs through output_token_logprobs, even when callers omit logprobs.
-        request['return_logprob'] = True
-        top_k = max(logprobs_k, prompt_logprobs_k)
-        if top_k > 0:
-            request['top_logprobs_num'] = top_k
-        request['logprob_start_len'] = 0 if sampling_params.prompt_logprobs is not None else -1
-        if image_data is not None:
-            request['image_data'] = image_data
-        lora_name = self._served_lora_name(lora_name, disable_lora)
-        if lora_name:
-            request['lora_path'] = lora_name
-        if request_id is not None:
-            request['rid'] = request_id
-
-        outputs = await self.engine.async_generate(**request)
+        request = self._generate_request(
+            prompt,
+            sampling_params,
+            request_id,
+            image_data=image_data,
+            lora_name=lora_name,
+            disable_lora=disable_lora,
+            **kwargs)
+        generator = self._manager.generate_request(request, None)
+        outputs = await generator.__anext__()
         # With `n > 1` sglang returns one dict per sample; with n == 1, a single dict.
         outputs = outputs if isinstance(outputs, list) else [outputs]
+        first_meta = (outputs[0].get('meta_info') or {}) if outputs else {}
 
-        prompt_token_ids = request.get('input_ids')
-        if prompt_token_ids is None:
-            tokenizer = await self.get_tokenizer()
-            prompt_token_ids = tokenizer.encode(prompt, add_special_tokens=False)
+        prompt_token_ids = await self._prompt_token_ids(outputs, request.input_ids, first_meta, prompt)
 
         sequences = []
         for output in outputs:
@@ -212,7 +268,6 @@ class SGLangEngine(BaseSamplerEngine):
                 ))
 
         # Prompt logprobs describe the shared prompt, so they are the same on every sample.
-        first_meta = (outputs[0].get('meta_info') or {}) if outputs else {}
         prompt_logprobs, topk_prompt_logprobs = self._prompt_logprobs(first_meta, sampling_params.prompt_logprobs)
         return SampleResponse(
             sequences=sequences,
@@ -341,21 +396,19 @@ class SGLangEngine(BaseSamplerEngine):
         """
         if isinstance(sampling_params, dict):
             sampling_params = SamplingParams.from_dict(sampling_params)
-
-        request: Dict[str, Any] = {'sampling_params': sampling_params.to_sglang(**kwargs), 'stream': True}
-        if isinstance(prompt, str):
-            request['prompt'] = prompt
-        else:
-            request['input_ids'] = list(prompt)
-        lora_name = self._served_lora_name(lora_name, disable_lora)
-        if lora_name:
-            request['lora_path'] = lora_name
-        if image_data is not None:
-            request['image_data'] = image_data
+        request = self._generate_request(
+            prompt,
+            sampling_params,
+            image_data=image_data,
+            lora_name=lora_name,
+            disable_lora=disable_lora,
+            stream=True,
+            **kwargs)
 
         emitted = 0
         finish_reason = None
-        async for chunk in await self.engine.async_generate(**request):
+        generator = self._manager.generate_request(request, None)
+        async for chunk in generator:
             text = chunk.get('text') or ''
             if len(text) > emitted:
                 yield text[emitted:], None
@@ -376,6 +429,9 @@ class SGLangEngine(BaseSamplerEngine):
 
     @staticmethod
     def _output_token_ids(meta: Dict[str, Any], output: Dict[str, Any]) -> List[int]:
+        token_ids = output.get('output_ids')
+        if token_ids is not None:
+            return [int(token_id) for token_id in token_ids]
         token_logprobs = meta.get('output_token_logprobs')
         if token_logprobs is None:
             if output.get('text'):
@@ -491,27 +547,38 @@ class SGLangEngine(BaseSamplerEngine):
             logger.info(f'Collected {len(collected)} adapter tensors for sglang registration')
             return
 
-        weight_aiter = self._as_async_iter(weights)
+        specs = atomic_group_specs(self._hf_config())
+        session = WeightUpdateSession(self._manager)
         bucket_limit = int(bucket_size_mb) << 20
         bucket: List[Tuple[str, torch.Tensor]] = []
         bucket_bytes = 0
         total = 0
 
-        async for name, tensor in weight_aiter:
-            # Checkpoint transports yield views into a reusable receive buffer. Own the values
-            # before advancing the iterator: its next receive can overwrite an unfinished bucket.
-            bucket.append((name, tensor.detach().clone()))
-            bucket_bytes += tensor.numel() * tensor.element_size()
-            total += 1
-            if bucket_bytes >= bucket_limit:
-                await self._flush_bucket(bucket, flush_cache=False)
-                bucket, bucket_bytes = [], 0
+        async def owned_weights():
+            async for name, tensor in self._as_async_iter(weights):
+                # Checkpoint transports yield views into a reusable receive buffer. Own the values
+                # before advancing the iterator: its next receive can overwrite an unfinished bucket.
+                yield name, tensor.detach().clone()
 
-        if bucket:
-            await self._flush_bucket(bucket, flush_cache=True)
-        elif total:
-            # Everything went out in full buckets, so the cache still has to be dropped.
-            await self._manager.flush_cache()
+        try:
+            async for unit in assemble_atomic_units_async(owned_weights(), specs):
+                unit_bytes = sum(tensor.numel() * tensor.element_size() for _, tensor in unit)
+                bucket.extend(unit)
+                bucket_bytes += unit_bytes
+                total += len(unit)
+                if bucket_bytes >= bucket_limit:
+                    await session.open()
+                    await self._flush_bucket(bucket, flush_cache=False, use_session=False)
+                    bucket, bucket_bytes = [], 0
+            if bucket:
+                await session.open()
+                await self._flush_bucket(bucket, flush_cache=True, use_session=False)
+            elif total:
+                # Everything went out in full buckets, so the cache still has to be dropped.
+                await session.open()
+                await self._manager.flush_cache()
+        finally:
+            await session.close()
 
         if total == 0:
             logger.warning('update_weights called with no weights')
@@ -527,10 +594,20 @@ class SGLangEngine(BaseSamplerEngine):
         """
         from twinkle.checkpoint_engine.delta.rollout.sglang_loader import LOADER_FQN
 
+        session = WeightUpdateSession(self._manager)
         applied = 0
-        for named, is_last in flushes:
-            await self._flush_bucket(list(named), flush_cache=is_last, load_format=LOADER_FQN)
-            applied += 1
+        try:
+            for index, (named, is_last) in enumerate(flushes):
+                items = list(named)
+                if index == 0:
+                    items.insert(0, (DELTA_STREAM_START_MARKER, torch.zeros(1, dtype=torch.uint8)))
+                if is_last:
+                    items.append((DELTA_STREAM_END_MARKER, torch.zeros(1, dtype=torch.uint8)))
+                await session.open()
+                await self._flush_bucket(items, flush_cache=is_last, load_format=LOADER_FQN, use_session=False)
+                applied += 1
+        finally:
+            await session.close()
         if applied:
             logger.info(f'Applied {applied} delta flushes into the sglang engine (in-place via the delta loader)')
         else:
@@ -539,12 +616,14 @@ class SGLangEngine(BaseSamplerEngine):
     async def _flush_bucket(self,
                             bucket: List[Tuple[str, torch.Tensor]],
                             flush_cache: bool,
-                            load_format: Optional[str] = None) -> None:
-        """Hand one bucket to sglang, which forwards it to the TP workers as device IPC handles.
+                            load_format: Optional[str] = None,
+                            *,
+                            use_session: bool = True) -> None:
+        """Hand one bucket to sglang, which forwards it to the engine ranks as device IPC handles.
 
         ``monkey_patch_torch_reductions`` (idempotent) maps handles by physical device UUID so TP workers
-        with a different CUDA enumeration map them onto the right card. When sglang exposes begin/end
-        weight-update sessions, bracket exactly one bucket; older versions take the bucket directly.
+        with a different CUDA enumeration map them onto the right card. The caller brackets the whole
+        weight stream with :class:`WeightUpdateSession`.
         """
         from sglang.srt.managers.io_struct import UpdateWeightsFromTensorReqInput
         from sglang.srt.utils import MultiprocessingSerializer
@@ -557,29 +636,25 @@ class SGLangEngine(BaseSamplerEngine):
         staged = [(name, tensor.detach().to(device)) for name, tensor in bucket]
         request = UpdateWeightsFromTensorReqInput(
             serialized_named_tensors=[
-                MultiprocessingSerializer.serialize(staged) for _ in range(self.tensor_parallel_size)
+                MultiprocessingSerializer.serialize(staged)
+                for _ in range(self.tensor_parallel_size * self.pipeline_parallel_size)
             ],
             load_format=load_format,
             flush_cache=flush_cache,
         )
-        closed, end_message = True, ''
-        if callable(getattr(self._manager, 'begin_weight_update', None)):
-            from sglang.srt.managers.io_struct import BeginWeightUpdateReqInput, EndWeightUpdateReqInput
-
-            # The selector defaults to 'all', including the draft runner when one is attached.
-            opened, begin_message = await self._manager.begin_weight_update(BeginWeightUpdateReqInput(), None)
-            if not opened:
-                raise RuntimeError(f'sglang refused to open a weight-update session: {begin_message}')
-            try:
-                success, message = await self._manager.update_weights_from_tensor(request, None)
-            finally:
-                closed, end_message = await self._manager.end_weight_update(EndWeightUpdateReqInput(), None)
-        else:
-            success, message = await self._manager.update_weights_from_tensor(request, None)
+        success, message = await self._update_bucket_tensors(request, bucket, use_session)
         if not success:
             raise RuntimeError(f'sglang rejected a weight update bucket of {len(bucket)} tensors: {message}')
-        if not closed:
-            raise RuntimeError(f'sglang refused to close a weight-update session: {end_message}')
+
+    async def _update_bucket_tensors(self, request, bucket, use_session: bool):
+        if not use_session:
+            return await self._manager.update_weights_from_tensor(request, None)
+        session = WeightUpdateSession(self._manager)
+        await session.open()
+        try:
+            return await self._manager.update_weights_from_tensor(request, None)
+        finally:
+            await session.close()
 
     @staticmethod
     async def _as_async_iter(weights):

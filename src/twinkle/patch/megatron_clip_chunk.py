@@ -50,6 +50,13 @@ def _chunked_applier(apply_fused, *, l2_norm_op=None):
 
 
 def patch_megatron_clip_chunk() -> None:
+    from twinkle import Platform
+
+    # TENPU has no NVTE tensor pool or FusedAdam multi_tensor_applier.
+    # Leave both NPU appliers and the patch state untouched.
+    if Platform.device_prefix() == 'npu':
+        return
+
     global _PATCHED
     if _PATCHED:
         return

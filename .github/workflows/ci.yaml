@@ -58,7 +58,7 @@ jobs:
           pip install -e '.[test]'
       - run: >-
           python -m pytest -q tests/utils/test_object_storage.py tests/utils/test_object_storage_options.py
-          tests/utils/test_f17_storage_lease_cache.py tests/model/test_model_base.py
+          tests/utils/test_storage_lease_cache.py tests/model/test_model_base.py
           tests/transformers/test_remote_save_failures.py
   test:
     strategy:

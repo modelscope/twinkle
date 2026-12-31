@@ -167,6 +167,16 @@ def seed_from_env(default: int = 42) -> int:
     return default if seed is None else int(seed)
 
 
+def resolve_remote_result(value: Any) -> Any:
+    """Wait for one pending remote result without materialising nested stashed references."""
+    if hasattr(value, 'result'):
+        return value.result()
+    if type(value).__module__ == 'ray' and type(value).__name__ == 'ObjectRef':
+        import ray
+        return ray.get(value)
+    return value
+
+
 def collect(value: Any) -> Any:
     """Resolve a maybe-lazy remote result and any stashed references to their values.
 

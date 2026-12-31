@@ -166,15 +166,16 @@ register_op('sdpa_attention', implementations={...}, installer=install_sdpa)
 | `{Qwen3RMSNorm: {'npu': NpuRMSNorm}}`（设备条件 dict） | `{Qwen3RMSNorm: NpuRMSNorm}` 或 `KernelChoice(op='rms_norm', backends=('npu',))` |
 | `from twinkle.kernel.npu_impls.x import ...` | `from twinkle.kernel.ops.<op>.npu import ...` |
 | `from twinkle.kernel.liger_impls.x import ...` | `from twinkle.kernel.ops.<op>.liger import ...` |
+| `kernels` 列表中的 `gated_rms_norm` | 移除该项，无需替换 |
 
-`npu_builtin()` / `liger_builtin()` / 设备条件 dict（`{'npu': impl}`）已删除，无兼容层；平台判断收进 `KernelImpl.available()`。NPU 上 `kernelize(model)` 的默认替换结果与旧版一致；CUDA 上从 no-op 变为应用默认配置（liger 可用即生效，未装 ≈ no-op）。
+`npu_builtin()` / `liger_builtin()` / 设备条件 dict（`{'npu': impl}`）已删除，无兼容层；平台判断收进 `KernelImpl.available()`。CUDA 上 `kernelize(model)` 从 no-op 变为应用默认配置（liger 可用即生效，未装 ≈ no-op）。
 
 ## 环境变量
 
 只有两个保留：
 
 - `TWINKLE_NPU_FLA`：Qwen3.5 FLA 开关（默认开，设为 `0`/`false` 关闭）
-- `TWINKLE_NPU_GATED_RMSNorm_FP32`：将 Gated RMSNorm 强制升到 FP32 计算（默认关）
+- `TWINKLE_NPU_GATED_RMSNorm_FP32`：仅对 NPU 上的普通 RMSNorm（`rms_norm`）启用 FP32 计算（默认关）
 
 ## Worker 端安装
 

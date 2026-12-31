@@ -22,7 +22,7 @@ def npu_sdpa_attention_forward(
       - Repeats KV heads (NPU SDPA does not auto-broadcast num_kv_groups).
       - Truncates causal_mask to key length.
       - Forces contiguous tensors (NPU SDPA requirement).
-      - Inverts boolean masks (NPU treats ``True`` as masked).
+      - Converts additive masks to boolean masks for NPU SDPA.
     """
     from transformers.integrations.sdpa_attention import repeat_kv
 
@@ -37,7 +37,11 @@ def npu_sdpa_attention_forward(
     query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
 
     if is_causal is None:
-        is_causal = query.shape[2] > 1 and causal_mask is None
+        is_causal = getattr(module, 'is_causal', True)
+    # An explicit mask defines visibility, and a single decode token can attend to the full cache.
+    is_causal = query.shape[2] > 1 and causal_mask is None and is_causal
+    if torch.jit.is_tracing() and isinstance(is_causal, torch.Tensor):
+        is_causal = is_causal.item()
 
     if causal_mask is not None and causal_mask.dtype != torch.bool:
         causal_mask = torch.logical_not(causal_mask.bool()).to(query.device)
