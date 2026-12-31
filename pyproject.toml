@@ -46,9 +46,11 @@ test = [
   # object-storage tests: s3fs is the s3:// filesystem, moto serves a local mock S3.
   # Pin the s3fs/aiobotocore/moto trio: s3fs declares a wide aiobotocore range (>=2.19,<4) and
   # moto a loose botocore floor, so an unpinned resolve drifts onto a Session API s3fs does not
-  # match (max_concurrency TypeError) and moto operations raise NotImplementedError. This set is
-  # verified green against the mock-S3 suite.
-  "s3fs==2026.9.0",
+  # match (max_concurrency TypeError) and moto operations raise NotImplementedError. s3fs locks
+  # fsspec to its own release, and datasets (a runtime dep) caps fsspec<=2026.2.0, so s3fs must
+  # be 2026.2.0 -- a newer s3fs forces fsspec past datasets' ceiling (ResolutionImpossible).
+  # This set is verified green against the mock-S3 suite alongside datasets.
+  "s3fs==2026.2.0",
   "aiobotocore==3.10.0",
   "moto[server]>=5.2.7,<5.3",
 ]
