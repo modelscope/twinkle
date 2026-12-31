@@ -5,6 +5,7 @@ import shutil
 import torch
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol, Tuple, Type, Union
 
@@ -13,7 +14,7 @@ from twinkle.data_format import InputFeature, ModelOutput
 from twinkle.hub import HubOperation
 from twinkle.loss.base import Loss
 from twinkle.metric import Metric
-from twinkle.model.tasks import get_task_spec_obj
+from twinkle.model.tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj, native_classification_head_spec
 from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor
@@ -132,6 +133,89 @@ def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> No
         key: value.contiguous()
         for key, value in state.items()
     }, os.path.join(checkpoint_dir, 'task_head.safetensors'))
+
+
+def split_head_adapter_key(key: str, head_names) -> Optional[Tuple[str, str]]:
+    """ ``(head_name, relative_key)`` for a unified head checkpoint key, else None.
+
+    The one save/load convention for heads stored as PEFT modules_to_save keys: the normalized
+    on-disk form ``base_model.model.<head>.<weight|bias>`` and the raw wrapper form
+    ``...<head>.modules_to_save.<adapter>.<rel...>`` (whole subtree, decision submodules included).
+    A wrapper-form key outside ``head_names`` raises -- silently dropping it would lose weights.
+    """
+    if '.modules_to_save.' in key:
+        before, after = key.split('.modules_to_save.', 1)
+        head_name = before.split('.')[-1]
+        if head_name not in head_names:
+            raise ValueError(f'modules_to_save module {head_name!r} (key {key!r}) is not a classification/scoring '
+                             'head; only head modules_to_save keys ride the task-head slot.')
+        rel = after.split('.', 1)[1] if '.' in after else ''
+        if not rel:
+            raise ValueError(f'head modules_to_save key {key!r} has no parameter/buffer leaf under the head module.')
+        return head_name, rel
+    if key.startswith('base_model.model.'):
+        parts = key.split('.')
+        # The head name sits right after the base_model.model. prefix (parts[2]); the rest is the
+        # relative subtree -- a shallow SeqClsHead leaf (score.weight) or a decision head's whole
+        # submodule tree (scoring_head.mlp.weight). A LoRA pair on a head-named module is NOT a
+        # modules_to_save head key and must stay with the adapter's LoRA weights.
+        if len(parts) >= 4:
+            head_name, rel = parts[2], '.'.join(parts[3:])
+            if head_name in head_names and '.lora_' not in key and 'lora_embedding' not in key:
+                return head_name, rel
+    return None
+
+
+def split_head_adapter_state(weights: Dict[str, Any], head_names=ALL_HEAD_MODULE_NAMES) -> Dict[str, Any]:
+    """``{relative_key: tensor}`` for the head keys of an adapter state dict (:func:`split_head_adapter_key`
+    on every key). The relative keys name the head's own tensors, so one dict restores into an attached
+    head or a bound task-head slot alike."""
+    lifted = {}
+    for key, value in weights.items():
+        split = split_head_adapter_key(key, head_names)
+        if split is not None:
+            lifted[split[1]] = value
+    return lifted
+
+
+def read_head_adapter_state(adapter_dir: str, head_names=ALL_HEAD_MODULE_NAMES) -> Dict[str, Any]:
+    """:func:`split_head_adapter_state` of ``<adapter_dir>/adapter_model.safetensors``, reading only the
+    head tensors. ``{}`` when the adapter carries no head keys."""
+    path = os.path.join(adapter_dir, 'adapter_model.safetensors')
+    if not os.path.isfile(path):
+        return {}
+    from safetensors import safe_open
+
+    lifted = {}
+    with safe_open(path, framework='pt') as f:
+        for key in f.keys():
+            split = split_head_adapter_key(key, head_names)
+            if split is not None:
+                lifted[split[1]] = f.get_tensor(key)
+    return lifted
+
+
+def accept_head_modules_to_save(config, task: Optional[str]) -> None:
+    """Multi-tenant hosts: a LoRA config's ``modules_to_save`` naming only readout heads is accepted on a
+    task that binds a head -- the head rides the tenant's task-head slot, so drop the names and let the
+    load restore the head weights from the adapter. Any other module, or a head on a head-less task,
+    is refused."""
+    if not config.modules_to_save:
+        return
+    other = [name for name in config.modules_to_save if name not in ALL_HEAD_MODULE_NAMES]
+    binds_head = task is not None and get_task_spec_obj(task).row().readout
+    if other or not binds_head:
+        raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
+    config.modules_to_save = None
+
+
+def with_head_modules_to_save(config, head_module_names: List[str]):
+    """A copy of the PEFT ``config`` whose ``modules_to_save`` also names ``head_module_names`` (the
+    attached readout head unified into the adapter's keys); the input config is left untouched."""
+    from dataclasses import replace
+
+    existing = list(config.modules_to_save or [])
+    return replace(config, modules_to_save=existing + [n for n in head_module_names if n not in existing])
 
 
 def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
@@ -684,6 +768,13 @@ class TrainableModel(ABC):
             return head if head is not None else getattr(host, 'scoring_head', None)
         return heads.get(adapter_name)
 
+    def _params_read_scope(self, params):
+        """Hold ``params`` fully readable for the reads made inside the block.
+
+        A strategy that partitions parameters (DeepSpeed ZeRO-3) gathers them on entry and re-partitions
+        on exit; the default leaves them as they are."""
+        return nullcontext()
+
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The head's parameters and calibration buffers under slot-independent keys.
 
@@ -692,10 +783,12 @@ class TrainableModel(ABC):
         head = self._attached_head(adapter_name)
         if head is None:
             return {}
-        return {
-            f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
-            for name, tensor in chain(head.named_parameters(), head.named_buffers())
-        }
+        tensors = list(chain(head.named_parameters(), head.named_buffers()))
+        with self._params_read_scope([tensor for _name, tensor in tensors]):
+            return {
+                f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
+                for name, tensor in tensors
+            }
 
     def _task_head_carries_on_this_rank(self) -> bool:
         """Whether THIS rank is expected to hold the head at all. True by default;
@@ -788,6 +881,76 @@ class TrainableModel(ABC):
             values[name] = value.tolist()
             writes.append((buffer, value))
         return {'temperatures': values}, writes
+
+    def _task_head_adapter_keys(self, adapter_name: Optional[str], head_state: Dict[str, Any]) -> tuple:
+        """Convert an attached readout head's ``task_head.*`` snapshot into the PEFT ``modules_to_save``
+        keys a native-head adapter stores, so a remote-attached checkpoint is key-identical to the
+        local native one. Returns ``(extra_adapter_state, modules_to_save_names)``; ``({}, [])`` for a
+        head-less task. Load-side inverse: :func:`split_head_adapter_key`.
+
+        A standard SeqClsHead writes its classifier Linear under the family's native head name
+        (``score`` for Qwen3_5), shallow weight/bias leaves. A decision / custom head writes its WHOLE
+        subtree (params AND non-persistent calibration buffers) under the canonical ``scoring_head``
+        name; the slot export already excludes the ``_output_embeddings`` alias (not a registered
+        submodule), so no backbone vocab copy lands here. Both normalize the wrapper segments away,
+        exactly as ``normalize_adapter_keys`` renders a native ``modules_to_save`` head."""
+        if not head_state:
+            return {}, []
+        from twinkle.module.head import SeqClsHead
+        head = self._attached_head(adapter_name)
+        if isinstance(head, SeqClsHead):
+            spec = native_classification_head_spec(self.hf_config)
+            save_name = spec['name'] if spec is not None else 'classifier'
+            extra = {}
+            for key, value in head_state.items():
+                leaf = key[len('task_head.'):].split('.')[-1]
+                extra[f'base_model.model.{save_name}.{leaf}'] = value
+            # Register only the head name actually written: vLLM's modules_to_save whitelist is
+            # ['classifier', 'score'], so listing every native head name (incl. output_layer) would
+            # make the checkpoint unloadable there. The family's own head name is the one that rides.
+            return extra, [save_name]
+        # decision / custom head: the whole subtree rides under scoring_head (its canonical mount).
+        extra = {f'base_model.model.scoring_head.{key[len("task_head."):]}': value for key, value in head_state.items()}
+        return extra, ['scoring_head']
+
+    def _restore_head_adapter_keys(self, lifted: Dict[str, Any], adapter_name: Optional[str]) -> bool:
+        """Write unified head keys (``{relative_key: tensor}``, :func:`split_head_adapter_state`) into the
+        attached head / the adapter's bound task-head slot. False when there is nothing to restore or a
+        native-head model owns them (peft / the mcore bridge loads modules_to_save itself); head keys
+        on a host that carries no head for the adapter fail loudly."""
+        if not lifted:
+            return False
+        head = self._attached_head(adapter_name)
+        slots = self.task_head_slots
+        if head is None and slots is not None and adapter_name in slots.bindings:
+            head = slots.head_of(adapter_name, self._task_head_host())
+        if head is None and (slots is None or adapter_name not in slots.bindings):
+            if slots is not None:
+                raise ValueError(f'checkpoint contains task-head weights ({sorted(lifted)[:3]}...) but adapter '
+                                 f'{adapter_name!r} binds no task-head slot; the model and the checkpoint disagree '
+                                 'on the head task.')
+            # Single-model native head: peft / the mcore bridge loads modules_to_save itself.
+            return False
+        from twinkle.module.head import SeqClsHead
+
+        state = {}
+        for rel, value in lifted.items():
+            # A standard SeqClsHead wraps its Linear under 'classifier' (the disk name is the family's
+            # native head, e.g. score.weight -> classifier.weight); a decision head's subtree maps as is.
+            name = f'classifier.{rel.split(".")[-1]}' if isinstance(head, SeqClsHead) else rel
+            state[f'task_head.{name}'] = value
+        self._restore_task_head_state(adapter_name, state)
+        return True
+
+    def _load_task_head_from_adapter(self, checkpoint_dir: str, adapter_name: Optional[str]) -> bool:
+        """:meth:`_restore_head_adapter_keys` of the unified head keys in ``checkpoint_dir``'s adapter."""
+        return self._restore_head_adapter_keys(read_head_adapter_state(checkpoint_dir), adapter_name)
+
+    def _load_task_head(self, checkpoint_dir: str, adapter_name: Optional[str]) -> None:
+        """Restore a checkpoint's trained head: unified ``modules_to_save`` keys inside
+        adapter_model.safetensors first; a legacy ``task_head.safetensors`` sidecar as the fallback."""
+        if not self._load_task_head_from_adapter(checkpoint_dir, adapter_name):
+            self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
 
     def _save_task_head_checkpoint(self, checkpoint_dir: str, adapter_name: Optional[str]) -> None:
         """Gather the attached head on participating ranks and write it on the master."""
@@ -884,8 +1047,14 @@ class TrainableModel(ABC):
                     # values; a silent override would mask a stale parallel list.
                     raise ValueError(f'kwarg {field!r} is also set on the trajectories and disagrees; '
                                      'pass one of them, not two different values')
-        keys = InputProcessor.FEATURE_KEYS
-        features = [{key: value for key, value in row.items() if key in keys} for row in rows]
+        # The processor's model view is the text whitelist PLUS the family payload its template
+        # staged (decision_meta, target_probs, ...); the text whitelist alone would drop that
+        # payload here, before collate can read it, and the readout then sees no meta at all.
+        from twinkle.template.contract.encoding import model_payload_keys
+        features = []
+        for row in rows:
+            keys = InputProcessor.FEATURE_KEYS | model_payload_keys(row)
+            features.append({key: value for key, value in row.items() if key in keys})
         return (features if isinstance(inputs, list) else features[0]), kwargs
 
     # -- response-framed forward_only output (shared by both backends) ------------------

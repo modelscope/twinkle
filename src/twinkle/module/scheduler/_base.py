@@ -1,6 +1,37 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
+from twinkle.utils.logger import get_logger
+
+logger = get_logger()
+
+
+def restore_opt_param_scheduler(scheduler, state) -> None:
+    """Resume a megatron ``OptimizerParamScheduler`` under the NEW schedule horizon, as the torch-side
+    ``ScheduleShapeGuardMixin`` does.
+
+    Megatron defaults to use_checkpoint_opt_param_scheduler=True, so a finished cosine restores its
+    old decay horizon and pins every resumed step to min_lr. Rewrite the shape entries to the live plan
+    rather than dropping them: load_state_dict reads these keys unconditionally, and its closing
+    step(increment=num_steps) then re-applies lr at the restored point under that plan.
+    """
+    shape_aliases = {
+        'lr_decay_steps': ('end_iter', 'decay_steps', 'lr_decay_steps'),
+        'lr_warmup_steps': ('warmup_iter', 'warmup_steps', 'lr_warmup_steps'),
+        'wd_incr_steps': ('wd_incr_steps', ),
+    }
+    sd = dict(state)
+    for attr, aliases in shape_aliases.items():
+        live = getattr(scheduler, attr)
+        for key in aliases:
+            if key not in sd:
+                continue
+            if sd[key] != live:
+                logger.warning(f'Resume: checkpoint {key}={sd[key]} is discarded in favour of the new plan '
+                               f'{attr}={live}; the schedule horizon follows the current max_steps.')
+            sd[key] = live
+    scheduler.load_state_dict(sd)
+
 
 class ScheduleShapeGuardMixin:
     # Keep the schedule horizon out of state_dict so a resume rebuilt with a new max_steps keeps its

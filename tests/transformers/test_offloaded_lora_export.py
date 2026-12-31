@@ -17,6 +17,14 @@ from twinkle.model.transformers.transformers import TransformersModel
 from twinkle.utils.framework import Torch
 
 
+@pytest.fixture(autouse=True)
+def _pin_cpu_export_device(monkeypatch):
+    # These tests assert against CPU reference tensors. _get_weight_generator stages CPU weights
+    # onto Torch.get_device(); pin it to CPU so running on an accelerator runner does not move the
+    # exported weights off the reference device. The spawned distributed tests set their own device.
+    monkeypatch.setattr(Torch, 'get_device', lambda *a, **k: 'cpu')
+
+
 def _wrapper(model):
     strategy = NativeFSDPStrategy(enable_ep=False)
     strategy.unwrap_model = lambda module: module

@@ -72,6 +72,10 @@ def translate_chat_request(body: dict[str, Any]) -> tuple[dict[str, Any], str]:
     trajectory: dict[str, Any] = {'messages': messages}
     if body.get('tools'):
         trajectory['tools'] = body['tools']
+    # Rendering switches the caller's template applies (enable_thinking / preserve_thinking); the
+    # sampler's chat template reads them so served generation matches the caller's template.
+    if body.get('chat_template_kwargs'):
+        trajectory['chat_template_kwargs'] = body['chat_template_kwargs']
 
     sampling_params = _extract_sampling_params(body)
 

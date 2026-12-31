@@ -1,7 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 # Use the same math-verify parsing and equivalence check as AReaL.
 
-import logging
 import multiprocessing as mp
 import re
 import threading
@@ -9,8 +8,11 @@ from typing import Any, Dict, List
 
 from twinkle.data_format import ground_truth, last_assistant_text
 from twinkle.reward.base import Reward
+from twinkle.utils import get_logger
 
-logger = logging.getLogger(__name__)
+# Ray reward actors run with LOCAL_RANK=0 (the ray worker launcher pins it), so the default
+# master-only logger outputs here.
+logger = get_logger()
 
 
 def _extract_last_boxed(text: str) -> str:

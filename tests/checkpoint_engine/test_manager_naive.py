@@ -332,12 +332,16 @@ def test_sampler_receive_weights_selects_direct_or_checkpoint_stream(sampler_bac
         def __init__(self):
             self.loaded = None
             self.invalidated = False
+            self.synced_lora_name = None
 
         async def update_weights(self, weights, **kwargs):
             self.loaded = (list(weights), kwargs)
 
         def invalidate_synced_lora(self):
             self.invalidated = True
+
+        def take_pending_lora_tensors(self):
+            return None
 
     class _CheckpointEngine:
 

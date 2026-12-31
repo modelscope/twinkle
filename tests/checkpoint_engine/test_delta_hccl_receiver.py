@@ -493,7 +493,7 @@ def worker_cls(adapter, monkeypatch):
     monkeypatch.setitem(sys.modules, 'twinkle.sampler.vllm_sampler.delta.transfer_engine', adapter)
     monkeypatch.setattr(ext, 'set_death_signal', Mock())
     import twinkle.patch.vllm_lora_weights as lora
-    monkeypatch.setattr(lora, 'VLLMLoraWeights', lambda: (lambda _: None))
+    monkeypatch.setattr(lora, 'VLLMLoraWeights', lambda: (lambda *a, **k: None))
     return ext.TwinkleWorkerExtension
 
 

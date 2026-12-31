@@ -9,7 +9,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Union
 
 from .framework import Torch
-from .network import find_free_port, is_valid_ipv6_address
+from .network import is_valid_ipv6_address
 from .utils import has_signature_parameter
 
 if TYPE_CHECKING:
@@ -134,6 +134,7 @@ def pad_sequence_to_length(
 
 
 _CHUNKED_SELECTIVE_LOG_SOFTMAX = None
+_CHUNKED_VOCAB_PARALLEL_LOG_SOFTMAX = None
 
 
 @functools.lru_cache(maxsize=1)
@@ -189,7 +190,7 @@ def _chunked_selective_log_softmax_function():
             logsumexp = torch.logsumexp(chunk, dim=-1)
             selected = torch.gather(chunk, dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
             logps = selected - logsumexp
-            ctx.save_for_backward(logits, labels)
+            ctx.save_for_backward(logits, labels, logsumexp)
             ctx.compute_dtype = compute_dtype
             ctx.return_entropy = return_entropy
             if not return_entropy:
@@ -199,10 +200,12 @@ def _chunked_selective_log_softmax_function():
 
         @staticmethod
         def backward(ctx, *grad_outputs):
-            logits, labels = ctx.saved_tensors
+            logits, labels, logsumexp = ctx.saved_tensors
             compute_dtype = ctx.compute_dtype
             chunk = logits.to(compute_dtype)
-            probabilities = torch.softmax(chunk, dim=-1)
+            # The native logsumexp derivative is exp(z - lse); softmax(z) rounds differently in fp32,
+            # so a reference going through native autograd gets a different gradient.
+            probabilities = torch.exp(chunk - logsumexp.unsqueeze(-1))
             grad_logits = torch.zeros_like(chunk)
 
             grad_logps = grad_outputs[0]
@@ -218,13 +221,83 @@ def _chunked_selective_log_softmax_function():
                     grad_entropy = grad_entropy.to(compute_dtype).unsqueeze(-1)
                     # H(z) = logsumexp(z) - sum(softmax(z) * z)
                     # dH/dz = softmax(z) * (E_p[z] - z)
-                    expected = (probabilities * chunk).sum(dim=-1, keepdim=True)
-                    grad_logits.add_(probabilities * (grad_entropy * (expected - chunk)))
+                    soft = torch.softmax(chunk, dim=-1)
+                    expected = (soft * chunk).sum(dim=-1, keepdim=True)
+                    grad_logits.add_(soft * (grad_entropy * (expected - chunk)))
 
             return grad_logits.to(logits.dtype), None, None, None
 
     _CHUNKED_SELECTIVE_LOG_SOFTMAX = ChunkedSelectiveLogSoftmax
     return _CHUNKED_SELECTIVE_LOG_SOFTMAX
+
+
+def _chunked_vocab_parallel_log_softmax_function():
+    """Lazily build (once, cached) the vocab-parallel chunked log_softmax autograd function."""
+    global _CHUNKED_VOCAB_PARALLEL_LOG_SOFTMAX
+    if _CHUNKED_VOCAB_PARALLEL_LOG_SOFTMAX is not None:
+        return _CHUNKED_VOCAB_PARALLEL_LOG_SOFTMAX
+    import torch
+
+    class ChunkedVocabParallelLogSoftmax(torch.autograd.Function):
+        """One row-chunk of vocab-parallel ``log_softmax -> gather`` that recomputes in backward.
+
+        Only the original-dtype logits chunk and labels are saved (no full-vocab FP32 softmax stays
+        resident), bounding forward and backward peak memory at long sequence lengths under TP>1.
+        The vocab-shard softmax denominator and the predicted logit are reduced over the TP group,
+        matching megatron's fused_vocab_parallel_cross_entropy math (logp = z[label] - logsumexp(z)).
+        """
+
+        @staticmethod
+        def forward(ctx, logits, labels, tp_group, compute_dtype):
+            import torch.distributed as dist
+            from megatron.core.tensor_parallel.utils import VocabUtility
+            z = logits.to(compute_dtype)
+            partition = z.shape[-1]
+            vocab_start, vocab_end = VocabUtility.vocab_range_from_per_partition_vocab_size(
+                partition, tp_group.rank(), tp_group.size())
+            global_max = z.max(dim=-1).values.clone()
+            dist.all_reduce(global_max, op=dist.ReduceOp.MAX, group=tp_group)
+            exp = (z - global_max.unsqueeze(-1)).exp()
+            local_sum = exp.sum(dim=-1)
+            in_shard = (labels >= vocab_start) & (labels < vocab_end)
+            local_idx = (labels - vocab_start).clamp(min=0, max=partition - 1)
+            predicted_local = torch.gather(z, dim=-1, index=local_idx.unsqueeze(-1)).squeeze(-1) * in_shard
+            # Batch predicted-logit and sum-exp into one SUM all-reduce (megatron-style).
+            batched = torch.cat((predicted_local, local_sum))
+            dist.all_reduce(batched, op=dist.ReduceOp.SUM, group=tp_group)
+            predicted_global, global_sum = torch.split(batched, batched.shape[0] // 2)
+            logps = predicted_global - global_max - global_sum.log()
+            ctx.save_for_backward(logits, labels)
+            ctx.tp_group = tp_group
+            ctx.compute_dtype = compute_dtype
+            ctx.vocab_start = vocab_start
+            ctx.vocab_end = vocab_end
+            return logps
+
+        @staticmethod
+        def backward(ctx, grad_output):
+            import torch.distributed as dist
+            logits, labels = ctx.saved_tensors
+            compute_dtype = ctx.compute_dtype
+            tp_group = ctx.tp_group
+            z = logits.to(compute_dtype)
+            partition = z.shape[-1]
+            global_max = z.max(dim=-1).values.clone()
+            dist.all_reduce(global_max, op=dist.ReduceOp.MAX, group=tp_group)
+            exp = (z - global_max.unsqueeze(-1)).exp()
+            global_sum = exp.sum(dim=-1).clone()
+            dist.all_reduce(global_sum, op=dist.ReduceOp.SUM, group=tp_group)
+            softmax = exp / global_sum.unsqueeze(-1)
+            grad = grad_output.to(compute_dtype)
+            # d/dz (z[label] - logsumexp(z)) = onehot(label) - softmax(z), restricted to this shard.
+            grad_logits = -(softmax * grad.unsqueeze(-1))
+            in_shard = (labels >= ctx.vocab_start) & (labels < ctx.vocab_end)
+            local_idx = (labels - ctx.vocab_start).clamp(min=0, max=partition - 1)
+            grad_logits.scatter_add_(dim=-1, index=local_idx.unsqueeze(-1), src=(grad * in_shard).unsqueeze(-1))
+            return grad_logits.to(logits.dtype), None, None, None
+
+    _CHUNKED_VOCAB_PARALLEL_LOG_SOFTMAX = ChunkedVocabParallelLogSoftmax
+    return _CHUNKED_VOCAB_PARALLEL_LOG_SOFTMAX
 
 
 def bits_fingerprint(tensor: 'torch.Tensor', block: int = 1 << 24, *, order_sensitive: bool = False) -> List[int]:
@@ -310,8 +383,9 @@ def selective_log_softmax(logits, index, return_entropy: bool = False, vocab_par
             raise NotImplementedError('selective_log_softmax(return_entropy=True) is not supported '
                                       'under vocab tensor parallelism (TP>1).')
         try:
-            # clone to avoid modifying the original logits
-            return _vocab_parallel_selective_log_softmax(logits.clone(), index)
+            # Row-chunked vocab-parallel logps: saves only original-dtype logits and recomputes the
+            # softmax in backward, so no full-vocab FP32 tensor stays resident (long-sequence TP>1).
+            return _vocab_parallel_selective_log_softmax(logits, index)
         except (ImportError, AssertionError, OSError):
             pass
 
@@ -542,11 +616,23 @@ def _vocab_parallel_selective_log_softmax(
     logits: 'torch.Tensor',
     index: 'torch.Tensor',
 ) -> 'torch.Tensor':
+    import torch
     from megatron.core import mpu
-    from megatron.core.fusions.fused_cross_entropy import fused_vocab_parallel_cross_entropy
     tp_group = mpu.get_tensor_model_parallel_group()
-
-    return -fused_vocab_parallel_cross_entropy(logits, index, tp_group)
+    vocab_size = logits.shape[-1]
+    flat_logits = logits.reshape(-1, vocab_size)
+    flat_index = index.reshape(-1)
+    compute_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+    element_size = torch.empty((), dtype=compute_dtype).element_size()
+    # Forward holds a FP32 logits copy plus exp simultaneously; bound their sum to 64 MB per chunk.
+    temporary_bytes = 64 << 20
+    chunk_rows = max(1, temporary_bytes // (2 * vocab_size * element_size))
+    chunk_function = _chunked_vocab_parallel_log_softmax_function()
+    logps = []
+    for start in range(0, flat_logits.shape[0], chunk_rows):
+        stop = min(start + chunk_rows, flat_logits.shape[0])
+        logps.append(chunk_function.apply(flat_logits[start:stop], flat_index[start:stop], tp_group, compute_dtype))
+    return torch.cat(logps).reshape(index.shape)
 
 
 def stateless_init_process_group(
@@ -668,7 +754,9 @@ def ensure_default_process_group(force: bool = False, should_bind_device_id=None
         os.environ['RANK'] = '0'
         os.environ['WORLD_SIZE'] = '1'
         os.environ.setdefault('MASTER_ADDR', '127.0.0.1')
-        os.environ.setdefault('MASTER_PORT', str(find_free_port()))
+        from .parallel import find_free_master_port
+
+        os.environ.setdefault('MASTER_PORT', str(find_free_master_port()))
     Torch.set_device()
     backend = Platform.device_backend()
     if Platform.get_platform().ensures_socket_env():
@@ -759,16 +847,19 @@ def gather_cp_load_balanced(
     cp_group,
     seq_dim: int = 1,
     cu_seqlens: Optional['torch.Tensor'] = None,
+    cp_partition_mode: str = 'zigzag',
 ) -> 'torch.Tensor':
-    """All-gather a CP-load-balanced shard along ``seq_dim`` into the full sequence.
+    """All-gather a CP shard along ``seq_dim`` into the full sequence.
 
-    Inverse of :func:`split_cp_inputs`: rank ``r`` holds chunks ``[r, 2*cp - r - 1]`` of each
-    segment's ``2*cp`` chunks. ``cu_seqlens`` must be the FULL-sequence cumulative lengths
+    Inverse of :func:`split_cp_inputs`: the shards are put back where
+    ``mcore_bridge``'s ``ContextParallelPartition`` says this rank's rows came from.
+    ``cu_seqlens`` must be the FULL-sequence cumulative lengths
     (``packed_seq_params.cu_seqlens_q``) for multi-segment packed batches, else the gather is
     scrambled; ``None`` only for the single-segment case. The local rank's slice keeps
     autograd; other ranks' slices are detached.
     """
     import torch
+    from mcore_bridge.utils.megatron_utils import ContextParallelPartition, cp_segments
     cp_size = cp_group.size()
     if cp_size <= 1:
         return tensor
@@ -776,63 +867,26 @@ def gather_cp_load_balanced(
     gathered = [torch.empty_like(tensor) for _ in range(cp_size)]
     torch.distributed.all_gather(gathered, tensor.contiguous(), group=cp_group)
     gathered[cp_rank] = tensor
-    seq_local = tensor.shape[seq_dim]
-    full_seq = seq_local * cp_size
-    out_shape = list(tensor.shape)
-    out_shape[seq_dim] = full_seq
-    output = tensor.new_empty(*out_shape)
-
-    if cu_seqlens is None or int(cu_seqlens.shape[0]) <= 2:
-        seg_bounds = [(0, full_seq)]
-    else:
-        cu_list = [int(x) for x in cu_seqlens.tolist()]
-        seg_bounds = list(zip(cu_list[:-1], cu_list[1:]))
-
-    local_offset = 0
-    for s_start, s_end in seg_bounds:
-        seg_full_len = s_end - s_start
-        seg_chunk_len = seg_full_len // (2 * cp_size)
-        seg_local_len = seg_full_len // cp_size
-        seg_half_local = seg_local_len // 2
-        for j in range(cp_size):
-            o = gathered[j]
-            rev = 2 * cp_size - j - 1
-            front_g = [slice(None)] * tensor.ndim
-            back_g = [slice(None)] * tensor.ndim
-            front_l = [slice(None)] * tensor.ndim
-            back_l = [slice(None)] * tensor.ndim
-            front_g[seq_dim] = slice(s_start + j * seg_chunk_len, s_start + (j + 1) * seg_chunk_len)
-            back_g[seq_dim] = slice(s_start + rev * seg_chunk_len, s_start + (rev + 1) * seg_chunk_len)
-            front_l[seq_dim] = slice(local_offset, local_offset + seg_half_local)
-            back_l[seq_dim] = slice(local_offset + seg_half_local, local_offset + seg_local_len)
-            output[tuple(front_g)] = o[tuple(front_l)]
-            output[tuple(back_g)] = o[tuple(back_l)]
-        local_offset += seg_local_len
-    return output
+    total = tensor.shape[seq_dim] * cp_size
+    return ContextParallelPartition.of(cp_partition_mode).assemble(
+        torch.cat(gathered, dim=seq_dim), seq_dim, cp_segments(cu_seqlens, total), total, cp_size)
 
 
-def split_cp_inputs(inputs: 'torch.Tensor', cu_seqlens: Optional['torch.Tensor'], dim: int):
-    import torch
-    from megatron.core import mpu
-    if dim < 0:
-        dim = (dim + inputs.ndim) % inputs.ndim
-    new_inputs = []
-    cp_size = mpu.get_context_parallel_world_size()
-    cp_rank = mpu.get_context_parallel_rank()
-    for i in range(1 if cu_seqlens is None else (cu_seqlens.shape[0] - 1)):
-        if cu_seqlens is None:
-            val = inputs
-        else:
-            slices = [slice(None)] * inputs.ndim
-            slices[dim] = slice(cu_seqlens[i], cu_seqlens[i + 1])
-            val = inputs[tuple(slices)]
-        view_shape = (*inputs.shape[:dim], 2 * cp_size, val.shape[dim] // (2 * cp_size), *inputs.shape[dim + 1:])
-        val = val.view(view_shape)
-        index = torch.tensor([cp_rank, (2 * cp_size - cp_rank - 1)], device=inputs.device, dtype=torch.long)
-        val = val.index_select(dim, index)
-        view_shape = (*inputs.shape[:dim], -1, *inputs.shape[dim + 1:])
-        new_inputs.append(val.view(view_shape))
-    return torch.cat(new_inputs, dim=dim)
+def split_cp_inputs(
+    inputs: 'torch.Tensor',
+    cu_seqlens: Optional['torch.Tensor'],
+    dim: int,
+    cp_size: Optional[int] = None,
+    cp_rank: Optional[int] = None,
+    cp_partition_mode: str = 'zigzag',
+):
+    """This rank's shard of a (packed) token column: the one split the data pipeline and the model-side
+    re-splits share, laid out by ``mcore_bridge``'s ``ContextParallelPartition``.
+    ``cp_size``/``cp_rank`` default to the megatron groups; the data pipeline, which runs before mpu
+    is initialised, passes its device mesh values.
+    """
+    from mcore_bridge import split_cp_inputs as split_cp_rows
+    return split_cp_rows(inputs, cu_seqlens, dim, cp_partition_mode, cp_size, cp_rank)
 
 
 def get_length_grouped_indices(lengths, batch_size, mega_batch_mult=None, generator=None):

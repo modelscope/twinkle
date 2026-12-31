@@ -27,7 +27,10 @@ _SUFFIX_TO_SGLANG = {
     'in_proj_a': 'in_proj_ba',
 }
 
-_LORA_KEY_RE = re.compile(r'\.([A-Za-z_]+)\.lora_([AB])\.')
+# Leaf names are Python identifiers, not just letters: mcore spells the MLP/expert projections
+# linear_fc1 / linear_fc2, and a letters-only class drops their factors from the declared targets
+# while the weights still ship, so the engine silently serves a different policy than the trainer.
+_LORA_KEY_RE = re.compile(r'\.([A-Za-z_][A-Za-z0-9_]*)\.lora_([AB])\.')
 
 
 def trained_suffixes(state_dict_keys) -> list[str]:

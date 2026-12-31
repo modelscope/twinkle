@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 from twinkle.data_format import LossOutput
 from .grpo import GRPOLoss
+from .utils import reference_kl_per_token
 
 if TYPE_CHECKING:
     import torch
@@ -57,7 +58,7 @@ class GeoMeanLoss(GRPOLoss):
 
         # Optional KL penalty (global token-mean, consistent with base class)
         if self.beta > 0.0 and ref_logps is not None:
-            per_token_kl = (torch.exp(ref_logps - logps) - (ref_logps - logps) - 1)
+            per_token_kl = reference_kl_per_token(ref_logps, logps)
             kl_loss = (per_token_kl * loss_mask).sum() / loss_mask.sum().clamp(min=1.0)
             loss = loss + self.beta * kl_loss
 

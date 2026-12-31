@@ -97,6 +97,7 @@ def test_lazy_wrapping_rebinds_each_tenants_optimizer_without_other_parameters(t
                               _enable_expert_parallel=False, sp_strategy=None,
                               _maybe_apply_expert_parallel=lambda: None, _ensure_sp_strategy=lambda: None,
                               _ensure_gdn_padding_free_patch=lambda: None,
+                              _settle_hub_kernels=lambda: None,
                               _rebind_lr_scheduler=TransformersModel._rebind_lr_scheduler,
                               register_mm_forward_hook=lambda group: None)
     # An instance method, unlike the static _rebind_lr_scheduler above: the shell is not a

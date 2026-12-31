@@ -24,3 +24,15 @@ def require_whole_pairs(rows: int, what: str = 'chosen/rejected pairs') -> None:
     assert rows % 2 == 0, (
         f'This data-parallel rank received only {rows} rows, which cannot form whole {what}. '
         'The batch has too few records for the number of data-parallel ranks; send at least one pair per rank.')
+
+
+def reference_kl_per_token(ref_logps, logps):
+    """Per-token reference KL, the k3 estimator ``exp(d) - d - 1`` with ``d = ref_logps - logps``.
+
+    ``expm1`` keeps a small log-prob difference from rounding to zero in fp32; the clamps bound the
+    exponential and keep a negative round-off from reaching the loss.
+    """
+    import torch
+
+    d = torch.clamp(ref_logps - logps, min=-20.0, max=20.0)
+    return torch.clamp(torch.expm1(d) - d, min=-10.0, max=10.0)

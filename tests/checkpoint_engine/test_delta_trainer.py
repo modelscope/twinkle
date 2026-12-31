@@ -266,6 +266,9 @@ def _renamed_model(weights):
     from transformers.conversion_mapping import WeightRenaming
 
     renaming = WeightRenaming(source_patterns='checkpoint', target_patterns='internal')
+    # The export reversion only replays conversions that matched at load; mark this renaming as
+    # applied so the double mirrors a model whose from_pretrained actually renamed checkpoint.* keys.
+    renaming._was_used = True
     return SimpleNamespace(state_dict=lambda: weights, config=SimpleNamespace(), named_modules=lambda: [],
                            _weight_conversions=[renaming], parameters=lambda: iter(weights.values()))
 

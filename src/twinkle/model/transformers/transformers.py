@@ -36,7 +36,7 @@ from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import Accuracy, LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, set_vision_tower_checkpointing,
-                                stage_checkpoint_args, write_task_head_checkpoint)
+                                stage_checkpoint_args, with_head_modules_to_save, write_task_head_checkpoint)
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, global_loss_normalizer,
                                        merge_micro_batch_outputs, plan_micro_batches, sample_mean_micro_batch_scales,
                                        select_batch, slice_loss_kwargs)
@@ -61,7 +61,7 @@ from twinkle.utils.framework import Torch
 from twinkle.utils.grad_clip import normalize_and_clip_grad_norm
 from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import is_remote_url, to_local, write_dir
-from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from twinkle.utils.transformers_utils import (_full_param_shape, convert_weight_keys, ensure_input_embedding_vocab,
                                               filter_from_config_kwargs, revert_weight_chunks, unwrap_tokenizer)
 
@@ -904,10 +904,26 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             prepare(self.strategy.unwrap_model(self.model), self.strategy)
         self._model_prepared = True
 
+    def _settle_hub_kernels(self) -> None:
+        """Complete hub kernelization once, before the first scoring forward.
+
+        transformers kernelizes on a train-mode flip and does not uninstall on the way back, so a
+        model loaded in inference mode scores the first old-logp batch on the torch reference while
+        the training pass already runs the fused kernel (measured max|delta logp| 1.822 on Qwen3.5).
+        One flip here, restoring the previous mode, puts both lanes on the kernel path.
+        """
+        model = self.model.get_base_model() if isinstance(self.model, PeftModel) else self.model
+        if not getattr(model, 'use_kernels', False):
+            return
+        was_training = model.training
+        model.train(True)
+        model.train(was_training)
+
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
             # Tuning has established requires_grad; placement must finish before EP/FSDP captures state.
             self._prepare_model_for_training()
+            self._settle_hub_kernels()
             optimizer_groups = [og for og in self.optimizer_group.values() if og.optimizer is not None]
             self.strategy.capture_pre_ep_state_if_needed(self.model, enable_ep=self._enable_expert_parallel)
             self._maybe_apply_expert_parallel()
@@ -2998,6 +3014,16 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             is_master = Platform.is_master()
             tokenizer = self._checkpoint_processor(adapter_name) if is_master else None
             peft_config = model.peft_config[adapter_name] if is_master and is_peft else None
+            # Unify the attached classification head into the adapter's modules_to_save keys so the
+            # checkpoint matches a native-head adapter (local == remote); the sidecar is then redundant.
+            head_adapter_keys, head_module_names = self._task_head_adapter_keys(adapter_name, head_state)
+            # Those keys are base_model.model.* adapter keys, so they only belong in a PEFT checkpoint;
+            # a full-model save keeps the model's own state_dict plus the task_head sidecar.
+            head_rides_adapter = is_peft and bool(head_adapter_keys)
+            if head_rides_adapter:
+                processed_state_dict = {**processed_state_dict, **head_adapter_keys}
+                if peft_config is not None:
+                    peft_config = with_head_modules_to_save(peft_config, head_module_names)
 
             # Optimizer/scheduler/scaler/rng state goes through the strategy's save protocol (collectives),
             # so it stays synchronous; async only offloads the staged weight/tokenizer/trainer-state I/O.
@@ -3042,7 +3068,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
                             f'{checkpoint_dir} has {len(prefixed)} prefixed key(s) '
                             f'(e.g. {sorted(prefixed)[:3]}); native transformers / vLLM may fail to load it.')
                 tokenizer.save_pretrained(checkpoint_dir)
-                write_task_head_checkpoint(checkpoint_dir, head_state)
+                if not head_rides_adapter:
+                    write_task_head_checkpoint(checkpoint_dir, head_state)
                 stage_checkpoint_args(output_dir, lease)
                 for write in deferred:
                     write()
@@ -3219,7 +3246,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             state_dict = _read_hf_state_dict(checkpoint_dir)
             state_dict = convert_checkpoint_keys_to_runtime(model, state_dict)
             self.strategy.load_full_state_dict(self.model, state_dict)
-        self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+        # A native-head model leaves the unified keys to peft (already loaded).
+        self._load_task_head(checkpoint_dir, adapter_name)
 
         if load_optimizer:
             self._load_optimizer(checkpoint_dir, adapter_name=adapter_name)
@@ -3385,7 +3413,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
 
     # lazy_collect=False + sync=True: the driver consumes the returned training-state dict immediately
     # (loop.resume() subscripts state['cur_step']); a lazy handle would return an un-collected callable.
-    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
+    # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable:
+    # a 132 GiB DeepSpeed checkpoint over NFS needs ~75 min (check_ckpt_list reads it once, load again).
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=resume_timeout_s())
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.get('adapter_name', '')
@@ -3441,7 +3471,11 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         # or a single LoraConfig.  Normalize to a single config.
         if isinstance(config, dict):
             config = config.get(adapter_name, next(iter(config.values())))
-        return config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
+        # PEFT itself declares stacked-parameter targets through target_parameters, which is the fused
+        # (3D) MoE form, so the sampler can forward the tensors without inspecting any key.
+        _peft_config['moe_lora_fused'] = bool(getattr(config, 'target_parameters', None))
+        return _peft_config
 
     @remote_function(collect='first', lazy_collect=False)
     @timed
@@ -3536,9 +3570,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         if attach_head:
             self._add_task_head(adapter_name, task or 'decision', task_head_loader, num_labels)
             if isinstance(config_or_dir, str):
-                # A checkpoint directory may carry the trained head beside its LoRA weights: restore
-                # it now, so adding the adapter from a directory is complete without a second load.
-                self._load_task_head_checkpoint(config_or_dir, adapter_name)
+                # A checkpoint directory may carry the trained head: restore it now, so adding the
+                # adapter from a directory is complete without a second load.
+                self._load_task_head(config_or_dir, adapter_name)
         # peft's mark-only-adapters sweep froze a head attached before the wrap; re-activation rules
         # live on the task's spec (a no-op for models without that task's component).
         get_task_spec_obj(task or 'decision').reactivate(self.model)
@@ -3553,6 +3587,9 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         """The module the heads hang on: the unwrapped model -- the same object
         ``head_for`` resolves heads on at forward time."""
         return self.strategy.unwrap_model(self.model)
+
+    def _params_read_scope(self, params):
+        return self.strategy.params_for_read(self.model, params)
 
     def _task_head_is_master(self) -> bool:
         return Platform.is_master()
