@@ -7,7 +7,7 @@ with fused experts (TEGroupedLinear) it must refuse an adapter whose expert expa
 mounted nothing (the attention-only silent miss). The positive case proves all-linear really covers
 the MoE experts on a tiny Qwen3Moe checkpoint converted by mcore-bridge; the negative case sabotages
 the target expansion (test-local monkeypatch, product code untouched), asserts the sabotage is
-installed, and requires the ValueError. Restoring the expansion must turn the mount green again.
+installed, and requires the ValueError. The positive case doubles as the restore check.
 
 The oracle walks the built module tree and counts expert LoraParallelLinear wrappers both by the
 ``is_expert`` flag and by the ``.experts.`` module path, independent of the expansion function.
@@ -180,18 +180,6 @@ def test_all_linear_missing_experts_fails_loudly(tiny_moe_dir, local_mesh, audit
     assert len(audit_lines) == 1 and 'adapter=audit_neg' in audit_lines[0], audit_lines
     log_total, log_expert, log_grouped = _parse_audit(audit_lines[0])
     assert log_expert == 0 and log_grouped is True and log_total > 0, audit_lines
-    total, expert_flag, expert_name, grouped_any, grouped_base = _oracle(model)
     # Attention-only adapter mounted; the fused experts remain bare TEGroupedLinear (grouped_any).
-    assert (total, expert_flag, expert_name, grouped_any, grouped_base) == (log_total, 0, 0, True, False)
-
-    # Restore: with the real expansion back, the same all-linear request must mount experts again.
-    monkeypatch.undo()
-    assert MegatronModel.get_target_modules is original, 'sabotage not restored'
-    audit_lines.clear()
-    restored_model = _build_model(tiny_moe_dir)
-    restored_model.add_adapter_to_model('audit_restore',
-                                        LoraConfig(r=4, lora_alpha=8, target_modules='all-linear'))
-    r_total, r_expert_flag, r_expert_name, r_grouped_any, r_grouped_base = _oracle(restored_model)
-    assert r_expert_flag > 0 and r_expert_name == r_expert_flag and r_grouped_base, _oracle(restored_model)
-    assert len(audit_lines) == 1 and 'adapter=audit_restore' in audit_lines[0], audit_lines
-    assert _parse_audit(audit_lines[0]) == (r_total, r_expert_flag, r_grouped_any)
+    # The positive mount on the same fixture is test_all_linear_lora_mounts_moe_experts.
+    assert _oracle(model) == (log_total, 0, 0, True, False)

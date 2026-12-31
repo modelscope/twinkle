@@ -161,10 +161,8 @@ class TestFindAllLinears:
         assert found == {'q_proj', 'k_proj'}
         for excluded in ('self_attn', 'base_layer', 'lora_A', 'lora_B'):
             assert excluded not in found
-
-    def test_without_include_adapted_the_wrapper_is_invisible(self):
-        # Default narrowing on a patched model sees only the still-plain linear.
-        assert set(find_all_linears(self._patched_model())) == {'k_proj'}
+        # Default narrowing on the same patched model sees only the still-plain linear.
+        assert set(find_all_linears(model)) == {'k_proj'}
 
 
 class TestFindNormAndEmbedding:

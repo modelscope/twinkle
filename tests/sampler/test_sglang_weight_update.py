@@ -347,37 +347,28 @@ def test_generate_request_gates_return_prompt_token_ids(monkeypatch, req_cls, ex
         sglang_engine._generate_request_field_names.cache_clear()
 
 
-def test_prompt_token_ids_fallback_recovers_media_expanded_ids():
-    # Old SGLang without return_prompt_token_ids: outputs carry no prompt_token_ids, but the input
-    # logprobs reveal the media-expanded ids (longer than the requested text ids).
+def test_prompt_token_ids_resolution_order():
+    """_prompt_token_ids prefers ids SGLang returned, then the requested ids (recovered from the
+    input logprobs when media expanded them), and only tokenizes the prompt when nothing was requested."""
     engine = object.__new__(sglang_engine.SGLangEngine)
     outputs = [{'meta_info': {}}]
     requested_ids = [1, 2, 3]
-    first_meta = {'input_token_logprobs': [(None, 11, None), (-0.5, 12, 'a'), (-0.1, 13, 'b'),
-                                           (-0.2, 14, 'c'), (-0.3, 15, 'd')]}
-    got = asyncio.run(engine._prompt_token_ids(outputs, requested_ids, first_meta, 'prompt'))
-    assert got == [11, 12, 13, 14, 15]
 
+    async def resolve(outs, requested, first_meta):
+        return await engine._prompt_token_ids(outs, requested, first_meta, 'prompt')
 
-def test_prompt_token_ids_fallback_keeps_ids_when_not_expanded():
-    engine = object.__new__(sglang_engine.SGLangEngine)
-    outputs = [{'meta_info': {}}]
-    requested_ids = [1, 2, 3]
-    # Same length as requested -> no media expansion; keep the requested ids.
-    first_meta = {'input_token_logprobs': [(None, 1, None), (-0.5, 2, 'a'), (-0.1, 3, 'b')]}
-    got = asyncio.run(engine._prompt_token_ids(outputs, requested_ids, first_meta, 'prompt'))
-    assert got == [1, 2, 3]
-    # No input logprobs at all -> also keep the requested ids.
-    got = asyncio.run(engine._prompt_token_ids(outputs, requested_ids, {}, 'prompt'))
-    assert got == [1, 2, 3]
-
-
-def test_prompt_token_ids_prefers_returned_ids_and_tokenizer():
-    engine = object.__new__(sglang_engine.SGLangEngine)
     # New SGLang returns prompt_token_ids directly.
-    got = asyncio.run(engine._prompt_token_ids([{'prompt_token_ids': [7, 8, 9]}], [1, 2], {}, 'prompt'))
-    assert got == [7, 8, 9]
+    assert asyncio.run(resolve([{'prompt_token_ids': [7, 8, 9]}], [1, 2], {})) == [7, 8, 9]
     # No requested ids and no returned ids -> tokenize the prompt.
     engine._tokenizer = SimpleNamespace(encode=lambda prompt, add_special_tokens: [9, 9])
-    got = asyncio.run(engine._prompt_token_ids([{'meta_info': {}}], None, {}, 'prompt'))
-    assert got == [9, 9]
+    assert asyncio.run(resolve(outputs, None, {})) == [9, 9]
+    # Old SGLang: the input logprobs reveal media-expanded ids (longer than the requested text ids).
+    expanded_meta = {
+        'input_token_logprobs': [(None, 11, None), (-0.5, 12, 'a'), (-0.1, 13, 'b'), (-0.2, 14, 'c'),
+                                 (-0.3, 15, 'd')]
+    }
+    assert asyncio.run(resolve(outputs, requested_ids, expanded_meta)) == [11, 12, 13, 14, 15]
+    # Same length as requested -> no media expansion; keep the requested ids. No logprobs -> same.
+    same_meta = {'input_token_logprobs': [(None, 1, None), (-0.5, 2, 'a'), (-0.1, 3, 'b')]}
+    assert asyncio.run(resolve(outputs, requested_ids, same_meta)) == requested_ids
+    assert asyncio.run(resolve(outputs, requested_ids, {})) == requested_ids

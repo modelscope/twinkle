@@ -65,22 +65,15 @@ class TestNoSplitModulesPatch:
 
 class TestQuantMethodOf:
     """quant_method_of reads quant_method off config.quantization_config in either spelling:
-    a dict on older configs, an attribute object on newer ones."""
+    a dict on older configs, an attribute object on newer ones. The method value is opaque to
+    the lookup, so one pass over the three spellings suffices."""
 
-    @pytest.mark.parametrize('method', ['awq', 'gptq', 'fp8'])
-    def test_dict_spelling(self, method):
+    def test_dict_and_object_spellings_resolve_and_absent_is_none(self):
         from twinkle.patch.quantization import quant_method_of
-        config = SimpleNamespace(quantization_config={'quant_method': method, 'bits': 4})
-        assert quant_method_of(config) == method
-
-    @pytest.mark.parametrize('method', ['awq', 'gptq', 'fp8'])
-    def test_object_spelling(self, method):
-        from twinkle.patch.quantization import quant_method_of
-        config = SimpleNamespace(quantization_config=SimpleNamespace(quant_method=method))
-        assert quant_method_of(config) == method
-
-    def test_absent_or_incomplete_quantization_is_none(self):
-        from twinkle.patch.quantization import quant_method_of
+        for method in ('awq', 'gptq', 'fp8'):
+            as_dict = SimpleNamespace(quantization_config={'quant_method': method, 'bits': 4})
+            as_object = SimpleNamespace(quantization_config=SimpleNamespace(quant_method=method))
+            assert quant_method_of(as_dict) == method and quant_method_of(as_object) == method
         assert quant_method_of(SimpleNamespace()) is None
         assert quant_method_of(SimpleNamespace(quantization_config=None)) is None
         assert quant_method_of(SimpleNamespace(quantization_config={'bits': 4})) is None

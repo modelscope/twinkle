@@ -1,13 +1,14 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 
-"""Host-level fused_log_probs regression on a REAL single-rank Megatron forward_backward.
+"""Host-level fused_log_probs regression on REAL single-rank forward_backward (both hosts).
 
-The resolver unit tests (test_megatron_fused_logps_target) and the fabricated-runtime recipe tests
-(test_recipe_micro_batch) never execute the fused ``output_processor`` branch on a real model. This
-test builds a tiny self-contained Qwen2 checkpoint, runs the genuine Megatron scheduler with
-``fused_log_probs`` on and off, and asserts the per-token logps agree, the gradient is real, and the
-fused branch actually fired. It also reverse-verifies the MultiLora ``__init__`` fix: removing the
-``_fused_log_probs`` attribute the parallel constructor sets must turn ``forward_backward`` red.
+The resolver unit tests (test_megatron_fused_logps_target / test_fused_lm_head_context) and the
+fabricated-runtime recipe tests (test_recipe_micro_batch) never execute the fused logp branch on a
+real model. One tiny self-contained Qwen2 checkpoint serves both hosts: the genuine Megatron and
+Transformers schedulers run with ``fused_log_probs`` on and off, and the per-token logps must agree,
+the gradient must be real, and the fused branch must actually fire. The MultiLora case also
+reverse-verifies the ``__init__`` fix: removing the ``_fused_log_probs`` attribute the parallel
+constructor sets must turn ``forward_backward`` red.
 """
 import importlib.util
 import tempfile
@@ -196,3 +197,58 @@ def test_multi_lora_host_fused_logps_and_fix4_reverse(tiny_dir, local_mesh, fuse
     model.zero_grad(adapter_name=tenant)
     restored = model.forward_backward(inputs=data, **kw)
     assert torch.isfinite(torch.tensor([restored['loss']])).all()
+
+
+def test_transformers_host_fused_logps_matches_dense(tiny_dir, local_mesh, monkeypatch):
+    # transformers >= 5.2 kernelizes on the first train() flip and fetches the kernel from the hub;
+    # this test is about the logp path, not hub kernels, so keep it offline-hermetic.
+    monkeypatch.setenv('USE_HUB_KERNELS', 'NO')
+    import twinkle.model.fused_log_probs as flp
+    counts = {'fused': 0}
+    fused = flp.fused_log_probs_from_head
+
+    def spy(*a, **kw):
+        counts['fused'] += 1
+        return fused(*a, **kw)
+
+    monkeypatch.setattr(flp, 'fused_log_probs_from_head', spy)
+
+    from twinkle.loss import DPOLoss
+    from twinkle.model import TransformersModel
+    model = TransformersModel(model_id=tiny_dir, fused_log_probs=True, mixed_precision='bf16')
+    model.set_loss(DPOLoss(reference_free=True))
+    model.set_optimizer('AdamW', lr=1e-4)
+    data = _rows()
+    group = model.optimizer_group[model._get_default_group()]
+
+    out_f = model.forward_backward(inputs=data, micro_batch_size=2, task='causal_lm')
+    assert counts['fused'] > 0, 'fused branch did not fire on the fused pass'
+    lp_f = _flat_logps(out_f)
+    model.zero_grad()
+    model._fused_log_probs = False
+    fused_before_dense = counts['fused']
+    out_d = model.forward_backward(inputs=data, micro_batch_size=2, task='causal_lm')
+    assert counts['fused'] == fused_before_dense, 'dense pass must not call the fused kernel'
+    lp_d = _flat_logps(out_d)
+    model.zero_grad()
+    model._fused_log_probs = True
+
+    assert lp_f.shape == lp_d.shape
+    assert torch.isfinite(torch.tensor([out_f['loss'], out_d['loss']])).all()
+    rel = ((lp_f - lp_d).abs() / lp_d.abs().clamp(min=1e-6)).max().item()
+    assert rel <= 1e-3, f'fused vs dense logps max relative diff {rel} exceeds 1e-3'
+
+    # A real optimizer step (lr>0) must move the weights under both paths.
+    param = next(p for p in model.model.parameters() if p.requires_grad)
+    before = param.detach().float().clone()
+    model.forward_backward(inputs=data, micro_batch_size=2, task='causal_lm')
+    model.clip_grad_and_step(max_grad_norm=1.0)
+    gn_f = group._last_grad_norm
+    delta = (param.detach().float() - before).abs().max().item()
+    model._fused_log_probs = False
+    model.forward_backward(inputs=data, micro_batch_size=2, task='causal_lm')
+    model.clip_grad_and_step(max_grad_norm=1.0)
+    gn_d = group._last_grad_norm
+    model._fused_log_probs = True
+    assert gn_f > 0 and gn_d > 0 and delta > 0, (gn_f, gn_d, delta)
+

@@ -419,17 +419,22 @@ class TestRestoreOptParamScheduler:
     def test_finished_old_schedule_rebases_to_new_horizon(self):
         from twinkle.module.scheduler import restore_opt_param_scheduler
         # Old run finished its 1000-step cosine/linear horizon at step 1000 (lr == min_lr).
-        old = _MegatronLikeScheduler(max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=100, lr_decay_steps=1000)
+        old = _MegatronLikeScheduler(
+            max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=100, lr_decay_steps=1000, wd_incr_steps=1000)
         old.step(increment=1000)
         assert old.lr == 1e-4
         state = old.state_dict()
+        snapshot = dict(state)
         # Resume rebuilt with a longer horizon (2000 steps, 200 warmup).
-        live = _MegatronLikeScheduler(max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=200, lr_decay_steps=2000)
+        live = _MegatronLikeScheduler(
+            max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=200, lr_decay_steps=2000, wd_incr_steps=2000)
         restore_opt_param_scheduler(live, state)
-        assert live.lr_decay_steps == 2000
-        assert live.lr_warmup_steps == 200
+        assert state == snapshot  # the caller's checkpoint dict is untouched
+        # Shape entries (decay / warmup / wd_incr) are rewritten to the live plan, not the checkpoint's.
+        assert (live.lr_decay_steps, live.lr_warmup_steps, live.wd_incr_steps) == (2000, 200, 2000)
         assert live.num_steps == 1000
-        # Hand-computed lr at step 1000 under the NEW plan: ratio=(1000-200)/(2000-200)=4/9.
+        # Endpoints round-trip; hand-computed lr at step 1000 under the NEW plan: (1000-200)/(2000-200)=4/9.
+        assert live.max_lr == 1e-3 and live.min_lr == 1e-4
         expected = 1e-3 + (1e-4 - 1e-3) * (800 / 1800)
         assert live.lr == pytest.approx(expected, rel=1e-9)
         assert live.lr > 1e-4  # not pinned to min_lr by the stale horizon
@@ -443,18 +448,3 @@ class TestRestoreOptParamScheduler:
         restore_opt_param_scheduler(live, state)
         assert live.num_steps == 200
         assert live.lr == pytest.approx(state['lr'], rel=1e-12)
-
-    def test_input_state_not_mutated_and_endpoints_preserved(self):
-        from twinkle.module.scheduler import restore_opt_param_scheduler
-        old = _MegatronLikeScheduler(
-            max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=100, lr_decay_steps=1000, wd_incr_steps=1000)
-        old.step(increment=1000)
-        state = old.state_dict()
-        snapshot = dict(state)
-        live = _MegatronLikeScheduler(
-            max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=200, lr_decay_steps=2000, wd_incr_steps=2000)
-        restore_opt_param_scheduler(live, state)
-        assert state == snapshot  # the caller's checkpoint dict is untouched
-        assert live.max_lr == 1e-3 and live.min_lr == 1e-4
-        # wd_incr_steps is a shape entry too: rewritten to the live plan, not the checkpoint's.
-        assert live.wd_incr_steps == 2000

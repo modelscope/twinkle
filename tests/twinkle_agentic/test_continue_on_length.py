@@ -508,7 +508,7 @@ def test_tool_loop_completion_overflow_ends_truncated_not_crash():
 SYS = {'role': 'system', 'content': 'new developer instruction'}
 
 
-def test_a6_midepisode_system_appended_opens_fresh_segment():
+def test_a6_midepisode_system_appended_opens_fresh_segment_and_reverse_raises(monkeypatch):
     """fix1: a system message appended after ep.sent (a responses `developer` item the endpoint
     maps to system) collapses into the head on re-render, so render_delta refuses the append.
     _serve must read it as a rewrite (extends=False) and open a fresh segment, not crash."""
@@ -523,10 +523,8 @@ def test_a6_midepisode_system_appended_opens_fresh_segment():
     assert engine.calls == 2
     assert ep.ledger.messages == [U1, _a('ok'), SYS, U2, _a('ok2')]
 
-
-def test_a11_without_guard_midepisode_system_raises(monkeypatch):
-    """Reverse control for fix1: revert the `and not appended_system` guard in _serve (test-local
-    source revert, product untouched); the same request then extends and render_delta raises."""
+    # Reverse control: revert the `and not appended_system` guard in _serve (test-local source
+    # revert, product untouched); the same request then extends and render_delta raises.
     import twinkle_agentic.rollout.multi_turn as mt
 
     src = inspect.getsource(mt._AgentProgramMixin._serve)
