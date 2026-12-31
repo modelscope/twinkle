@@ -7,6 +7,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from tests.server.state.fake_backend import FakeBackend
+from tests.server.training.helpers import create, request, setup
+from twinkle_server.config.training import TrainingConfig
 from twinkle_server.model.app import MODEL_SELECTOR, ModelManagement
 
 
@@ -64,11 +67,15 @@ async def test_replica_lifecycle_updates_shared_capacity() -> None:
 
 
 @pytest.mark.asyncio
-async def test_deferred_startup_registers_replica_before_ready() -> None:
+@pytest.mark.parametrize('can_remove', [True, False])
+async def test_deferred_startup_registers_replica_before_ready(can_remove) -> None:
     # Sync constructor; startup runs once on the first awaited method (check_health),
     # registering capacity before Serve readiness; a second probe must not re-register.
     state = SimpleNamespace(register_replica=AsyncMock(), touch_replica_last_seen=AsyncMock())
     manager = ModelManagement.__new__(ModelManagement)
+    manager._training_controller = MagicMock()
+    manager._training_controller.mark_single_adapter.remote = AsyncMock()
+    model = SimpleNamespace(remove_adapter=MagicMock()) if can_remove else SimpleNamespace()
     manager._task_queue_config = SimpleNamespace(effective_execution_timeout=1800.0)
 
     # _complete_startup reads device_group.device_type, so the DeviceGroup stand-in
@@ -76,7 +83,7 @@ async def test_deferred_startup_registers_replica_before_ready() -> None:
     with patch('twinkle_server.model.app.DeviceGroup',
                return_value=SimpleNamespace(name='group', device_type='cuda')), \
          patch('twinkle_server.model.app.init_twinkle_runtime', return_value=None), \
-         patch.object(MODEL_SELECTOR, 'construct', return_value=MagicMock()), \
+         patch.object(MODEL_SELECTOR, 'construct', return_value=model), \
          patch('twinkle_server.model.app.get_server_state', return_value=state), \
          patch('twinkle_server.data_plane.DataPlaneProxy', return_value=MagicMock()), \
          patch.object(ModelManagement, '_init_task_queue'), \
@@ -100,6 +107,53 @@ async def test_deferred_startup_registers_replica_before_ready() -> None:
         await manager.check_health()
         await manager.check_health()
 
-    state.register_replica.assert_awaited_once_with('replica-1', 3)
+    state.register_replica.assert_awaited_once_with('replica-1', 3 if can_remove else 1)
+    marker = manager._training_controller.mark_single_adapter.remote
+    if can_remove:
+        marker.assert_not_awaited()
+    else:
+        marker.assert_awaited_once_with('replica-1', 'epoch')
     state.touch_replica_last_seen.assert_awaited_once_with('replica-1')
     assert manager._replica_registered is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('single_adapter', [True, False])
+async def test_custom_lora_only_shares_and_reuses_instances_with_adapter_removal(single_adapter):
+    controller, state, runtime, clock = await setup(max_replicas=1, backend=FakeBackend())
+    raw = controller.config.model_dump()
+    raw['models'][0]['backend'] = 'transformers'
+    raw['models'][0]['config'].update(min_replicas=1, model_cls='custom:Model')
+    controller.config = TrainingConfig.model_validate(raw)
+
+    async def deploy(instance, spec):
+        await controller.register_runtime(instance.instance_id, controller.epoch, 'custom')
+        if single_adapter:
+            await controller.mark_single_adapter(instance.instance_id, controller.epoch)
+
+    runtime.deploy = deploy
+    await controller.sweep()
+    instance = next(iter(controller.instances.values()))
+    first = await controller.create(request(1))
+    blocked = await controller.create(request(2))
+    await controller.wait_for_jobs()
+    assert (await state.get_future(blocked['request_id']))['failure']['reason_code'] == 'capacity_unavailable'
+    identity = (await state.get_future(first['request_id']))['result']['training_id']
+    if single_adapter:
+        blocked = await controller.create(request(3))
+        assert (await state.get_future(blocked['request_id']))['failure']['reason_code'] == 'capacity_unavailable'
+        runtime.release_training = AsyncMock()
+        await controller.release(identity, 'owner')
+        runtime.release_training.assert_not_awaited()
+        assert instance.state == 'STOPPED' and instance.failure is None
+        assert controller.trainings[identity].state == 'RELEASED'
+        clock.now += 60
+        await controller.sweep()
+        await controller.wait_for_jobs()
+        new = await create(controller, state, 4)
+        assert controller.trainings[new].instance_id != instance.instance_id
+    else:
+        other = await create(controller, state, 3)
+        await controller.release(identity, 'owner')
+        assert instance.state == 'READY' and instance.training_ids == [other]
+    await controller.shutdown()

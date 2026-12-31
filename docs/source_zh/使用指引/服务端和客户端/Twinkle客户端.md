@@ -156,11 +156,10 @@ for epoch in range(3):
         model.forward_backward(inputs=batch)
 
         # 梯度裁剪 + 优化器更新（等价于依次调用 clip_grad_norm / step / zero_grad / lr_step）
-        model.clip_grad_and_step()
+        metric = model.clip_grad_and_step(return_metrics=cur_step % 2 == 0)
 
         # 每 2 步打印一次指标（与 gradient_accumulation_steps 对齐）
-        if cur_step % 2 == 0:
-            metric = model.calculate_metric(is_training=True)
+        if metric is not None:
             logger.info(f'Current is step {cur_step} of {len(dataloader)}, metric: {metric.result}')
 
     # Step 7: 保存检查点
@@ -181,6 +180,8 @@ for epoch in range(3):
 # )
 # logger.info(f'Uploaded {upload.repo_id} at {upload.revision}')
 ```
+
+默认调用 `clip_grad_and_step()` 返回 `None`，训练指标仍可单独读取。开启前请同步升级服务端、SDK 和 `twinkle-kit`。设置 `return_metrics=True` 后，服务端在同一任务里更新参数并读取训练指标，返回值与 `calculate_metric(is_training=True)` 相同，每次记录指标可省一次请求。若读取指标失败，参数可能已经更新，请勿为获取指标再次提交更新。
 
 可传入 `on_progress` 回调，在自己的界面显示已传字节、总量、已提交字节和提交状态。ModelScope 在文件传完或批次提交后更新进度。Hub 去重时，已传字节可能小于已提交字节。服务端通过 `server` 安装选项获取上传依赖。
 

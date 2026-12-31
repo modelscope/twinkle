@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from fnmatch import fnmatch
 from typing import Any
+from unittest.mock import AsyncMock
 
 from twinkle_server.state.backend.base import StateBackend
 
@@ -78,3 +79,12 @@ class FakeBackend(StateBackend):
 
     async def health_check(self) -> bool:
         return True
+
+
+def future_state(record=None):
+    """Use real future watches while controlling the records the gateway reads."""
+    from twinkle_server.state import ServerState
+
+    state = ServerState(backend=FakeBackend())
+    state.get_future = AsyncMock(return_value=record)
+    return state

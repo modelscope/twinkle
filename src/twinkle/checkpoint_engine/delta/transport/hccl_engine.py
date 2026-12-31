@@ -10,19 +10,19 @@ broadcast (HCCL, src=0).
 
 from __future__ import annotations
 
-import logging
 import torch
 from typing import Any
 
+from twinkle import get_logger
 from twinkle.utils import find_free_port, find_node_ip, stateless_init_process_group
 from twinkle.utils.platforms import ensure_hccl_socket_env, hccl_socket_env
-from ...base import CheckpointEngine
+from ...base import BUCKET_METADATA_TOPIC, CheckpointEngine
 from ...hccl_checkpoint_engine import MasterMetadata
 from ...zmq_auth import generate_auth_key
 from ...zmq_pubsub import start_publisher
 from .pipeline import DeltaSyncMixin
 
-logger = logging.getLogger(__name__)
+logger = get_logger()
 
 
 class DeltaHCCLCheckpointEngine(DeltaSyncMixin, CheckpointEngine):
@@ -49,7 +49,7 @@ class DeltaHCCLCheckpointEngine(DeltaSyncMixin, CheckpointEngine):
         self.rollout_dtype = rollout_dtype
 
         self.is_master = False
-        self.topic = 'bucket_metadata'
+        self.topic = BUCKET_METADATA_TOPIC
         self.rank: int | None = None
         self.world_size: int | None = None
         self.socket = None

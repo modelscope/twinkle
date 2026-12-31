@@ -18,7 +18,7 @@ class CheckpointEngineMixin:
     _checkpoint_engine: CheckpointEngine = None
     _checkpoint_engines = None
     _checkpoint_engine_key = None
-    _bucket_size: int = 3072 << 20  # 2 GB
+    _bucket_size: int = 3072 << 20  # 3 GB
     # Set by CheckpointEngineManager when the roles share a GPU; see set_checkpoint_engine_backend.
     _checkpoint_engine_backend: str = None
     # Per-channel HMAC keys, delivered by the manager over the (trusted) Ray control path.
@@ -136,15 +136,9 @@ class CheckpointEngineMixin:
     @remote_function(dispatch='slice', lazy_collect=True)
     def init_checkpoint_process_group(self, rank: int, world_size: int, master_metadata):
         """Initialize process group for weight synchronization."""
-        if isinstance(rank, list):
-            assert len(rank) == 1
-            rank = rank[0]
-        if isinstance(world_size, list):
-            assert len(world_size) == 1
-            world_size = world_size[0]
-        if isinstance(master_metadata, list):
-            assert len(master_metadata) == 1
-            master_metadata = master_metadata[0]
+        # ``dispatch='slice'`` hands each replica a one-element list for every argument given as a list.
+        rank, world_size, master_metadata = (
+            arg[0] if isinstance(arg, list) else arg for arg in (rank, world_size, master_metadata))
         engine = self._get_or_create_checkpoint_engine()
         # The group init ends in a barrier broadcast, so a participant that never arrives leaves the
         # source blocked with nothing on the console to say who was missing. Record each arrival.
@@ -262,31 +256,45 @@ class CheckpointEngineMixin:
         sender = senders.setdefault(channel, VLLMWeightSender())
         transfer_device = torch.device(Platform.device_prefix(), Torch.get_current_device())
 
-        # A Ray actor already has an asyncio loop. Keep the streaming exporter
-        # and its bucket handshakes on a dedicated thread, as send_weights does.
-        errors = []
+        async def send():
+            # Accelerator device selection is thread-local, including on Ascend.
+            Torch.set_device(transfer_device)
+            await sender.update_weights(
+                weights,
+                peft_config=peft_config,
+                base_sync_done=base_sync_done,
+                zmq_handle=target['endpoint'],
+                auth_key=auth_key,
+                device=transfer_device,
+                direct_large_tensors=True)
 
-        def send():
+        self._run_in_new_loop(send())
+
+    @staticmethod
+    def _run_in_new_loop(coro) -> None:
+        """Run ``coro`` to completion on a fresh event loop in a dedicated thread; its error is re-raised here.
+
+        A Ray actor already has an asyncio loop that other calls may be using, and the engines' async
+        methods use ``run_in_executor``, which needs a running loop of their own.
+        """
+        outcome = {}
+
+        def run():
             try:
-                # Accelerator device selection is thread-local, including on Ascend.
-                Torch.set_device(transfer_device)
-                asyncio.run(
-                    sender.update_weights(
-                        weights,
-                        peft_config=peft_config,
-                        base_sync_done=base_sync_done,
-                        zmq_handle=target['endpoint'],
-                        auth_key=auth_key,
-                        device=transfer_device,
-                        direct_large_tensors=True))
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                try:
+                    loop.run_until_complete(coro)
+                finally:
+                    loop.close()
             except BaseException as error:
-                errors.append(error)
+                outcome['error'] = error
 
-        thread = threading.Thread(target=send)
+        thread = threading.Thread(target=run)
         thread.start()
         thread.join()
-        if errors:
-            raise errors[0]
+        if 'error' in outcome:
+            raise outcome['error']
 
     @staticmethod
     def _fingerprint_published(pairs, tag: str = ''):
@@ -333,30 +341,7 @@ class CheckpointEngineMixin:
                 pass
             return
 
-        # Dedicated event loop thread: the Ray worker's loop may already be occupied,
-        # and send_weights uses run_in_executor internally.
-        async def _send():
-            await engine.send_weights(weight_generator)
-
-        result_container = {'error': None}
-
-        def _run():
-            try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    loop.run_until_complete(_send())
-                finally:
-                    loop.close()
-            except Exception as e:
-                result_container['error'] = e
-
-        thread = threading.Thread(target=_run)
-        thread.start()
-        thread.join()
-
-        if result_container['error'] is not None:
-            raise result_container['error']
+        self._run_in_new_loop(engine.send_weights(weight_generator))
 
     @staticmethod
     def blend_ema(target, tensor, alpha: float) -> None:
@@ -406,22 +391,4 @@ class CheckpointEngineMixin:
             async for name, tensor in engine.receive_weights():
                 self.blend_ema(local_state[name], tensor, alpha)
 
-        result_container = {'error': None}
-
-        def _run():
-            try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    loop.run_until_complete(_receive_and_ema())
-                finally:
-                    loop.close()
-            except Exception as e:
-                result_container['error'] = e
-
-        thread = threading.Thread(target=_run)
-        thread.start()
-        thread.join()
-
-        if result_container['error'] is not None:
-            raise result_container['error']
+        self._run_in_new_loop(_receive_and_ema())

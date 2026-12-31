@@ -4,7 +4,7 @@ from .base import CheckpointEngine, TensorMeta
 from .delta import DeltaShardedCheckpointEngine, DeltaSyncConfig
 from .hccl_checkpoint_engine import HCCLCheckpointEngine
 from .ipc_checkpoint_engine import IPCCheckpointEngine
-from .manager import CheckpointEngineManager, CheckpointEngineMode
+from .manager import CheckpointEngineManager, CheckpointEngineTransport
 from .mixin import CheckpointEngineMixin
 # Backend implementations; the concrete one is selected by
 # ``Platform.checkpoint_engine()``.
@@ -16,7 +16,7 @@ __all__ = [
     'CheckpointEngine',
     'CheckpointEngineMixin',
     'CheckpointEngineManager',
-    'CheckpointEngineMode',
+    'CheckpointEngineTransport',
     'NCCLCheckpointEngine',
     'HCCLCheckpointEngine',
     'XCCLCheckpointEngine',

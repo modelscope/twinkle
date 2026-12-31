@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Dict, Optional
 
 from twinkle.data_format import LossOutput
 from .grpo import GRPOLoss
+from .utils import reference_kl_per_token
 
 if TYPE_CHECKING:
     import torch
@@ -72,7 +73,7 @@ class KLCovLoss(GRPOLoss):
 
         # Optional ref-model KL penalty (additive, separate from the covariance KL)
         if self.beta > 0.0 and ref_logps is not None:
-            per_token_kl = (torch.exp(ref_logps - logps) - (ref_logps - logps) - 1)
+            per_token_kl = reference_kl_per_token(ref_logps, logps)
             pg_losses = pg_losses + self.beta * per_token_kl
 
         loss = self._aggregate_loss(pg_losses, loss_mask, **kwargs)

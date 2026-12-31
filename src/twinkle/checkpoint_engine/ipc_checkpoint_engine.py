@@ -9,6 +9,7 @@ from typing import Any, AsyncGenerator, Generator
 from twinkle import Platform, get_logger
 from twinkle.utils.framework import Torch
 from .base import CheckpointEngine
+from .ipc_handle import ipc_handle_signature, rebuild_ipc
 from .zmq_auth import recv_auth_pyobj, send_auth_pyobj
 
 logger = get_logger()
@@ -304,8 +305,8 @@ class IPCCheckpointEngine(CheckpointEngine):
         The signature comparison is load-bearing: re-mapping per bucket makes device memory
         appear to grow during a sync.
         """
-        signature = self._handle_signature(handle)
-        if self._mapped is not None and signature == self._mapped_signature:
+        signature = ipc_handle_signature(handle)
+        if signature is not None and self._mapped is not None and signature == self._mapped_signature:
             return self._mapped
         if isinstance(handle, dict):
             from multiprocessing import shared_memory
@@ -320,20 +321,8 @@ class IPCCheckpointEngine(CheckpointEngine):
             self._mapped_signature = signature
             return self._mapped
 
-        func, args = handle
-        args = list(args)
         # Register the platform's tensor reducer (no-op where the CUDA one is builtin).
         Platform.get_platform().ensure_ipc_reducer()
-        args[6] = Torch.get_current_device()
-        self._mapped = func(*args)
+        self._mapped = rebuild_ipc(handle, Torch.get_current_device())
         self._mapped_signature = signature
         return self._mapped
-
-    @staticmethod
-    def _handle_signature(handle) -> tuple:
-        """Identify the memory a handle refers to; kept local because importing the sampler's copy would be circular."""
-        if isinstance(handle, dict):
-            return tuple(handle.items())
-        _, args = handle
-        return tuple((type(v).__name__, bytes(v) if isinstance(v, (bytes, bytearray)) else v) for v in args
-                     if isinstance(v, (bytes, bytearray, int, float, bool, str)) or v is None)

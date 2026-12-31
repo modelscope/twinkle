@@ -13,7 +13,7 @@ from twinkle.checkpoint_engine.manager import CheckpointEngineManager
 def _manager(monkeypatch, *, shared=True, prefix="npu", fail=False):
     events = []
     manager = CheckpointEngineManager.__new__(CheckpointEngineManager)
-    manager.mode = "standalone"
+    manager.transport = "channel"
     manager.rpc_timeout = None
     manager.backend = "hccl" if prefix == "npu" else "nccl"
     manager.backend_cls = NS(backend_name=manager.backend)
@@ -79,7 +79,7 @@ def _manager(monkeypatch, *, shared=True, prefix="npu", fail=False):
 
 def _assert_main_unchanged(manager, sampler, backend):
     assert manager.sampler is sampler
-    assert manager.mode == "standalone"
+    assert manager.transport == "channel"
     assert manager.backend == backend
     assert manager.backend_cls.backend_name == backend
     assert manager.channel == "main"
@@ -209,7 +209,8 @@ def test_warm_publishes_learned_lora_weights(monkeypatch):
 
     manager.warm(sub)
 
-    torch.testing.assert_close(published["linear.weight"], torch.full((2, 2), 2.0))
+    torch.testing.assert_close(published["linear.weight"],
+                               torch.full((2, 2), 2.0, device=published["linear.weight"].device))
     # Publishing the merged adapter must leave the trainer's unmerged base intact.
     torch.testing.assert_close(model.base_model.model.linear.base_layer.weight, torch.zeros(2, 2))
 

@@ -54,7 +54,7 @@ def test_owned_direct_ipc_mapping_survives_queued_loader_reads(monkeypatch):
     worker._zmq_ctx = NS(socket=lambda *args: Socket())
     monkeypatch.setattr(extension, '_rebuild_ipc', rebuild)
     monkeypatch.setattr(extension, 'configure_zmq_socket', lambda *args, **kwargs: None)
-    monkeypatch.setattr('twinkle.checkpoint_engine.zmq_auth.recv_auth_pyobj', lambda *args: next(metadata))
+    monkeypatch.setattr('twinkle.checkpoint_engine.zmq_auth.recv_auth_pyobj', lambda *args, **kwargs: next(metadata))
     monkeypatch.setattr(extension.Platform, 'get_platform', lambda: NS(ensure_ipc_reducer=lambda: None))
     monkeypatch.setattr(extension.Torch, 'synchronize', synchronize)
     monkeypatch.setattr(extension.Torch, 'ipc_collect', lambda: None)
@@ -223,7 +223,7 @@ def _drive_chunked_receive(monkeypatch, *, oom_assembly):
     monkeypatch.setattr(extension, '_rebuild_ipc', lambda h, d: bucket)
     monkeypatch.setattr(extension, '_ipc_handle_signature', lambda h: 'sig')
     monkeypatch.setattr(extension, 'configure_zmq_socket', lambda *a, **k: None)
-    monkeypatch.setattr('twinkle.checkpoint_engine.zmq_auth.recv_auth_pyobj', lambda *a: next(meta))
+    monkeypatch.setattr('twinkle.checkpoint_engine.zmq_auth.recv_auth_pyobj', lambda *a, **k: next(meta))
     monkeypatch.setattr(extension.Platform, 'get_platform', lambda: NS(ensure_ipc_reducer=lambda: None))
     monkeypatch.setattr(extension.Torch, 'synchronize', lambda d: None)
     monkeypatch.setattr(extension.Torch, 'ipc_collect', lambda: None)
@@ -261,3 +261,107 @@ def test_chunked_assembly_stays_gpu_when_headroom_ok(monkeypatch):
     loaded, devices, src = _drive_chunked_receive(monkeypatch, oom_assembly=False)
     assert torch.equal(loaded['w'], src.cpu())
     assert devices == ['cuda']
+
+
+class _CpuPlatform:
+    """Minimal platform for exercising the sender's SHM path on a CPU-only host."""
+
+    @staticmethod
+    def device_prefix():
+        return 'cuda'
+
+    @staticmethod
+    def supports_device_ipc():
+        return False
+
+    @staticmethod
+    def get_vllm_device_uuid(device_id=0):
+        return 'cpu-test-gpu'
+
+
+def _patch_cpu_sender_platform(monkeypatch):
+    monkeypatch.setattr(Platform, 'get_platform', lambda *args, **kwargs: _CpuPlatform())
+
+
+def _spawn_silent_rep_peer(endpoint):
+    """A REP peer that connects, consumes one request and never replies, like a worker that died mid-sync."""
+    import zmq
+
+    handshake_seen, stop = threading.Event(), threading.Event()
+
+    def peer():
+        ctx = zmq.Context()
+        socket = ctx.socket(zmq.REP)
+        socket.setsockopt(zmq.LINGER, 0)
+        socket.setsockopt(zmq.RCVTIMEO, 5000)
+        socket.connect(endpoint)
+        try:
+            socket.recv()
+            handshake_seen.set()
+            stop.wait(10)
+        except zmq.error.Again:
+            pass
+        finally:
+            socket.close()
+            ctx.term()
+
+    thread = threading.Thread(target=peer, daemon=True)
+    thread.start()
+    return thread, handshake_seen, stop
+
+
+def test_worker_failure_aborts_sender_before_ipc_timeout(monkeypatch):
+    """An in-process worker error (e.g. OOM in _load_weights) must surface promptly, not as an IPC timeout."""
+    from twinkle.sampler.vllm_sampler.weight_transfer import VLLMWeightSender
+
+    monkeypatch.setenv('TWINKLE_VLLM_IPC_TIMEOUT_S', '30')
+    _patch_cpu_sender_platform(monkeypatch)
+    endpoint = f'ipc:///tmp/twinkle-test-{uuid.uuid4().hex}.sock'
+    thread, handshake_seen, stop = _spawn_silent_rep_peer(endpoint)
+
+    class FailingEngine:
+        """Fails like the vLLM worker task (EngineCore OOM) after the sender is waiting on the reply."""
+
+        async def collective_rpc(self, method, kwargs=None):
+            await asyncio.to_thread(handshake_seen.wait, 5)
+            raise RuntimeError(f'Call to collective_rpc method failed: CUDA out of memory ({method})')
+
+    sender = VLLMWeightSender(engine=FailingEngine())
+    started = time.monotonic()
+    try:
+        with pytest.raises(RuntimeError, match='CUDA out of memory'):
+            asyncio.run(sender.update_weights(
+                {'w': torch.zeros(8, dtype=torch.float32)},
+                zmq_handle=endpoint,
+                device=torch.device('cpu'),
+                bucket_size_mb=1,
+            ))
+        elapsed = time.monotonic() - started
+        assert elapsed < 10, f'the worker error did not abort the 30s IPC wait (took {elapsed:.1f}s)'
+    finally:
+        stop.set()
+        thread.join(5)
+    assert not os.path.exists(endpoint[len('ipc://'):]), 'the IPC endpoint leaked on the failure exit'
+
+
+def test_sender_without_worker_still_reports_ipc_timeout(monkeypatch):
+    """The direct (engine-less) sender keeps its bounded wait and the original timeout error."""
+    from twinkle.sampler.vllm_sampler.weight_transfer import VLLMWeightSender
+
+    monkeypatch.setenv('TWINKLE_VLLM_IPC_TIMEOUT_S', '1')
+    _patch_cpu_sender_platform(monkeypatch)
+    endpoint = f'ipc:///tmp/twinkle-test-{uuid.uuid4().hex}.sock'
+    thread, _handshake_seen, stop = _spawn_silent_rep_peer(endpoint)
+    sender = VLLMWeightSender(engine=None)
+    try:
+        with pytest.raises(RuntimeError, match='IPC timeout'):
+            asyncio.run(sender.update_weights(
+                {'w': torch.zeros(8, dtype=torch.float32)},
+                zmq_handle=endpoint,
+                device=torch.device('cpu'),
+                bucket_size_mb=1,
+            ))
+    finally:
+        stop.set()
+        thread.join(5)
+    assert not os.path.exists(endpoint[len('ipc://'):]), 'the IPC endpoint leaked on the timeout exit'

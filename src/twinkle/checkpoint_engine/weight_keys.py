@@ -9,8 +9,8 @@ logger = get_logger()
 
 
 def is_lora_key(name: str) -> bool:
-    """True for PEFT LoRA delta parameters."""
-    return 'lora_A' in name or 'lora_B' in name or 'lora_embedding' in name
+    """True for PEFT LoRA delta parameters (including a DoRA magnitude vector)."""
+    return 'lora_A' in name or 'lora_B' in name or 'lora_embedding' in name or 'lora_magnitude_vector' in name
 
 
 def normalize_param_name(name: str, keep_base_layer: bool) -> str:

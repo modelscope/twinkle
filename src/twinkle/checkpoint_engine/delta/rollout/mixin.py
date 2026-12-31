@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from twinkle import DeviceGroup, Platform, get_logger, remote_function
+from twinkle.checkpoint_engine.base import BUCKET_METADATA_TOPIC
 from ..config import (DeltaReceiverPlacement, DeltaSyncConfig, DeltaTransportEndpoint, DeltaWorkerCapabilities,
                       DeltaWorkerMetadata)
 from .cuda_receiver import CudaDeltaReceiver
@@ -208,7 +209,7 @@ class VLLMDeltaSamplerMixin:
                 'dist_port': master.dist_port,
                 'zmq_ip': master.zmq_ip,
                 'zmq_port': master.zmq_port,
-                'topic': 'bucket_metadata',
+                'topic': BUCKET_METADATA_TOPIC,
                 'world_size': endpoint['world_size']
             }
             if endpoint.get('hccl_env'):

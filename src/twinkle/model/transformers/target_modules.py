@@ -74,13 +74,16 @@ def find_layers(model: nn.Module,
 def find_all_linears(model: nn.Module,
                      lm_head: str | None = None,
                      extra_layers: list[type] | None = None,
-                     sub_module: str | None = None) -> list[str]:
+                     sub_module: str | None = None,
+                     include_adapted: bool = False) -> list[str]:
     """Every LoRA-able linear leaf under ``model`` (or ``sub_module``), by class-name heuristic.
 
     Matching ``'linear' in class_name`` also catches parallel / fused linears defined in remote
     code. Output / classification / reward heads are excluded by name (``lm_head`` is the loader's
-    declared head name).
+    declared head name). ``include_adapted`` also counts a LoRA wrapper around a plain linear as a
+    leaf, so narrowing a tenant's targets on an already-patched multi-tenant model still sees them.
     """
+    from peft.tuners.tuners_utils import BaseTunerLayer
     if lm_head:
         lm_head_name = lm_head[lm_head.rfind('.') + 1:]
     else:
@@ -96,10 +99,18 @@ def find_all_linears(model: nn.Module,
         # standard LoRA residual -- exclude them even when extra_layers isinstance-matches them.
         if any(linear_cls in module_name for linear_cls in NON_PLAIN_LINEAR_CLS):
             return False
-        if (extra_layers and isinstance(module, tuple(extra_layers)) or
-            ('linear' in module_name and all(linear_cls not in module_name
-                                             for linear_cls in ignore_linear_cls))) and all(layer not in name
-                                                                                            for layer in ignore_layers):
+        # Class-name matching also catches containers such as *LinearAttention; only leaves can
+        # carry a LoRA residual directly.
+        class_match = ('linear' in module_name
+                       and all(linear_cls not in module_name for linear_cls in ignore_linear_cls)
+                       and next(module.children(), None) is None)
+        # A LoRA wrapper has children (base_layer / lora_A / ...), so the leaf test above skips it;
+        # for tenant narrowing on a patched model the wrapper itself is the linear to target.
+        adapted_linear = (
+            include_adapted and isinstance(module, BaseTunerLayer)
+            and isinstance(getattr(module, 'base_layer', None), nn.Linear))
+        if (extra_layers and isinstance(module, tuple(extra_layers)) or class_match or adapted_linear) and all(
+                layer not in name for layer in ignore_layers):
             return True
         return False
 
@@ -172,7 +183,7 @@ def get_multimodal_target_regex(model: nn.Module,
             # never adapt the read-out head.
             target_modules: list[str] = []
         else:
-            target_modules = find_all_linears(sub_module, lm_head, extra_layers)
+            target_modules = find_all_linears(sub_module, lm_head, extra_layers, include_adapted=True)
         rejected_pattern = rf'(?!({"|".join(rejected_modules)}))' if rejected_modules else ''
         module_pattern = rf'{rejected_pattern}{re.escape(module)}'
         # An empty relative name denotes the module itself, e.g. a Linear aligner.
@@ -251,6 +262,24 @@ def expand_dense_all_linear(model: nn.Module, config, model_arch: dict[str, Any]
     from transformers.pytorch_utils import Conv1D
 
     base_model = _unwrap_peft(model)
+    # A stacked 3D weight (fused MoE experts) is not an nn.Linear, so all-linear silently adapts none
+    # of it; target_parameters is the only way in. Say so instead of training zero expert adapters.
+    declared = set(getattr(config, 'target_parameters', None) or ())
+    stacked = []
+    for module_name, module in base_model.named_modules():
+        if 'conv' in type(module).__name__.lower():
+            continue
+        for param_name, param in module.named_parameters(recurse=False):
+            if param.ndim != 3:
+                continue
+            full = f'{module_name}.{param_name}' if module_name else param_name
+            if any(full == t or full.endswith('.' + t) for t in declared):
+                continue
+            stacked.append(full)
+    if stacked:
+        logger.warning(f'all-linear does not adapt {len(stacked)} stacked (3D) weight parameters, '
+                       f'e.g. {stacked[:3]}: they are not nn.Linear. Pass target_parameters to adapt '
+                       'them, otherwise fused MoE experts train no adapter at all.')
     # Preserve PEFT's native expansion unless quantized linears are invisible to it.
     invisible = any(
         'linear' in type(module).__name__.lower() and not isinstance(module, (nn.Linear, Conv1D, BaseTunerLayer))

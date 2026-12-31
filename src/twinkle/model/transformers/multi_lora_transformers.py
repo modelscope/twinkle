@@ -18,9 +18,10 @@ from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger
-from ..base import ModelLoaderProtocol
+from ..base import ModelLoaderProtocol, accept_head_modules_to_save, split_head_adapter_key
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
-from ..tasks import get_task_spec_obj
+from ..tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj
+from .strategy import DeepSpeedStrategy
 from .transformers import CHECKPOINT_ADAPTER_NAME, OptimizerGroup, TransformersModel, _default_adapter_name
 
 logger = get_logger()
@@ -38,9 +39,10 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             config: Optional[PretrainedConfig] = None,
             device_mesh: Optional[DeviceMesh] = None,
             mixed_precision: Literal['no', 'fp8', 'fp16', 'bf16'] = 'bf16',
-            strategy: Literal['accelerate', 'native_fsdp'] = 'accelerate',
+            strategy: Literal['accelerate', 'native_fsdp', 'deepspeed'] = 'accelerate',
             ddp_config: Dict[str, Any] = None,
             fsdp_config: Dict[str, Any] = None,
+            deepspeed_config: Dict[str, Any] = None,
             lora_config: Dict[str, Any] = None,
             grad_scaler_config: Dict[str, Any] = None,
             memory_efficient_init: bool = False,
@@ -58,6 +60,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             acc_strategy: str = 'token',
             model_arch: Optional[Dict[str, Any]] = None,
             kernels: Optional[List[str]] = None,
+            fused_log_probs: bool = False,
             language_model_only: bool = False,
             **kwargs):
         new_special_tokens = kwargs.pop('new_special_tokens', None)
@@ -80,6 +83,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self._memory_efficient_init = memory_efficient_init
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
+        # Inherited TransformersModel forwards read this; without it every multi-LoRA forward dies on
+        # AttributeError, and the caller's fused_log_probs would otherwise leak into from_pretrained.
+        self._fused_log_probs = bool(fused_log_probs)
         # This fork overrides __init__ wholesale, so it must set _acc_strategy and model_arch itself
         # (both read by inherited TransformersModel code); model_arch gets the base normalization.
         self._acc_strategy = acc_strategy
@@ -88,7 +94,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             _value = self.model_arch.get(_role)
             self.model_arch[_role] = [_value] if isinstance(_value, str) else list(_value or [])
         self.language_model_only = bool(language_model_only)
-        self._decide_strategy(strategy)
+        # Named above so it cannot leak into from_pretrained; the loader decides whether zero3
+        # partitioning must wait for prepare_model_for_training (same seam as TransformersModel).
+        self._decide_strategy(strategy, deepspeed_config=deepspeed_config, model_loader=model_loader)
         self.grad_scaler_config = grad_scaler_config
         self.lora_config = lora_config
         if model_id is not None:
@@ -355,7 +363,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             raise ValueError(f'MultiLoraTransformersModel only supports LoRA adapters, got {adapter_mode!r}.')
         config = self._copy_lora_config(config_or_dir)
         if config.modules_to_save:
-            raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
+            # A classification/scoring head named in modules_to_save rides the tenant's task-head slot;
+            # the shared check strips it (or refuses anything else).
+            accept_head_modules_to_save(config, kwargs.get('task') or self._default_head_task)
         # Same order as TransformersModel._patch_adapter: a multimodal ``all-linear`` narrows before
         # prepare_adapter_config (in _register_adapter) can replace the sentinel with a name list.
         unwrapped_model = self.strategy.unwrap_model(self.model)
@@ -432,10 +442,18 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
     @remote_function(collect='first')
     def get_state_dict(self, **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
-        return self.multi_adapter.get_state_dict(kwargs.get('adapter_name'))
+        with self._adapter_read_scope():
+            return self.multi_adapter.get_state_dict(kwargs.get('adapter_name'))
+
+    def _adapter_read_scope(self):
+        # ZeRO-3 leaves a partitioned parameter's data as an empty 1D shard, while MultiLora slices the
+        # rank axis on the full layout; gather the trainable adapter/head parameters before reading.
+        unwrapped = self.strategy.unwrap_model(self.model)
+        return self._params_read_scope([p for p in unwrapped.parameters() if p.requires_grad])
 
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
-        adapter_state = self.multi_adapter.get_state_dict(adapter_name)
+        with self._adapter_read_scope():
+            adapter_state = self.multi_adapter.get_state_dict(adapter_name)
         # CPU weights may still share storage with the live slot while an async save is pending.
         return {
             key: torch_util.to_local_tensor(value).detach().to('cpu', copy=True)
@@ -462,6 +480,17 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
 
     def _optimizer_state_transform(self, adapter_name: str, for_load: bool):
         return self.multi_adapter.optimizer_state_transform(adapter_name, for_load)
+
+    def _optimizer_checkpoint_kwargs(self, adapter_name: str, optimizer: Optimizer, for_load: bool) -> Dict[str, Any]:
+        if isinstance(self.strategy, DeepSpeedStrategy):
+            # An engine checkpoint round-trips state under DeepSpeed's own names and live shapes, so it
+            # refuses the tenant renaming and the max_r->r reshape; keep the slot layout and say so.
+            logger.warning(
+                'DeepSpeed engine checkpoints keep the live multi-LoRA slot layout: the tenant name mapping and '
+                'the max_r->r optimizer reshape are not applied, so this optimizer state resumes only into the '
+                'same slot layout.')
+            return {}
+        return super()._optimizer_checkpoint_kwargs(adapter_name, optimizer, for_load)
 
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The bound tenant's head weights out of its slot, under slot-independent
@@ -520,11 +549,24 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             else:
                 checkpoint_dir = os.path.join(output_dir, name)
             model = self.strategy.unwrap_model(self.model)
+            restored = False
             if isinstance(model, PeftModel):
                 # Load to CPU to avoid safetensors device issues in Ray environment
                 adapter_weights = load_peft_weights(checkpoint_dir, device='cpu')
+                # A native-head seq_cls/reranker/decision adapter stores its head under PEFT
+                # modules_to_save keys; this host keeps the head in a task-head slot. The head keys
+                # must leave the LoRA state before set_state_dict (it would drop them silently); the
+                # shared restore then writes them into the bound slot. An unrecognized modules_to_save
+                # key fails loudly instead of being silently dropped.
+                lifted = {}
+                for key in list(adapter_weights):
+                    split = split_head_adapter_key(key, ALL_HEAD_MODULE_NAMES)
+                    if split is not None:
+                        lifted[split[1]] = adapter_weights.pop(key)
                 self.multi_adapter.set_state_dict(adapter_name, adapter_weights)
-            self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+                restored = self._restore_head_adapter_keys(lifted, adapter_name)
+            if not restored:
+                self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
 
             if load_optimizer:
                 self._restore_training_state(checkpoint_dir, adapter_name=adapter_name)

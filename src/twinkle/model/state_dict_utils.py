@@ -5,10 +5,12 @@ import copy
 import json
 import os
 import torch
+from contextlib import contextmanager
+from peft import PeftModel
 from safetensors import safe_open
-from typing import Any, Callable, Dict, Mapping
+from typing import Any, Callable, Dict, Iterable, List, Mapping
 
-LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding')
+LORA_STATE_KEY_MARKERS = ('lora_A', 'lora_B', 'lora_embedding', 'lora_magnitude_vector')
 #: PEFT wraps a fully-trained module copy as ``<parent>.modules_to_save.<adapter>.<module>``.
 MODULES_TO_SAVE_SEGMENT = '.modules_to_save.'
 #: trainable_tokens keeps its delta in a ParameterDict, so the adapter segment is the LAST
@@ -96,6 +98,24 @@ def normalize_adapter_keys(state: dict[str, Any], adapter_name: str) -> dict[str
 def _remap_names(values, name_mapping: Mapping[str, str]):
     """Remap parameter names while preserving numeric parameter IDs."""
     return [name_mapping.get(value, value) if isinstance(value, str) else value for value in values]
+
+
+@contextmanager
+def merged_lora_adapters(models: Iterable):
+    """Merge every PEFT adapter in ``models`` for the duration of the block, then unmerge.
+
+    Merge/unmerge runs in the base weight's dtype (typically bf16), so the restored base weights
+    can differ by a few ulps from their pre-merge values; callers needing a bit-exact base must
+    snapshot it explicitly.
+    """
+    peft_models: list[PeftModel] = [model for model in models if isinstance(model, PeftModel)]
+    try:
+        for model in peft_models:
+            model.merge_adapter()
+        yield
+    finally:
+        for model in peft_models:
+            model.unmerge_adapter()
 
 
 def remap_optimizer_state_names(state_dict: dict[str, Any], name_mapping: Mapping[str, str]) -> None:

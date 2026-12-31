@@ -126,8 +126,9 @@ def input_metrics(self: DataParallelDeployment, body: Any, *, data_parallel: boo
     inputs = body.inputs
     # A packed batch is a list of groups; its tokens are the members'.
     leaves = [leaf for entry in inputs for leaf in (entry if isinstance(entry, list) else [entry])]
-    input_tokens = sum(len(getattr(entry, 'input_ids', None) or ()) for entry in leaves)
-    metrics: dict[str, Any] = {'input_tokens': input_tokens}
+    lengths = [len(getattr(entry, 'input_ids', None) or ()) for entry in leaves]
+    input_tokens = sum(lengths)
+    metrics: dict[str, Any] = {'input_tokens': input_tokens, 'max_seq_tokens': max(lengths, default=0)}
     if data_parallel:
         metrics['batch_size'] = len(inputs)
         metrics['data_world_size'] = self.data_world_size

@@ -911,6 +911,12 @@ class MultiLora:
                 )
             else:
                 self._extend_exclude_modules(config, exclude_modules)
+            # PEFT expands the ``all-linear`` sentinel only when it is a bare string; a list/set
+            # carrying it is matched literally and resolves to nothing. Normalize to the string so
+            # the preallocated slots cover every linear (the tenant's own narrower targets validate
+            # as a subset). Megatron resolves its targets separately and overrides this below.
+            if isinstance(config.target_modules, (list, set)) and 'all-linear' in config.target_modules:
+                config.target_modules = 'all-linear'
             lora_tenant = LoraTenant(index=i, adapter_name=f'lora_{i}', config=config)
             self.loras.append(lora_tenant)
 

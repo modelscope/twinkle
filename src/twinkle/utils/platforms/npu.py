@@ -329,7 +329,7 @@ class NPU(Platform):
     @staticmethod
     def apply_determinism() -> None:
         os.environ['ASCEND_LAUNCH_BLOCKING'] = '1'
-        os.environ['HCCL_DETERMINISTIC'] = '1'
+        os.environ['HCCL_DETERMINISTIC'] = 'true'
 
     @staticmethod
     def supports_device_ipc() -> bool:

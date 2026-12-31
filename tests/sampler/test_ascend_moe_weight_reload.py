@@ -141,7 +141,7 @@ def test_streamed_reload_retains_weights_across_reused_buckets(reload_api, monke
         metadata.append(dict(bucket_meta=[entry], is_last=index == len(weights) - 1))
     messages = iter(metadata)
 
-    def receive(*args):
+    def receive(*args, **kwargs):
         message = next(messages)
         if message is None:
             return 'buffer'

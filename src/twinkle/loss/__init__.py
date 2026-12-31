@@ -18,12 +18,14 @@ from .liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
 from .liger_fused_linear_grpo import LigerFusedLinearGRPOLoss
 from .mse import MSELoss
 from .opsd import OPSDLoss
+from .qwen3_tts import Qwen3TTSLoss
 from .reranker import ListwiseRerankerLoss, PointwiseRerankerLoss
 from .reward import RewardLoss
 from .seq_cls import SeqClsLoss
 from .value import PPOValueLoss
 
 torch_loss_mapping = {
+    'qwen3_tts': Qwen3TTSLoss,
     'mse': MSELoss,
     'channel': ChannelLoss,
     'chunked_cross_entropy': ChunkedCrossEntropyLoss,

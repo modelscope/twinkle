@@ -156,6 +156,7 @@ class StreamShardDataset(IterableDataset):
             yield sample
 
     def __getattr__(self, name: str) -> Any:
-        # Everything else belongs to the dataset being wrapped; `dataset` is a real attribute, so this
-        # cannot recurse through it.
+        # Do not delegate before unpickling restores `dataset`.
+        if 'dataset' not in self.__dict__:
+            raise AttributeError(name)
         return getattr(self.dataset, name)

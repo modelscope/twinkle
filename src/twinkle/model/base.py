@@ -5,16 +5,17 @@ import shutil
 import torch
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from itertools import chain
-from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Protocol, Tuple, Type, Union
 
 from twinkle import Platform, remote_function, torch_util
 from twinkle.data_format import InputFeature, ModelOutput
 from twinkle.hub import HubOperation
 from twinkle.loss.base import Loss
 from twinkle.metric import Metric
-from twinkle.model.tasks import get_task_spec_obj
-from twinkle.patch import Patch
+from twinkle.model.tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj, native_classification_head_spec
+from twinkle.patch import Patch, apply_patch
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor
 from twinkle.processor.tasks import get_task_spec
@@ -26,7 +27,10 @@ if TYPE_CHECKING:
     from torch.optim.lr_scheduler import LRScheduler
     from transformers import PreTrainedModel, PretrainedConfig
 
+from twinkle.utils.logger import get_logger as _get_logger
 from twinkle.utils.storage import LocalDiskStorage, Storage, WriteLease
+
+_logger = _get_logger()
 
 
 def warn_cumulative_metric_state_not_restored(optimizer_config, backend: str) -> None:
@@ -71,24 +75,53 @@ def stage_checkpoint_args(output_dir: str, lease: WriteLease) -> None:
     lease.storage.copy_into_local(os.path.join(output_dir, 'args.json'), os.path.join(lease.path, 'args.json'))
 
 
+def set_vision_tower_checkpointing(tower: Any,
+                                   tower_name: str,
+                                   enabled: bool,
+                                   gc_kwargs: Optional[Dict[str, Any]],
+                                   *,
+                                   input_require_grads: bool = False) -> None:
+    """Turn gradient checkpointing on or off on one HF vision tower; warn and skip if it does not support it.
+
+    ``input_require_grads`` (the megatron backend) also calls ``tower.enable_input_require_grads()`` after
+    enabling, which keeps gradients flowing through the tower when the input embedding is frozen.
+    """
+    from twinkle.utils import get_logger
+    try:
+        if enabled:
+            if gc_kwargs:
+                tower.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
+            else:
+                tower.gradient_checkpointing_enable()
+            if input_require_grads:
+                tower.enable_input_require_grads()
+        else:
+            tower.gradient_checkpointing_disable()
+    except (NotImplementedError, AttributeError, ValueError) as exc:
+        get_logger().warning(f'vision-tower gradient checkpointing skipped for {tower_name}: {exc}')
+
+
 #: A checkpoint is resumable when any of these markers lands (trainer_state.json, the HF-format
-#: config, the megatron iteration tracker); rotation counts only these and cleans marker-less partials.
-_ROTATION_MARKERS = (
-    'trainer_state.json',
-    'adapter_config.json',
-    'config.json',
-    'latest_checkpointed_iteration.txt',
-)
+
+#: The family twinkle's and ms-swift's own saves belong to: exactly ``checkpoint-<step>``, ``checkpoint-step-<step>``
+#: and ``checkpoint-final`` (user-named dirs such as ``checkpoint-best-50`` are never part of it).
+_DEFAULT_FAMILY = re.compile(r'checkpoint-(?:step-)?\d+|checkpoint-final')
 
 
-def _rotation_order(name: str) -> float:
-    """Numeric fallback ordering for media whose directory listings carry no mtime.
+def _rotation_family(name: str) -> Optional['re.Pattern']:
+    """The directories a save named ``name`` rotates with, or None when it has no family.
 
-    Object stores have no directory objects: a prefix lists with mtime 0, so the
-    checkpoint name's step number orders retention there instead (``checkpoint-final``
-    highest, mirroring the local convention that the final save is the last one)."""
-    match = re.fullmatch(r'checkpoint-(\d+)', name)
-    return int(match.group(1)) if match else float('inf')
+    The default family above, else every ``<prefix><step>`` sharing the save's own prefix (``math-grpo-checkpoint-5``
+    rotates with ``math-grpo-checkpoint-<n>`` only). A name without a trailing step (``last-checkpoint``) is a single
+    fixed directory. The family only scopes what rotation may touch; it never decides order.
+    """
+    if _DEFAULT_FAMILY.fullmatch(name):
+        return _DEFAULT_FAMILY
+    match = re.fullmatch(r'(.*\D)\d+', name)
+    return re.compile(re.escape(match.group(1)) + r'\d+') if match else None
+
+
+_unrotated_names: set = set()
 
 
 def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> None:
@@ -102,30 +135,121 @@ def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> No
     }, os.path.join(checkpoint_dir, 'task_head.safetensors'))
 
 
+def split_head_adapter_key(key: str, head_names) -> Optional[Tuple[str, str]]:
+    """ ``(head_name, relative_key)`` for a unified head checkpoint key, else None.
+
+    The one save/load convention for heads stored as PEFT modules_to_save keys: the normalized
+    on-disk form ``base_model.model.<head>.<weight|bias>`` and the raw wrapper form
+    ``...<head>.modules_to_save.<adapter>.<rel...>`` (whole subtree, decision submodules included).
+    A wrapper-form key outside ``head_names`` raises -- silently dropping it would lose weights.
+    """
+    if '.modules_to_save.' in key:
+        before, after = key.split('.modules_to_save.', 1)
+        head_name = before.split('.')[-1]
+        if head_name not in head_names:
+            raise ValueError(f'modules_to_save module {head_name!r} (key {key!r}) is not a classification/scoring '
+                             'head; only head modules_to_save keys ride the task-head slot.')
+        rel = after.split('.', 1)[1] if '.' in after else ''
+        if not rel:
+            raise ValueError(f'head modules_to_save key {key!r} has no parameter/buffer leaf under the head module.')
+        return head_name, rel
+    if key.startswith('base_model.model.'):
+        parts = key.split('.')
+        # The head name sits right after the base_model.model. prefix (parts[2]); the rest is the
+        # relative subtree -- a shallow SeqClsHead leaf (score.weight) or a decision head's whole
+        # submodule tree (scoring_head.mlp.weight). A LoRA pair on a head-named module is NOT a
+        # modules_to_save head key and must stay with the adapter's LoRA weights.
+        if len(parts) >= 4:
+            head_name, rel = parts[2], '.'.join(parts[3:])
+            if head_name in head_names and '.lora_' not in key and 'lora_embedding' not in key:
+                return head_name, rel
+    return None
+
+
+def split_head_adapter_state(weights: Dict[str, Any], head_names=ALL_HEAD_MODULE_NAMES) -> Dict[str, Any]:
+    """``{relative_key: tensor}`` for the head keys of an adapter state dict (:func:`split_head_adapter_key`
+    on every key). The relative keys name the head's own tensors, so one dict restores into an attached
+    head or a bound task-head slot alike."""
+    lifted = {}
+    for key, value in weights.items():
+        split = split_head_adapter_key(key, head_names)
+        if split is not None:
+            lifted[split[1]] = value
+    return lifted
+
+
+def read_head_adapter_state(adapter_dir: str, head_names=ALL_HEAD_MODULE_NAMES) -> Dict[str, Any]:
+    """:func:`split_head_adapter_state` of ``<adapter_dir>/adapter_model.safetensors``, reading only the
+    head tensors. ``{}`` when the adapter carries no head keys."""
+    path = os.path.join(adapter_dir, 'adapter_model.safetensors')
+    if not os.path.isfile(path):
+        return {}
+    from safetensors import safe_open
+
+    lifted = {}
+    with safe_open(path, framework='pt') as f:
+        for key in f.keys():
+            split = split_head_adapter_key(key, head_names)
+            if split is not None:
+                lifted[split[1]] = f.get_tensor(key)
+    return lifted
+
+
+def accept_head_modules_to_save(config, task: Optional[str]) -> None:
+    """Multi-tenant hosts: a LoRA config's ``modules_to_save`` naming only readout heads is accepted on a
+    task that binds a head -- the head rides the tenant's task-head slot, so drop the names and let the
+    load restore the head weights from the adapter. Any other module, or a head on a head-less task,
+    is refused."""
+    if not config.modules_to_save:
+        return
+    other = [name for name in config.modules_to_save if name not in ALL_HEAD_MODULE_NAMES]
+    binds_head = task is not None and get_task_spec_obj(task).row().readout
+    if other or not binds_head:
+        raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
+    config.modules_to_save = None
+
+
+def with_head_modules_to_save(config, head_module_names: List[str]):
+    """A copy of the PEFT ``config`` whose ``modules_to_save`` also names ``head_module_names`` (the
+    attached readout head unified into the adapter's keys); the input config is left untouched."""
+    from dataclasses import replace
+
+    existing = list(config.modules_to_save or [])
+    return replace(config, modules_to_save=existing + [n for n in head_module_names if n not in existing])
+
+
 def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
-    """Retain the newest completed checkpoint directories, always protecting the current save."""
+    """Retain the newest completed checkpoint directories, always protecting the current save.
+
+    Only the current save's family is touched (see :func:`_rotation_family`). Which directories are complete, in
+    what order, and which unfinished ones may go is the storage's call (:meth:`Storage.checkpoint_states`): never
+    the names. Unfinished saves that are not provably crashed are left alone.
+    """
     if save_total_limit is None:
         return
     if save_total_limit < 1:
         raise ValueError('save_total_limit must be >= 1.')
     if not Platform.is_master():
         return
+    current_name = os.path.basename(current_checkpoint_dir.rstrip('/'))
+    family = _rotation_family(current_name)
+    if family is None:
+        if current_name not in _unrotated_names:
+            _unrotated_names.add(current_name)
+            from twinkle.utils import get_logger
+            get_logger().warning(f'save_total_limit rotates saves named <prefix><step> (or checkpoint-final); '
+                                 f'{current_name!r} has no step, so nothing is rotated for it.')
+        return
     storage = Storage.from_url(output_dir)
     if not storage.is_dir(output_dir):
         return
     checkpoints = []
-    for entry in storage.iterdir(output_dir):
-        if not entry.is_dir or re.fullmatch(r'checkpoint-(?:\d+|final)', entry.name) is None:
-            continue
-        if storage.remote:
-            # Only a marker-complete directory counts remotely: a marker-less partial
-            # is a crashed upload, cleaned here instead of occupying a retention slot.
-            if not any(storage.exists(f'{entry.path}/{marker}') for marker in _ROTATION_MARKERS):
-                if not storage.same_dir(entry.path, current_checkpoint_dir):
-                    storage.delete_tree(entry.path)
-                continue
-        checkpoints.append((storage.same_dir(entry.path, current_checkpoint_dir), entry.mtime_ns
-                            or _rotation_order(entry.name), entry.name, entry.path))
+    for state in storage.checkpoint_states(output_dir, family, current_checkpoint_dir):
+        is_current = storage.same_dir(state.path, current_checkpoint_dir)
+        if state.crashed and not is_current:
+            storage.delete_tree(state.path)
+        elif state.complete:
+            checkpoints.append((is_current, state.order, state.name, state.path))
     checkpoints.sort()
     for _, _, _, checkpoint_path in checkpoints[:-save_total_limit]:
         storage.delete_tree(checkpoint_path)
@@ -284,6 +408,11 @@ class ModelLoaderProtocol(Protocol):
         """Optional post-tuning hook, executed on the worker before strategy wrapping."""
         ...
 
+    needs_full_params_during_load: bool
+    """Optional declaration (default absent = False): the loader must see unpartitioned parameters
+    while loading, e.g. to move a frozen table to host before a sharder flattens it. ZeRO-3 then
+    defers partitioning until after ``prepare_model_for_training``."""
+
 
 def _collect_lend_headroom(results, device_mesh=None):
     """The least headroom over the workers; ``None`` when any of them could not measure."""
@@ -368,11 +497,44 @@ class TrainableModel(ABC):
                 lease.seal(error)
             except BaseException as e:
                 error = error or e
+        # The storage layer's own background uploads (upload_mode='background') seal at the same
+        # all-rank points, so the last one is not left unsealed when training ends.
+        try:
+            Storage.seal_uploads()
+        except BaseException as e:
+            error = error or e
         if error is not None:
             raise error
 
+    def _join_saves_to(self, checkpoint_dir: str) -> None:
+        """Before re-saving ``checkpoint_dir``, finish an earlier save of it that is still in flight.
+
+        Otherwise that save's late seal would publish its manifest over the new save's in-progress marker (and
+        the new files), so a failed re-save would look complete. Every rank has the same pending saves.
+        """
+        pending = {lease.target for lease in (self._pending_write_leases or ())} | Storage.pending_targets()
+        if any(Storage.from_url(checkpoint_dir).same_dir(target, checkpoint_dir) for target in pending):
+            self._wait_pending_saves()
+
+    def _wait_pending_saves(self) -> None:
+        """Join and seal every in-flight save (all ranks); backends with more async channels extend it."""
+        self._join_async_save()
+
+    def _open_checkpoint(self, output_dir: str, name: str, *, markers=(), save_total_limit=None) -> WriteLease:
+        """The lease a save writes into: the checkpoint directory itself locally, a staging copy remotely.
+
+        An earlier save of the same name that is still in flight is finished first, and the lease rotates the
+        checkpoint family once the save is sealed.
+        """
+        checkpoint_dir = os.path.join(output_dir, name)
+        self._join_saves_to(checkpoint_dir)
+        lease = Storage.from_url(checkpoint_dir).write_lease(checkpoint_dir, markers=markers)
+        lease.rotate = lambda: rotate_checkpoints(output_dir, lease.target, save_total_limit)
+        return lease
+
     def _defer_lease_seal(self, lease: WriteLease) -> None:
-        """Queue an async save's lease for the next join's seal."""
+        """Queue an async save's lease for the next join's seal; from here the save is written."""
+        lease.handed_off = True
         if self._pending_write_leases is None:
             self._pending_write_leases = []
         self._pending_write_leases.append(lease)
@@ -391,10 +553,24 @@ class TrainableModel(ABC):
         self.shutdown_async_saves()
 
     def __del__(self):
-        # Best-effort: an unjoined in-flight write at teardown loses the checkpoint silently otherwise.
+        # Garbage collection runs at no point every rank shares, so with several ranks it must not seal (a seal is
+        # a collective): it only lets the local writes finish and says what is left unsealed; close() /
+        # wait_async_saves() seal. A single process has no peers to wait for, so it still seals.
+        # No imports here: a model collected at interpreter shutdown can no longer import anything.
         executor = getattr(self, '_async_write_executor', None)
-        if executor is not None:
+        pending = getattr(self, '_pending_write_leases', None) or []
+        if executor is None and not pending:
+            return
+        dist = torch.distributed
+        if not (dist.is_available() and dist.is_initialized()) or dist.get_world_size() == 1:
             self.shutdown_async_saves()
+            return
+        if executor is not None:
+            self._async_write_executor = None
+            executor.shutdown(wait=True)
+        _logger.warning(f'{type(self).__name__} was collected with checkpoint writes not sealed '
+                        f'({len(pending)} pending); call close() or wait_async_saves() before '
+                        'dropping the model, or those checkpoints have no completion manifest.')
 
     @abstractmethod
     def forward(self, *, inputs: Dict[str, Any], **kwargs) -> ModelOutput:
@@ -433,7 +609,11 @@ class TrainableModel(ABC):
         ...
 
     @abstractmethod
-    def clip_grad_and_step(self, max_grad_norm: float = 1.0, norm_type=2, **kwargs) -> None:
+    def clip_grad_and_step(self,
+                           max_grad_norm: float = 1.0,
+                           norm_type=2,
+                           return_metrics: bool = False,
+                           **kwargs) -> None:
         ...
 
     @abstractmethod
@@ -469,9 +649,10 @@ class TrainableModel(ABC):
                                **kwargs) -> Dict[str, Any]:
         ...
 
-    @abstractmethod
+    @remote_function()
     def apply_patch(self, patch_cls: Union[Patch, Type[Patch], str], **kwargs) -> None:
-        ...
+        """Apply a :class:`Patch` to the wrapped module (worker-side; both backends share this)."""
+        apply_patch(self.model, patch_cls, **kwargs)
 
     @abstractmethod
     def add_metric(self, metric_cls: Union[Metric, str], is_training: Optional[bool] = None, **kwargs) -> None:
@@ -495,6 +676,23 @@ class TrainableModel(ABC):
         from twinkle.perf import Perf
         model = self.strategy.unwrap_model(self.model)
         self._profiler = Perf.enable_process(model=model, profiler_spec=profiler_spec)
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def release_eval_cache(self, *, adapter_name: Optional[str] = None) -> None:
+        """Drop the last forward_only outputs and return cached device blocks."""
+        name = adapter_name if adapter_name is not None else self._get_default_group()
+        status = self.optimizer_group[name].eval_status
+        status.inputs = None
+        status.outputs = None
+        status.forward_kwargs = {}
+        torch_util.empty_cache()
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def release_ipc_rows(self, row_keys: List[str]) -> None:
+        """Release exported CUDA IPC rows after the receiver has mapped their handles."""
+        from twinkle.utils.ipc import release_cuda_ipc_rows
+
+        release_cuda_ipc_rows(row_keys)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def memory_stats(self, *, synchronize: bool = False) -> dict[str, int]:
@@ -570,6 +768,13 @@ class TrainableModel(ABC):
             return head if head is not None else getattr(host, 'scoring_head', None)
         return heads.get(adapter_name)
 
+    def _params_read_scope(self, params):
+        """Hold ``params`` fully readable for the reads made inside the block.
+
+        A strategy that partitions parameters (DeepSpeed ZeRO-3) gathers them on entry and re-partitions
+        on exit; the default leaves them as they are."""
+        return nullcontext()
+
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The head's parameters and calibration buffers under slot-independent keys.
 
@@ -578,10 +783,12 @@ class TrainableModel(ABC):
         head = self._attached_head(adapter_name)
         if head is None:
             return {}
-        return {
-            f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
-            for name, tensor in chain(head.named_parameters(), head.named_buffers())
-        }
+        tensors = list(chain(head.named_parameters(), head.named_buffers()))
+        with self._params_read_scope([tensor for _name, tensor in tensors]):
+            return {
+                f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
+                for name, tensor in tensors
+            }
 
     def _task_head_carries_on_this_rank(self) -> bool:
         """Whether THIS rank is expected to hold the head at all. True by default;
@@ -674,6 +881,76 @@ class TrainableModel(ABC):
             values[name] = value.tolist()
             writes.append((buffer, value))
         return {'temperatures': values}, writes
+
+    def _task_head_adapter_keys(self, adapter_name: Optional[str], head_state: Dict[str, Any]) -> tuple:
+        """Convert an attached readout head's ``task_head.*`` snapshot into the PEFT ``modules_to_save``
+        keys a native-head adapter stores, so a remote-attached checkpoint is key-identical to the
+        local native one. Returns ``(extra_adapter_state, modules_to_save_names)``; ``({}, [])`` for a
+        head-less task. Load-side inverse: :func:`split_head_adapter_key`.
+
+        A standard SeqClsHead writes its classifier Linear under the family's native head name
+        (``score`` for Qwen3_5), shallow weight/bias leaves. A decision / custom head writes its WHOLE
+        subtree (params AND non-persistent calibration buffers) under the canonical ``scoring_head``
+        name; the slot export already excludes the ``_output_embeddings`` alias (not a registered
+        submodule), so no backbone vocab copy lands here. Both normalize the wrapper segments away,
+        exactly as ``normalize_adapter_keys`` renders a native ``modules_to_save`` head."""
+        if not head_state:
+            return {}, []
+        from twinkle.module.head import SeqClsHead
+        head = self._attached_head(adapter_name)
+        if isinstance(head, SeqClsHead):
+            spec = native_classification_head_spec(self.hf_config)
+            save_name = spec['name'] if spec is not None else 'classifier'
+            extra = {}
+            for key, value in head_state.items():
+                leaf = key[len('task_head.'):].split('.')[-1]
+                extra[f'base_model.model.{save_name}.{leaf}'] = value
+            # Register only the head name actually written: vLLM's modules_to_save whitelist is
+            # ['classifier', 'score'], so listing every native head name (incl. output_layer) would
+            # make the checkpoint unloadable there. The family's own head name is the one that rides.
+            return extra, [save_name]
+        # decision / custom head: the whole subtree rides under scoring_head (its canonical mount).
+        extra = {f'base_model.model.scoring_head.{key[len("task_head."):]}': value for key, value in head_state.items()}
+        return extra, ['scoring_head']
+
+    def _restore_head_adapter_keys(self, lifted: Dict[str, Any], adapter_name: Optional[str]) -> bool:
+        """Write unified head keys (``{relative_key: tensor}``, :func:`split_head_adapter_state`) into the
+        attached head / the adapter's bound task-head slot. False when there is nothing to restore or a
+        native-head model owns them (peft / the mcore bridge loads modules_to_save itself); head keys
+        on a host that carries no head for the adapter fail loudly."""
+        if not lifted:
+            return False
+        head = self._attached_head(adapter_name)
+        slots = self.task_head_slots
+        if head is None and slots is not None and adapter_name in slots.bindings:
+            head = slots.head_of(adapter_name, self._task_head_host())
+        if head is None and (slots is None or adapter_name not in slots.bindings):
+            if slots is not None:
+                raise ValueError(f'checkpoint contains task-head weights ({sorted(lifted)[:3]}...) but adapter '
+                                 f'{adapter_name!r} binds no task-head slot; the model and the checkpoint disagree '
+                                 'on the head task.')
+            # Single-model native head: peft / the mcore bridge loads modules_to_save itself.
+            return False
+        from twinkle.module.head import SeqClsHead
+
+        state = {}
+        for rel, value in lifted.items():
+            # A standard SeqClsHead wraps its Linear under 'classifier' (the disk name is the family's
+            # native head, e.g. score.weight -> classifier.weight); a decision head's subtree maps as is.
+            name = f'classifier.{rel.split(".")[-1]}' if isinstance(head, SeqClsHead) else rel
+            state[f'task_head.{name}'] = value
+        self._restore_task_head_state(adapter_name, state)
+        return True
+
+    def _load_task_head_from_adapter(self, checkpoint_dir: str, adapter_name: Optional[str]) -> bool:
+        """:meth:`_restore_head_adapter_keys` of the unified head keys in ``checkpoint_dir``'s adapter."""
+        return self._restore_head_adapter_keys(read_head_adapter_state(checkpoint_dir), adapter_name)
+
+    def _load_task_head(self, checkpoint_dir: str, adapter_name: Optional[str]) -> None:
+        """Restore a checkpoint's trained head: unified ``modules_to_save`` keys inside
+        adapter_model.safetensors first; a legacy ``task_head.safetensors`` sidecar as the fallback."""
+        if not self._load_task_head_from_adapter(checkpoint_dir, adapter_name):
+            self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
 
     def _save_task_head_checkpoint(self, checkpoint_dir: str, adapter_name: Optional[str]) -> None:
         """Gather the attached head on participating ranks and write it on the master."""
@@ -770,8 +1047,14 @@ class TrainableModel(ABC):
                     # values; a silent override would mask a stale parallel list.
                     raise ValueError(f'kwarg {field!r} is also set on the trajectories and disagrees; '
                                      'pass one of them, not two different values')
-        keys = InputProcessor.FEATURE_KEYS
-        features = [{key: value for key, value in row.items() if key in keys} for row in rows]
+        # The processor's model view is the text whitelist PLUS the family payload its template
+        # staged (decision_meta, target_probs, ...); the text whitelist alone would drop that
+        # payload here, before collate can read it, and the readout then sees no meta at all.
+        from twinkle.template.contract.encoding import model_payload_keys
+        features = []
+        for row in rows:
+            keys = InputProcessor.FEATURE_KEYS | model_payload_keys(row)
+            features.append({key: value for key, value in row.items() if key in keys})
         return (features if isinstance(inputs, list) else features[0]), kwargs
 
     # -- response-framed forward_only output (shared by both backends) ------------------
@@ -829,12 +1112,45 @@ class TrainableModel(ABC):
         } for row in rows]
 
     @staticmethod
-    def project_response_frame(outputs: Dict[str, Any], *, labels, completion_mask, rows, tokenizer) -> Dict[str, Any]:
+    def _response_logits_array(row):
+        """Transport one response logits row on CPU without losing precision."""
+        row = row.detach()
+        if row.dtype == torch.bfloat16:
+            # fp16 has the same exponent range needed here and more mantissa bits, so normal
+            # bfloat16 values round-trip exactly; anything else stays fp32.
+            magnitude = row.abs()
+            finite = torch.isfinite(row).all()
+            in_range = ((magnitude == 0) | ((magnitude >= 2.0**-14) & (magnitude <= 65504))).all()
+            safe = bool(finite & in_range)
+            if safe:
+                return row.to(device='cpu', dtype=torch.float16).numpy()
+            return row.to(device='cpu', dtype=torch.float32).numpy()
+        if row.dtype in (torch.float16, torch.float32):
+            if row.device.type == 'cpu':
+                return row.numpy()
+            # Pinned D2H is an order of magnitude faster than the pageable path; the caching host
+            # allocator reuses the block on later steps.
+            pinned = torch.empty(row.shape, dtype=row.dtype, pin_memory=True)
+            pinned.copy_(row)
+            return pinned.numpy()
+        return row.to(device='cpu', dtype=torch.float32).numpy()
+
+    @staticmethod
+    def project_response_frame(outputs: Dict[str, Any],
+                               *,
+                               labels,
+                               completion_mask,
+                               rows,
+                               tokenizer,
+                               keep_logits_on_device: bool = False) -> Dict[str, Any]:
         """Project a forward_only public return copy onto per-sample response rows.
 
         Runs at the public boundary only, on the copied return value. Token-level channels become
         per-sample numeric lists over response positions (``labels != -100`` intersected with
-        ``completion_mask`` when present); other fields keep their frames (``field_frames``).
+        ``completion_mask`` when present); logits rows are converted to CPU arrays (exact float16
+        when a bfloat16 row fits that range, otherwise float32), or kept on the CUDA device when
+        ``keep_logits_on_device`` asks for same-GPU IPC transport. Other fields keep their frames
+        (``field_frames``).
         Derived response ids are cross-checked against the input row's ``response_token_ids``.
         """
         if labels is None:
@@ -906,7 +1222,11 @@ class TrainableModel(ABC):
                     ]
             else:
                 raise ValueError(f'unsupported logits container {type(logits).__name__}.')
-            projected['logits'] = logits_rows
+            if keep_logits_on_device and all(
+                    isinstance(row, torch.Tensor) and row.device.type == 'cuda' for row in logits_rows):
+                projected['logits'] = logits_rows
+            else:
+                projected['logits'] = [TrainableModel._response_logits_array(row) for row in logits_rows]
             frames['logits'] = 'response'
         if outputs.get('embeddings') is not None:
             frames['embeddings'] = 'row'
@@ -1018,6 +1338,18 @@ class TrainableModel(ABC):
         """
         group = self.optimizer_group.get(self._get_default_group())
         return group.optimizer if group is not None else None
+
+    @remote_function(dispatch='all', collect='none', lazy_collect=False)
+    def set_eval_mode(self, enabled: bool = True) -> None:
+        """Put this rank's module tree in eval (enabled) or train mode, blocking on every rank."""
+        model = self.strategy.unwrap_model(self.model)
+        modules = model if isinstance(model, (list, tuple)) else [model]
+        for module in modules:
+            module.train(not enabled)
+        wrappers = self.model if isinstance(self.model, (list, tuple)) else [self.model]
+        for module in wrappers:
+            module.training = not enabled
+        self._eval_mode = bool(enabled)
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def freeze_parameters(

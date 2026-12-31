@@ -5,6 +5,8 @@ import pytest
 
 from twinkle.loss import CrossEntropyLoss, GRPOLoss
 from twinkle.loss.base import Loss
+from twinkle.loss.reward import RewardLoss
+from twinkle.loss.seq_cls import SeqClsLoss
 from twinkle.model.micro_batch import MicroBatchConfig, plan_micro_batches, select_batch, sequence_length
 from twinkle.model.optimizer_group import BaseOptimizerGroup
 from twinkle.model.transformers.transformers import TransformersModel
@@ -126,6 +128,24 @@ def test_sample_mean_and_token_sum_micro_batch_scales():
 
     assert GRPOLoss().micro_batch_scale(inputs, [0]) == .25
     assert CrossEntropyLoss(reduction='sum').micro_batch_scale(inputs, [0]) == 1.0
+
+
+def test_precollated_sample_mean_losses_weight_by_package_samples():
+    from twinkle.processor import make_precollated_batch
+
+    inputs = [
+        make_precollated_batch({}, 4),
+        make_precollated_batch({}, 2),
+    ]
+    losses = [
+        RewardLoss(),
+        SeqClsLoss(problem_type='single_label_classification', num_labels=2),
+    ]
+
+    for loss in losses:
+        assert loss.sample_mean_micro_batches is True
+        assert [loss.micro_batch_scale(inputs, [index]) for index in range(len(inputs))] == pytest.approx(
+            [2 / 3, 1 / 3])
 
 
 def test_loss_without_micro_batch_semantics_fails_when_split():
@@ -537,6 +557,46 @@ def test_forward_only_without_micro_batches_prepares_inputs_once():
     assert model.prepare_calls == 1
 
 
+@pytest.mark.parametrize('plan', [[[0]], [[0, 1]]])
+def test_merge_preserves_model_fields_for_one_in_order_batch(plan):
+    import torch
+    from twinkle.model.micro_batch import merge_micro_batch_outputs
+
+    # Qwen3-TTS has a generation counter, a scalar loss and residual outputs indexed by frame.
+    outputs = {
+        'generation_step': 0,
+        'talker_loss': torch.tensor(1.5),
+        'sub_talker_logits': torch.randn(5, 15, 32),
+        'sub_talker_labels': torch.zeros(5, 15, dtype=torch.long),
+    }
+    result = merge_micro_batch_outputs([outputs], plan)
+    assert result['generation_step'] == 0
+    for field in ('talker_loss', 'sub_talker_logits', 'sub_talker_labels'):
+        torch.testing.assert_close(result[field], outputs[field])
+
+
+@pytest.mark.parametrize('plan', [[[1, 0]], [[0], [1]]])
+def test_merge_still_requires_sample_alignment_for_reordering_or_splitting(plan):
+    import torch
+    from twinkle.model.micro_batch import merge_micro_batch_outputs
+
+    outputs = [{'frame_scores': torch.ones(5, 3)} for _ in plan]
+    with pytest.raises(ValueError, match='expected a sample dimension'):
+        merge_micro_batch_outputs(outputs, plan)
+
+
+def test_single_micro_batch_keeps_standard_field_checks_and_aux_scaling():
+    import torch
+    from twinkle.model.micro_batch import merge_micro_batch_outputs
+
+    with pytest.raises(ValueError, match='forward_only expects None'):
+        merge_micro_batch_outputs([{'past_key_values': (1,)}], [[0]])
+    with pytest.raises(ValueError, match='expected a sample dimension'):
+        merge_micro_batch_outputs([{'logits': torch.ones(3, 2, 4)}], [[0]])
+    result = merge_micro_batch_outputs([{'aux_loss': torch.tensor(4.)}], [[0]], micro_batch_scales=[.5])
+    assert result['aux_loss'].item() == 2.
+
+
 def test_merge_micro_batch_outputs_handles_nested_results():
     import torch
     from twinkle.model.micro_batch import merge_micro_batch_outputs
@@ -816,9 +876,32 @@ class TestMicroBatchConfigFromKwargs:
         assert MicroBatchConfig.from_kwargs({}) is None
         assert MicroBatchConfig.from_kwargs({'learning_rate': 0.1}) is None
 
+    def test_none_micro_batch_size_disables_micro_batching(self, caplog):
+        kwargs = {
+            'micro_batch_size': None,
+            'dynamic_batching': False,
+            'max_tokens_per_micro_batch': None,
+            'packing_algorithm': 'ffd',
+            'learning_rate': 0.1,
+        }
+
+        assert MicroBatchConfig.from_kwargs(kwargs) is None
+        assert kwargs == {'learning_rate': 0.1}
+        assert 'ignoring micro-batch options' in caplog.text
+
+    def test_none_micro_batch_size_rejects_dynamic_batching(self):
+        with pytest.raises(ValueError, match='micro_batch_size is required'):
+            MicroBatchConfig.from_kwargs({
+                'micro_batch_size': None,
+                'dynamic_batching': True,
+                'max_tokens_per_micro_batch': 64,
+            })
+
     def test_partial_configuration_requires_micro_batch_size(self):
         with pytest.raises(ValueError, match='micro_batch_size is required'):
             MicroBatchConfig.from_kwargs({'dynamic_batching': True})
+        with pytest.raises(ValueError, match='micro_batch_size is required'):
+            MicroBatchConfig.from_kwargs({'dynamic_batching': False})
 
     def test_full_configuration_pops_every_option(self):
         kwargs = {
@@ -911,3 +994,41 @@ def test_calculate_loss_reads_the_status_of_the_adapters_own_last_forward():
     calculate_loss = inspect.unwrap(TransformersModel.calculate_loss)
     calculate_loss(harness, adapter_name='a')
     assert harness.optimizer_group['a'].eval_status.num_tokens > 0
+
+
+def test_calculate_loss_defer_scalar_keeps_tensors_without_mutating_previous_normalizer():
+    import inspect
+    import torch
+
+    group = BaseOptimizerGroup(
+        loss_instance=CrossEntropyLoss(reduction='sum'),
+        train_status=SimpleNamespace(
+            loss_value=0,
+            num_tokens=0,
+            inputs={'labels': torch.tensor([[1, 2, -100]])},
+            outputs={'logps': torch.tensor([[-0.1, -0.2, -0.3]])},
+            forward_kwargs={},
+            loss_reduction='sum',
+        ),
+        eval_status=SimpleNamespace(loss_value=0, num_tokens=0),
+    )
+    group.last_forward_training = True
+    harness = SimpleNamespace(
+        optimizer_group={'a': group},
+        device_mesh=None,
+        sp_strategy=None,
+        model=SimpleNamespace(training=True),
+        _get_default_group=lambda: 'a',
+    )
+    calculate_loss = inspect.unwrap(TransformersModel.calculate_loss)
+
+    first = calculate_loss(harness, adapter_name='a', defer_scalar=True)
+    assert torch.is_tensor(first)
+    status = group.train_status
+    assert torch.is_tensor(status.num_tokens)
+    first_tokens = status.num_tokens
+
+    second = calculate_loss(harness, adapter_name='a', defer_scalar=True)
+    assert torch.is_tensor(second)
+    assert float(status.num_tokens) == 4.0
+    assert float(first_tokens) == 2.0

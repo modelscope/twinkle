@@ -26,6 +26,9 @@ class DPOMetric(Metric):
         beta: DPO beta parameter for reward scaling (default: 0.1)
     """
 
+    _scalar_gather = True
+    _scalar_gather_kinds = {'reward_correct': 'int', 'count': 'int', 'has_rewards': 'bool'}
+
     def __init__(self, device_mesh, process_group, ignore_index: int = -100, beta: float = 0.1, **kwargs):
         super().__init__(device_mesh, process_group, **kwargs)
         self.ignore_index = ignore_index

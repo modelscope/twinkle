@@ -12,14 +12,14 @@ Wire contract per flush:
 """
 from __future__ import annotations
 
-import logging
 import torch
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
+from twinkle import get_logger
 from ..protocol.decode import DeltaPatch, decode_delta_wire
 
-logger = logging.getLogger(__name__)
+logger = get_logger()
 
 # Cap on the densified tensors handed to one model.load_weights call, matching SGLang's own
 # delta-apply chunking default.
@@ -31,22 +31,64 @@ LOADER_FQN = 'twinkle.checkpoint_engine.delta.rollout.sglang_loader.apply_delta'
 
 
 def apply_delta(model: torch.nn.Module, named_tensors: Iterable[tuple[str, torch.Tensor]]) -> None:
-    """Decode one sparse delta flush and masked-apply it onto ``model`` in place."""
-    encoding, patches = decode_delta_wire(named_tensors)  # validates the checksum, slices params
-    with _masked_copy():
-        chunk: list[tuple[str, torch.Tensor]] = []
-        chunk_bytes = 0
-        for patch in patches:
-            tensor = _densify(encoding, patch)
-            nbytes = tensor.numel() * tensor.element_size()
-            if chunk and chunk_bytes + nbytes > CHUNK_BYTES:
+    """Decode one sparse delta flush and masked-apply it onto ``model`` in place.
+
+    Fused groups may straddle flush boundaries: incomplete groups wait on the model until their
+    partner arrives, and the end-of-stream marker fails the round if any half is still waiting.
+    """
+    from twinkle.sampler.sglang_sampler.weight_sync import (DELTA_STREAM_END_MARKER, DELTA_STREAM_START_MARKER,
+                                                            AtomicUnitAssembler, atomic_group_specs)
+
+    items = list(named_tensors)
+    markers = {name for name, _ in items if name in (DELTA_STREAM_START_MARKER, DELTA_STREAM_END_MARKER)}
+    round_start = DELTA_STREAM_START_MARKER in markers
+    end_of_stream = DELTA_STREAM_END_MARKER in markers
+    wire = [(name, tensor) for name, tensor in items if name not in markers]
+    encoding, patches = decode_delta_wire(wire)  # validates the checksum, slices params
+    if round_start:
+        previous = getattr(model, '_twinkle_delta_atomic_assembler', None)
+        if previous is not None and previous.pending:
+            logger.warning('Discarding incomplete fused weight groups from the previous delta round: %s',
+                           previous.pending)
+        model._twinkle_delta_atomic_assembler = None
+    assembler = getattr(model, '_twinkle_delta_atomic_assembler', None)
+    if assembler is None:
+        assembler = AtomicUnitAssembler(atomic_group_specs(getattr(model, 'config', None)))
+        model._twinkle_delta_atomic_assembler = assembler
+    units: list[list[tuple[str, tuple[str, DeltaPatch]]]] = []
+    for patch in patches:
+        unit = assembler.add(patch.name, (encoding, patch))
+        if unit is not None:
+            units.append(unit)
+    if end_of_stream:
+        try:
+            assembler.finish()
+        finally:
+            model._twinkle_delta_atomic_assembler = None
+
+    applied_names: list[str] = []
+    try:
+        with _masked_copy():
+            chunk: list[tuple[str, torch.Tensor]] = []
+            chunk_bytes = 0
+            for unit in units:
+                tensors = [(name, _densify(unit_encoding, patch)) for name, (unit_encoding, patch) in unit]
+                applied_names.extend(name for name, _ in tensors)
+                unit_bytes = sum(tensor.numel() * tensor.element_size() for _, tensor in tensors)
+                if chunk and chunk_bytes + unit_bytes > CHUNK_BYTES:
+                    model.load_weights(chunk)
+                    chunk, chunk_bytes = [], 0
+                chunk.extend(tensors)
+                chunk_bytes += unit_bytes
+                if chunk_bytes > CHUNK_BYTES:
+                    model.load_weights(chunk)
+                    chunk, chunk_bytes = [], 0
+            if chunk:
                 model.load_weights(chunk)
-                chunk, chunk_bytes = [], 0
-            chunk.append((patch.name, tensor))
-            chunk_bytes += nbytes
-        if chunk:
-            model.load_weights(chunk)
-    _assert_no_nan(model, [patch.name for patch in patches])
+        _assert_no_nan(model, applied_names)
+    except Exception:
+        model._twinkle_delta_atomic_assembler = None
+        raise
 
 
 def _assert_no_nan(model: torch.nn.Module, names: Iterable[str]) -> None:

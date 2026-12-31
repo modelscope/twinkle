@@ -1,33 +1,12 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
-import re
 import torch
 
 from twinkle import Platform
+from twinkle.utils.transformers_utils import convert_weight_keys, routed_expert_count
 from ..spec import ShardSpec, derive_dtensor_placement
 from .base import DeltaTrainerBackend, TensorShards, TensorWeights
-
-
-def convert_weight_keys(state_dict: dict[str, torch.Tensor], model):
-    # convert state dict keys: https://github.com/huggingface/transformers/pull/38385
-    if not hasattr(model, '_checkpoint_conversion_mapping'):
-        return state_dict
-
-    reverse_key_mapping = {v: k for k, v in model._checkpoint_conversion_mapping.items()}
-    original_weights = {}
-    for key, value in state_dict.items():
-        for pattern, replacement in reverse_key_mapping.items():
-            replacement = replacement.lstrip('^')  # strip off un-needed chars and patterns
-            replacement = re.sub(r'\(.*\)', '', replacement)
-            key, n_replace = re.subn(pattern, replacement, key)
-            # Early exit of the loop
-            if n_replace > 0:
-                break
-
-        original_weights[key] = value
-
-    return original_weights
 
 
 def validate_fsdp2(owner) -> None:
@@ -45,9 +24,7 @@ def validate_fsdp2(owner) -> None:
     if getattr(model, 'peft_config', None) or getattr(model.config, 'quantization_config', None):
         raise ValueError('delta_sharded does not support adapters or quantization')
     config = model.config.get_text_config() if hasattr(model.config, 'get_text_config') else model.config
-    if any(
-            getattr(config, name, 0)
-            for name in ('num_experts', 'moe_num_experts', 'n_routed_experts', 'num_local_experts')):
+    if routed_expert_count(config):
         raise ValueError('Twinkle FSDP delta export does not yet implement backend-specific MoE HF conversion')
     if any(
         (getattr(owner.device_mesh, dim, 1) or 1) != 1 for dim in ('tp_world_size', 'pp_world_size', 'ep_world_size')):

@@ -1,5 +1,4 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-# The marker pass must render empty tools as None, matching _apply_chat_template's `tools or None`.
 from __future__ import annotations
 
 import jinja2

@@ -1,8 +1,9 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import shutil
-import sys
 
 from .gpu import GPU
+
+_vllm_metax_patch_applied = False
 
 
 def is_metax_available() -> bool:
@@ -12,12 +13,17 @@ def is_metax_available() -> bool:
 
 def ensure_vllm_metax_patch() -> None:
     """Apply ``vllm_metax`` fixes once per process before vLLM engine use; no-op when the wheel is absent."""
+    global _vllm_metax_patch_applied
     import importlib
     import importlib.util
-    if importlib.util.find_spec('vllm_metax') is None:
+    if _vllm_metax_patch_applied or importlib.util.find_spec('vllm_metax') is None:
         return
-    if 'vllm_metax.patch' not in sys.modules:
+    register_out_of_tree = getattr(importlib.import_module('vllm_metax'), 'register_out_of_tree', None)
+    if callable(register_out_of_tree):
+        register_out_of_tree()
+    else:
         importlib.import_module('vllm_metax.patch')
+    _vllm_metax_patch_applied = True
 
 
 class Metax(GPU):

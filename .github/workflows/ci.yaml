@@ -35,6 +35,11 @@ concurrency:
 
 env:
   MODELSCOPE_ENVIRONMENT: ci
+  # swift/dev-style first-party dependency: the image bakes an older mcore_bridge than this trunk
+  # is written against (the CP partition strategy classes, mcore_bridge.utils.moe_lora_layout and
+  # the 6-argument split_cp_inputs landed on the bridge's main via #309). Clone and install the
+  # bridge's main rather than trusting the image's bundled copy, as ms-swift's ci.yaml does.
+  MCORE_BRIDGE_REF: main
   # The image's baked MODELSCOPE_CACHE lives inside the disposable container and shadows the
   # warm-cache mount; point it at the mount so downloads outlive the job.
   MODELSCOPE_CACHE: /root/.cache/modelscope
@@ -42,6 +47,24 @@ env:
   GPUS_PER_SLOT: 2
 
 jobs:
+  # The object-storage tests need s3fs + moto (a local mock S3), not a GPU. They run in a clean environment of
+  # their own, so installing them never touches the accelerator images (and never conflicts with their pins).
+  storage:
+    name: storage (mock S3, CPU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e '.[test]'
+      - run: >-
+          python -m pytest -q tests/utils/test_object_storage.py tests/utils/test_object_storage_options.py
+          tests/utils/test_storage_lease_cache.py tests/model/test_model_base.py
+          tests/transformers/test_remote_save_failures.py
   test:
     strategy:
       fail-fast: false
@@ -63,14 +86,21 @@ jobs:
       options: ${{ matrix.options }} --volume=${{ vars.CI_MODELSCOPE_CACHE || '/data/modelscope/model_scope_cache' }}:/root/.cache/modelscope
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: modelscope/mcore-bridge
+          ref: ${{ env.MCORE_BRIDGE_REF }}
+          path: .mcore-bridge
       - if: matrix.accelerator == 'cuda'
         name: Claim this slot's GPUs
         run: .github/slot_devices.sh >> "$GITHUB_ENV"
       # The image owns torch / TE / megatron / vllm / CANN. --no-deps keeps it that way: to add a
       # runtime dependency, rebuild the image, do not grow this file. A test that needs a specific
-      # dependency version installs it itself, inside the test.
+      # dependency version installs it itself, inside the test. mcore-bridge is the exception: it
+      # is a first-party trunk this code is written against, not a base library, and the image's
+      # bundled copy predates the CP partition / packed-expert-LoRA surface this trunk calls.
       - run: |
-          pip install --no-deps -e . -e ./twinkle_cs/client -e ./twinkle_cs/server
+          pip install --no-deps -e . -e ./twinkle_cs/client -e ./twinkle_cs/server -e ./.mcore-bridge
           # tinker is pinned to the version twinkle_cs/client and twinkle_cs/server declare: an
           # unpinned install pulls a newer SDK that conflicts with both and changes the datum API
           # the tests assert against. redis follows the server's own lower bound. ray[serve] adds the

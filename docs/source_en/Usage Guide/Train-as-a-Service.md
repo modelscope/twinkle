@@ -153,4 +153,10 @@ This model is a text-only model, so multimodal tasks are not supported yet. For 
 The official environment currently supports LoRA training only, with the following LoRA requirements:
 
 1. Maximum rank=32
-2. modules_to_save not supported
+2. `modules_to_save` cannot be passed in a training request: whether the head trains is decided by the
+   task (e.g. `task_type=seq_cls`). It is written on save: the head name is registered in
+   `adapter_config.json` and the head weights are stored as `modules_to_save` keys inside
+   `adapter_model.safetensors` (unified PEFT format, identical to a local native-head adapter). When
+   loading an adapter that carries the field, only classification/scoring head names are accepted
+   (`score`/`classifier`/`output_layer`, or a decision family's `task_head`/`scoring_head`); any other
+   name is refused.

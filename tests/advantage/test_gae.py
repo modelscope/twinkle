@@ -112,6 +112,26 @@ def test_out_of_range_knobs_raise_on_both_paths(knob):
         GAEAdvantage().token_advantages([[1.0]], [[0.0]], **{knob: -0.1})
 
 
+def test_kl_coef_zero_runs_without_a_reference_lane():
+    """kl_coef=0 removes the KL term, so the critic needs no reference forward at all."""
+    traj = {
+        'episode_id': 'e0',
+        'response_token_ids': [1, 2],
+        'response_positions': [0, 1],
+        'rollout_logps': [-1.0, -1.0],
+    }
+    score = {'rewards': {'orm': {'r': 1.0}}}
+    value_out = {'values': [[0.0, 0.0]]}
+    est = GAEAdvantage(gamma=1.0, gae_lambda=1.0, normalize=False, kl_coef=0.0, kl_kind='k1')
+    out, _ = est._estimate([traj], [[-1.0, -1.0]], [score], ref_out=None, teacher_out=None, old_out=None,
+                           value_out=value_out, global_step=0)
+    assert out[0]['advantages'] == pytest.approx([1.0, 1.0])
+    with pytest.raises(ValueError, match='requires ref_out'):
+        GAEAdvantage(gamma=1.0, gae_lambda=1.0, normalize=False, kl_coef=0.1,
+                     kl_kind='k1')._estimate([traj], [[-1.0, -1.0]], [score], ref_out=None, teacher_out=None,
+                                             old_out=None, value_out=value_out, global_step=0)
+
+
 def test_token_reward_shaping_puts_the_score_on_the_last_token():
     """``r' = -beta*kl_t`` per token with the ORM score added on the last: the lane GAE consumes."""
     # old_logps - ref_logps = [-1.0+1.5, -2.0+1.5] = [0.5, -0.5] under the k1 estimator.

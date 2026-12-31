@@ -16,8 +16,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from twinkle import remote_class, remote_function
 from twinkle.data_format.message import Tool as ToolInfo
 from twinkle.utils import get_logger
-from .base import (DEFAULT_TOOLS, ENV_MAX_CONCURRENCY, TIMEOUT_EXIT_CODE, Env, StepResult, format_command_output,
-                   truncate_observation)
+from .base import (DEFAULT_TOOLS, ENV_MAX_CONCURRENCY, TIMEOUT_EXIT_CODE, Env, StepResult, _upsert_tool,
+                   format_command_output, truncate_observation)
 
 logger = get_logger()
 
@@ -256,12 +256,7 @@ class AgentEnv(Env):
         Replicas added later are built from constructor arguments only; growing deployments
         should declare tools in a subclass.
         """
-        name = tool_info.get('function', {}).get('name')
-        if not name:
-            raise ValueError(f'tool_info must contain function.name, got: {tool_info!r}')
-        self._custom_tools = [t for t in self._custom_tools if t['function']['name'] != name]
-        self._custom_tools.append(tool_info)
-        self._custom_handlers[name] = handler
+        _upsert_tool(self._custom_tools, self._custom_handlers, tool_info, handler)
 
     @remote_function(dispatch='all', collect='first', lazy_collect=False)
     def register_command_tool(self, tool_info: ToolInfo, command_template: str) -> None:
@@ -278,12 +273,7 @@ class AgentEnv(Env):
                 return f'Error: missing required argument {e} for this tool.'
             return sandbox.run_command({'command': command})
 
-        name = tool_info.get('function', {}).get('name')
-        if not name:
-            raise ValueError(f'tool_info must contain function.name, got: {tool_info!r}')
-        self._custom_tools = [t for t in self._custom_tools if t['function']['name'] != name]
-        self._custom_tools.append(tool_info)
-        self._custom_handlers[name] = handler
+        _upsert_tool(self._custom_tools, self._custom_handlers, tool_info, handler)
 
     # --- Session hooks ---
 
@@ -373,6 +363,35 @@ class AgentEnv(Env):
         else:
             return 1, f'unsupported interpreter {interpreter!r}; use python or shell'
         return state.execute(command, self._workspace_dir, timeout)
+
+    def _resolve_script_path(self, state: AgentSandbox, code_path: str) -> str:
+        # The driver cannot see the sandbox filesystem: resolve and validate inside the sandbox, then
+        # run the resolved file. The resolver prints one marker line; anything else is a resolver failure.
+        resolver = ('import os, sys\n'
+                    'p = os.path.realpath(sys.argv[1])\n'
+                    'w = os.path.realpath(sys.argv[2])\n'
+                    'if p == w or p.startswith(w + os.sep):\n'
+                    '    print("INSIDE:" + p)\n'
+                    'elif not os.path.isfile(p):\n'
+                    '    print("MISSING:" + p)\n'
+                    'else:\n'
+                    '    print("OK:" + p)\n')
+        command = (f'python3 -c {shlex.quote(resolver)} {shlex.quote(code_path)} '
+                   f'{shlex.quote(self._workspace_dir)}')
+        exit_code, output = state.execute(command, '/', self._command_timeout)
+        marker = next(
+            (line for line in reversed((output or '').splitlines()) if line.startswith(('OK:', 'INSIDE:', 'MISSING:'))),
+            '')
+        if exit_code != 0 or not marker:
+            raise RuntimeError(f'could not resolve check code_path {code_path!r} in the sandbox: '
+                               f'exit {exit_code}; output: {(output or "")[-300:]}')
+        if marker.startswith('INSIDE:'):
+            raise ValueError(f'check code_path {code_path!r} resolves inside the episode workspace '
+                             f'({marker[7:]}); the model could edit its own grader there')
+        if marker.startswith('MISSING:'):
+            raise FileNotFoundError(f'check code_path {code_path!r} does not exist on the env filesystem '
+                                    f'({marker[8:]})')
+        return marker[3:]
 
     @remote_function(execute='first', collect='first', lazy_collect=False)
     def tools(self) -> List[ToolInfo]:

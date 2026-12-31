@@ -60,6 +60,7 @@ class InstanceRecord(BaseModel):
     node_name: str | None = None
     devices: list[str] = Field(default_factory=list)
     incarnation: str | None = None
+    single_adapter: bool = False
     dirty: bool = False
     failure: str | None = None
     stopped_at: float | None = None

@@ -78,6 +78,7 @@ class MapRetryDataset:
         return [self[index] for index in indexes]
 
     def __getattr__(self, name: str) -> Any:
-        # Anything else the caller reaches for belongs to the dataset being wrapped; `dataset` itself is
-        # a real attribute, so this cannot recurse through it.
+        # Refuse delegation while unpickling has not restored `dataset` yet.
+        if 'dataset' not in self.__dict__:
+            raise AttributeError(name)
         return getattr(self.dataset, name)

@@ -209,3 +209,93 @@ class TestTiedEmbeddingAliases:
         model = nn.Module()
         model.linear = nn.Linear(2, 2, bias=False)
         assert tied_embedding_aliases(model) == set()
+
+
+class TestNormalizeEngineHfConfig:
+
+    def _vllm_config(self, hf_cfg):
+        return SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_cfg))
+
+    def test_deepseek_v41_disabled_sources_are_filled(self):
+        from twinkle.sampler.vllm_sampler.vllm_engine_compat import normalize_engine_hf_config
+
+        text = SimpleNamespace(
+            model_type='deepseek_v41_text',
+            candidate_source_layer_id=None,
+            kv_source_layer_ids=(),
+            index_source_layer_ids=[],
+            num_hidden_layers=12,
+        )
+        normalize_engine_hf_config(self._vllm_config(SimpleNamespace(model_type='deepseek_v41', text_config=text)))
+        assert text.candidate_source_layer_id == -1
+        assert text.kv_source_layer_ids == [12]
+        assert text.index_source_layer_ids == [12]
+
+    def test_other_models_and_configured_sources_are_untouched(self):
+        from twinkle.sampler.vllm_sampler.vllm_engine_compat import normalize_engine_hf_config
+
+        other = SimpleNamespace(model_type='qwen2', candidate_source_layer_id=None, num_hidden_layers=4)
+        normalize_engine_hf_config(self._vllm_config(other))
+        assert other.candidate_source_layer_id is None
+        text = SimpleNamespace(
+            model_type='deepseek_v41_text',
+            candidate_source_layer_id=3,
+            kv_source_layer_ids=[1],
+            index_source_layer_ids=[2],
+            num_hidden_layers=12,
+        )
+        normalize_engine_hf_config(self._vllm_config(SimpleNamespace(model_type='deepseek_v41', text_config=text)))
+        assert (text.candidate_source_layer_id, text.kv_source_layer_ids, text.index_source_layer_ids) == (3, [1], [2])
+
+
+def test_vllm_lora_weight_patches_are_idempotent(monkeypatch):
+    pytest.importorskip('vllm')
+    import sys
+    import types
+
+    import twinkle.patch.vllm_lora_weights as lora
+    from unittest.mock import Mock
+    from twinkle import Platform
+
+    patch_layout = Mock()
+    monkeypatch.setattr(Platform, 'device_prefix', lambda: 'cuda')
+    monkeypatch.setattr('twinkle.patch.vllm_moe_loader.patch_qwen35_moe_is_3d_moe_weight_false', patch_layout)
+
+    class _TokenizerGroup:
+
+        def get_lora_tokenizer(self, lora_request):
+            return 'base'
+
+    module = types.ModuleType('vllm.transformers_utils.tokenizer_group')
+    module.TokenizerGroup = _TokenizerGroup
+    monkeypatch.setitem(sys.modules, 'vllm.transformers_utils.tokenizer_group', module)
+    original = _TokenizerGroup.get_lora_tokenizer
+    lora.VLLMLoraWeights()(None)
+    patch_layout.assert_called_once_with()
+    first = _TokenizerGroup.get_lora_tokenizer
+    assert _TokenizerGroup._old_get_lora_tokenizer is original
+    lora.VLLMLoraWeights()(None)
+    assert _TokenizerGroup.get_lora_tokenizer is first
+    assert _TokenizerGroup._old_get_lora_tokenizer is original
+    assert _TokenizerGroup().get_lora_tokenizer(None) == 'base'
+
+
+@pytest.mark.parametrize('device,mixed,expected', [
+    ('cuda', True, True),
+    ('cuda', False, True),
+    ('npu', True, False),
+    ('npu', False, True),
+])
+def test_qwen35_worker_layout_patch(monkeypatch, device, mixed, expected):
+    pytest.importorskip('vllm')
+    from unittest.mock import Mock
+    from twinkle.patch import vllm_moe_loader
+    from twinkle.sampler.vllm_sampler import vllm_worker_extension as worker
+
+    patch_layout = Mock()
+    monkeypatch.setattr(worker, 'set_death_signal', lambda: None)
+    monkeypatch.setattr(worker.Platform, 'device_prefix', lambda: device)
+    monkeypatch.setattr(vllm_moe_loader, 'patch_qwen35_moe_is_3d_moe_weight_false', patch_layout)
+    config = SimpleNamespace(lora_config=SimpleNamespace(enable_mixed_moe_lora_format=mixed))
+    worker.TwinkleWorkerExtension(vllm_config=config)
+    assert patch_layout.call_count == int(expected)

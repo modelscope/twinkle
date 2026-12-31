@@ -30,11 +30,13 @@ def _cap_exp(value: 'torch.Tensor', cap: float = -1) -> 'torch.Tensor':
 class PreferenceLossBase(Loss):
     """Base class for preference optimization losses with shared utilities."""
 
+    sample_mean_micro_batches = True
+
     def __init__(self, ignore_index: int = -100):
         self.ignore_index = ignore_index
 
-    def micro_batch_scale(self, inputs, indices):
-        return len(indices) / len(inputs)
+    def micro_batch_scale(self, inputs, indices, *, batch_size=None):
+        return self.sample_mean_micro_batch_scale(inputs, indices, batch_size=batch_size)
 
     def _compute_logps_from_logits(
         self,
@@ -572,6 +574,8 @@ class SimPOLoss(PreferenceLossBase):
     Args:
         beta: Temperature parameter (default: 2.5).
         gamma: Target reward margin (default: 0.5).
+        bc_coef: Weight of the chosen-side NLL term (default: 0.0, pure SimPO). A positive value
+            makes it CPO-SimPO (https://github.com/fe1ixxu/CPO_SIMPO).
         ignore_index: Index to ignore in labels (default: -100).
     """
 
@@ -579,12 +583,14 @@ class SimPOLoss(PreferenceLossBase):
         self,
         beta: float = 2.5,
         gamma: float = 0.5,
+        bc_coef: float = 0.0,
         ignore_index: int = -100,
         **kwargs,
     ):
         super().__init__(ignore_index=ignore_index)
         self.beta = beta
         self.gamma = gamma
+        self.bc_coef = bc_coef
 
     def __call__(
         self,
@@ -619,6 +625,9 @@ class SimPOLoss(PreferenceLossBase):
         # SimPO loss: -log(sigmoid(beta * (r_w - r_l) - gamma))
         logits = self.beta * (chosen_rewards - rejected_rewards) - self.gamma
         loss = -F.logsigmoid(logits).mean()
+
+        if self.bc_coef > 0:
+            loss = loss + self.bc_coef * self._compute_nll_loss(chosen_logps, chosen_labels)
 
         return LossOutput(loss=loss, num_tokens=0)
 

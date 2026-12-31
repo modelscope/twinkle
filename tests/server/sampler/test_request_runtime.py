@@ -292,13 +292,13 @@ def test_shared_sampler_template_requests_do_not_reach_a_worker(monkeypatch):
 
     native = {'template_cls': 'Template', 'init_kwargs': {'model_id': model_id}}
     swift = {'template_cls': 'SwiftTemplate',
-             'init_kwargs': {'template_spec': {'model': {'model_id_or_dir': model_id}}}}
+             'init_kwargs': {'template_spec': {'model': {'model_id_or_dir': model_id}, 'model_info': {}}}}
     assert client.post(endpoint, json=native, headers=headers).json() == {'status': 'ok'}
     assert client.post(endpoint, json=swift, headers=headers).json() == {'status': 'ok'}
     assert client.post(endpoint, json={**native, 'init_kwargs': {'model_id': 'another-model'}},
                        headers=headers).status_code == 400
     assert client.post(endpoint, json={**swift, 'init_kwargs': {'template_spec': {
-        'model': {'model_id_or_dir': 'another-model'}
+        'model': {'model_id_or_dir': 'another-model'}, 'model_info': {}
     }}}, headers=headers).status_code == 400
 
 

@@ -267,6 +267,74 @@ class TestIsQuantizedSyncModel:
                    model_config=_Cfg(hf_config=_Cfg(model_type='qwen2')))
         assert is_quantized_sync_model(cfg) is False
 
+    def test_deepseek_v41_requires_declared_quantization(self):
+        from twinkle.sampler.vllm_sampler.quant_sync.manager import is_quantized_sync_model
+
+        bf16 = _Cfg(quant_config=None,
+                    model_config=_Cfg(hf_config=_Cfg(model_type='deepseek_v41')))
+        assert is_quantized_sync_model(bf16) is False
+
+        quantized = _Cfg(quant_config=None,
+                         model_config=_Cfg(hf_config=_Cfg(
+                             model_type='deepseek_v41',
+                             quantization_config=_Cfg(quant_method='fp8'))))
+        assert is_quantized_sync_model(quantized) is True
+
+        text_quantized = _Cfg(quant_config=None,
+                              model_config=_Cfg(hf_config=_Cfg(
+                                  model_type='deepseek_v41',
+                                  text_config=_Cfg(model_type='deepseek_v41_text',
+                                                   quantization_config=_Cfg(quant_method='fp8')))))
+        assert is_quantized_sync_model(text_quantized) is True
+
+
+def test_apply_unpinned_sleep_backup_patch_is_gated_to_quantized_engines(monkeypatch):
+    from twinkle.sampler.vllm_sampler.quant_sync import manager as M
+
+    calls = []
+    monkeypatch.setattr(M, '_apply_unpinned_sleep_backup_patch', lambda: calls.append(True))
+    monkeypatch.setattr(M._quant_state, 'vllm_patches', [object()])
+    M.apply_vllm_quant_patches(
+        _Cfg(quant_config=None, model_config=_Cfg(hf_config=_Cfg(model_type='qwen2'))))
+    assert calls == []
+    M.apply_vllm_quant_patches(
+        _Cfg(quant_config=None, model_config=_Cfg(hf_config=_Cfg(model_type='deepseek_v4'))))
+    assert calls == [True]
+
+
+def test_strip_adapter_weights_drops_dora_magnitude():
+    from twinkle.sampler.vllm_sampler.quant_sync.worker_extension import _strip_adapter_weights
+
+    weights = [
+        ('a.lora_A.weight', 1),
+        ('a.lora_B.weight', 2),
+        ('a.lora_embedding.weight', 3),
+        ('a.lora_magnitude_vector', 4),
+        ('a.weight', 5),
+    ]
+    assert _strip_adapter_weights(weights) == [('a.weight', 5)]
+
+
+def test_refit_probe_replays_remaining_after_moe_expert_dispatch():
+    from twinkle.sampler.vllm_sampler.vllm_worker_extension import TwinkleWorkerExtension
+
+    worker = object.__new__(TwinkleWorkerExtension)
+
+    class _Model:
+
+        def load_weights(self, weights):
+            raise RuntimeError('reject')
+
+    worker.model_runner = _Cfg(model=_Model())
+    worker._load_lora_wrapped_moe_experts = lambda weights: weights[1:]
+    probed = []
+    worker._probe_weight_load = lambda weights: probed.append(weights)
+    expert = ('experts.w', torch.zeros(1))
+    dense = ('dense.w', torch.ones(1))
+    with pytest.raises(RuntimeError, match='reject'):
+        worker._load_weights([expert, dense], None, False)
+    assert probed == [[dense]]
+
 
 class _Experts(torch.nn.Module):
 

@@ -56,6 +56,8 @@ class Trajectory(InputFeature, total=False):
     truncated: bool
     stop_reason: Any
     turns: int
+    # Which closed segment of a multi-turn episode this row is; rollout writes and reads it back.
+    segment_index: int
 
 
 # The conversational half of a trajectory: what another model re-encodes with its own template.

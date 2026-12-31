@@ -20,6 +20,7 @@ from twinkle.utils import (
     is_valid_ipv6_address,
     pad_and_stack_tensors,
     pad_sequence_to_length,
+    torch_utils,
 )
 from twinkle.utils.seed import stable_seed as _stable_seed
 from twinkle.utils.torch_utils import (
@@ -87,6 +88,41 @@ class TestCloneStateDictToCpu:
         cloned = clone_state_dict_to_cpu(state)
         assert cloned['step'] == 100
         assert cloned['name'] == 'model'
+
+
+class TestExpandableSegmentsOptIn:
+
+    @pytest.mark.parametrize('value', ['', '0', 'false', 'off', 'no'])
+    def test_allocator_is_unchanged_without_explicit_opt_in(self, monkeypatch, value):
+        monkeypatch.delenv('PYTORCH_CUDA_ALLOC_CONF', raising=False)
+        monkeypatch.setenv('TWINKLE_ENABLE_EXPANDABLE_SEGMENTS', value)
+        calls = []
+        monkeypatch.setattr(torch_utils, 'set_expandable_segments', lambda enabled: calls.append(enabled) or True)
+
+        torch_utils.enable_expandable_segments_if_requested()
+
+        assert calls == []
+
+    @pytest.mark.parametrize('value', ['1', 'true', 'yes', 'on', ' TRUE '])
+    def test_explicit_opt_in_enables_expandable_segments(self, monkeypatch, value):
+        monkeypatch.delenv('PYTORCH_CUDA_ALLOC_CONF', raising=False)
+        monkeypatch.setenv('TWINKLE_ENABLE_EXPANDABLE_SEGMENTS', value)
+        calls = []
+        monkeypatch.setattr(torch_utils, 'set_expandable_segments', lambda enabled: calls.append(enabled) or True)
+
+        torch_utils.enable_expandable_segments_if_requested()
+
+        assert calls == [True]
+
+    def test_pytorch_allocator_configuration_wins(self, monkeypatch):
+        monkeypatch.setenv('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:False')
+        monkeypatch.setenv('TWINKLE_ENABLE_EXPANDABLE_SEGMENTS', '1')
+        calls = []
+        monkeypatch.setattr(torch_utils, 'set_expandable_segments', lambda enabled: calls.append(enabled) or True)
+
+        torch_utils.enable_expandable_segments_if_requested()
+
+        assert calls == []
 
 
 class TestPadSequenceToLength:

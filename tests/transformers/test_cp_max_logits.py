@@ -79,7 +79,7 @@ def test_cp_paths_record_max_logits(tmp_path):
     world_size = 2
     manager = mp.Manager()
     record = manager.dict()
-    init_file = str(tmp_path / 'f16c-cp2-init')
+    init_file = str(tmp_path / 'cp2-init')
     mp.spawn(_cp_worker_record, args=(world_size, init_file, record), nprocs=world_size, join=True)
     assert record.get('bound') is not None, 'CP zigzag forward recorded no max-logit on any rank'
 
@@ -102,7 +102,7 @@ def test_muon_clip_does_not_warn_once_the_cp_path_records(tmp_path):
     world_size = 2
     manager = mp.Manager()
     record = manager.dict()
-    init_file = str(tmp_path / 'f16c-cp2-warn-init')
+    init_file = str(tmp_path / 'cp2-warn-init')
     mp.spawn(_cp_worker_warn, args=(world_size, init_file, record), nprocs=world_size, join=True)
     assert record.get('warned') is not True, 'MuonClip warned of a missing measurement although the CP path recorded'
     assert record.get('warn_msg') is not True

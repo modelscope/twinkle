@@ -44,6 +44,11 @@ class MultiLoraTransformersModel:
 - lora_config: 预分配槽位用的 LoRA 配置
 - task / task_head_loader / num_labels: 任务头配置，头槽位同样在 DDP/FSDP wrap 之前预分配，释放时原地复位权重
 
+**头 checkpoint 格式（统一）。** 租户训好的读出头以 PEFT `modules_to_save` 键写进 `adapter_model.safetensors`
+（如 Qwen3.5 的 `base_model.model.score.weight`），头名登记在 `adapter_config.json` 的 `modules_to_save`，
+与本地原生头 adapter 完全一致，远程训与本地训的 checkpoint 可互换。`add_adapter_to_model` 的
+`modules_to_save` 仅接受头名（`score`/`classifier`/`output_layer`、`task_head`/`scoring_head`），其它名一律拒绝。
+
 之所以存在 max_loras 和 max_r 参数，是因为 twinkle 的多 lora 技术方案是在 DDP wrap 之前增加 lora 到 `max_loras` 个，防止后添加的 lora 无法接受 DDP 的管理。
 正因如此，用户的 r 必须要小于等于 max_r 的配置，在实际训练时仅会使用 lora 的部分 rank 参与计算。
 

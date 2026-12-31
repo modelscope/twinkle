@@ -13,6 +13,38 @@ from twinkle.advantage.teacher_signal import (apply_rlsd_reweight, compute_teach
 ATOL = 1e-6
 
 
+@pytest.mark.parametrize('estimator, scale', [
+    (GPGAdvantage, 'none'),
+    (GPGAdvantage, 'batch'),
+    (ReinforcePlusPlusAdvantage, 'group'),
+    (ReinforcePlusPlusAdvantage, 'batch'),
+    (ReinforcePlusPlusAdvantage, 'none'),
+    (OPOAdvantage, 'none'),
+    (OPOAdvantage, 'batch'),
+    (ReinforcePPBaselineAdvantage, 'none'),
+])
+def test_equal_rewards_leave_no_residual(estimator, scale):
+    # Unequal response lengths also exercise rounding in OPO's weighted baseline.
+    kwargs = {'response_lengths': list(range(1, 9))} if estimator is OPOAdvantage else {}
+    adv = estimator()._per_sequence([0.7] * 8, num_generations=8, scale=scale, **kwargs)
+    assert torch.count_nonzero(adv) == 0
+
+
+@pytest.mark.parametrize('estimator', [GPGAdvantage, ReinforcePlusPlusAdvantage, OPOAdvantage, ReinforcePPBaselineAdvantage])
+def test_batch_scaling_excludes_unscored_rows_in_constant_groups(estimator):
+    rewards = [float('nan'), 0.5, 0.5, 0.5, -1., 1., -1., 1.]
+    kwargs = {'response_lengths': [1] * 8} if estimator is OPOAdvantage else {}
+    adv = estimator()._per_sequence(rewards, num_generations=4, scale='batch', **kwargs)
+    # Seven scored rows, four unit deviations and Bessel's correction.
+    expected = torch.tensor([0., 0., 0., 0., -1., 1., -1., 1.]) / math.sqrt(4 / 6)
+    torch.testing.assert_close(adv, expected)
+
+
+def test_reinforce_pp_baseline_keeps_single_generation_rewards():
+    adv = ReinforcePPBaselineAdvantage()._per_sequence([0.7, 0.9], num_generations=1, scale='none')
+    torch.testing.assert_close(adv, torch.tensor([0.7, 0.9]))
+
+
 class TestGPGAdvantage:
     """The dynamic alpha = N / count_nonzero, f_norm, group centering."""
 

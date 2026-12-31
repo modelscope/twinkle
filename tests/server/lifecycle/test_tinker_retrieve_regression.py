@@ -4,33 +4,19 @@ must stay unchanged; it shares the poll_config window but keeps its own wire sha
 """
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from tests.server.state.fake_backend import future_state
 from twinkle_server.gateway.tinker_handlers import _register_gateway_tinker_routes
-
-
-class _State:
-
-    async def assert_future_owner(self, request_id, token):
-        return None
-
-    def __init__(self, record):
-        self._record = record
-
-    async def get_future(self, request_id):
-        return self._record
-
-
-class _Gateway:
-
-    def __init__(self, record):
-        self.state = _State(record)
 
 
 def _client(record):
     app = FastAPI()
-    _register_gateway_tinker_routes(app, lambda: _Gateway(record))
+    state = future_state(record)
+    _register_gateway_tinker_routes(app, lambda: SimpleNamespace(state=state))
     return TestClient(app)
 
 

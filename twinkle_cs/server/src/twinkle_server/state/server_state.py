@@ -348,6 +348,9 @@ class ServerState:
 
     # ----- Future Management -----
 
+    def watch_future(self, request_id: str):
+        return self._future_mgr.watch_changes(request_id)
+
     async def get_future(self, request_id: str) -> dict[str, Any] | None:
         """Retrieve a stored future result as a plain dict."""
         record = await self._future_mgr.get(request_id)

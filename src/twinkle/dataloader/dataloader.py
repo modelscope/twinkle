@@ -101,7 +101,6 @@ class DataLoader:
         if group_by_length and self.lengths is None:
             raise ValueError('group_by_length needs `lengths`, one per sample.')
         self.processor: Optional[InputProcessor] = None
-        self._skip_samples = 0
         self._stream_fast_forward = 0
         # Where an interrupted run left off, split into which epoch and how far into it. Pending until
         # the next pass reads it, because nothing here counts epochs -- see `skip_consumed_samples`.
@@ -112,8 +111,6 @@ class DataLoader:
         self._consumed_train_samples = 0
         # The pass a next_batch() draw is part-way through; None until the first draw.
         self._demand_iter = None
-        self._base_batch_sampler = None
-        self._base_sampler = None
         self._data_generator = None
         # The iterable wrapper, kept because a stream carries its resume offset there rather than in a
         # sampler (see `_begin_pass`). None for a map-style dataset.
@@ -172,9 +169,7 @@ class DataLoader:
 
             if not isinstance(self.dataset, IterableDataset):
                 self.dataloader.__initialized = False
-                self._base_batch_sampler = self.dataloader.batch_sampler
-                self._base_sampler = self.dataloader.sampler
-                self._rebuild_sampler_stack()
+                self._wrap_map_sampler()
                 self.dataloader.__initialized = True
 
     def _resolved_params(self) -> dict:
@@ -430,7 +425,6 @@ class DataLoader:
             self._data_generator.manual_seed(derive_seed(self.data_seed, self._epoch))
         if self._stream_dataset is not None:
             self._stream_dataset.set_epoch(self._epoch)
-            self._skip_samples = skip
             num_workers = int(self.dataloader_params.get('num_workers', 0) or 0)
             if num_workers == 0:
                 self._stream_dataset.skip_samples = skip
@@ -441,25 +435,20 @@ class DataLoader:
                 self._stream_dataset.skip_samples = 0
                 self._stream_fast_forward = skip
             return
-        if skip == self._skip_samples:
-            return
-        self._skip_samples = skip
-        self.dataloader.__initialized = False
-        self._rebuild_sampler_stack()
-        self.dataloader.__initialized = True
+        # With persistent workers, PyTorch reuses the iterator and its original sampler.
+        # Update that sampler in place so the offset applies only to the resumed pass.
+        sampler = self.dataloader.batch_sampler
+        if sampler is None:
+            sampler = self.dataloader.sampler
+        sampler.skip_samples = skip
 
-    def _rebuild_sampler_stack(self):
-        """Put the resume offset and the device-mesh slice back on top of the untouched base samplers.
-
-        Called again after :meth:`skip_consumed_samples`, so the bases are kept aside rather than
-        rewrapped in place; reading samples is :class:`MapRetryDataset`'s job.
-        """
-        if self._base_batch_sampler is not None:
+    def _wrap_map_sampler(self):
+        """Wrap the map-style sampler once, before PyTorch creates its first iterator."""
+        if self.dataloader.batch_sampler is not None:
             batch_sampler = ShardedBatchSampler(
-                self._base_batch_sampler,
+                self.dataloader.batch_sampler,
                 self.device_mesh,
                 self.min_batch_size,
-                skip_samples=self._skip_samples,
                 data_sharding=self.data_sharding,
                 dataset_length=len(self.dataset),
                 batch_size=self.batch_size,
@@ -467,5 +456,5 @@ class DataLoader:
             )
             batch_sampler.set_epoch(self._epoch)
             self.dataloader.batch_sampler = batch_sampler
-        elif self._base_sampler is not None:
-            self.dataloader.sampler = SkipSampler(self._base_sampler, skip_samples=self._skip_samples)
+        else:
+            self.dataloader.sampler = SkipSampler(self.dataloader.sampler)

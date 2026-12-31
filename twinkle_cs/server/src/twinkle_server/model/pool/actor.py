@@ -100,6 +100,7 @@ class TrainingControllerActor:
             lambda: self.core.fail_instance(
                 instance.instance_id,
                 FutureFailureRecord(reason_code='orphaned_replica', attribution='server', message=message),
+                from_health=True,
             ),
         )
 
@@ -158,6 +159,9 @@ class TrainingControllerActor:
 
     async def fail_instance(self, *args):
         return await self.core.fail_instance(*args)
+
+    async def mark_single_adapter(self, instance_id, epoch):
+        await self.core.mark_single_adapter(instance_id, epoch)
 
     async def mark_dirty(self, instance_id, epoch):
         await self.core.mark_dirty(instance_id, epoch)

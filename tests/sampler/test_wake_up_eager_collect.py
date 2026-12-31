@@ -43,7 +43,7 @@ def workers():
     if owns_runtime:
         # Ray's plasma socket path must stay under the 107-byte AF_UNIX limit; a long TMPDIR
         # would push session_<ts>_<pid>/sockets/plasma_store past it, so use /dev/shm.
-        ray_dir = tempfile.mkdtemp(prefix='f16a', dir='/dev/shm')
+        ray_dir = tempfile.mkdtemp(prefix='wake', dir='/dev/shm')
         ray.init(address='local', num_cpus=2, include_dashboard=False, log_to_driver=False,
                  _temp_dir=ray_dir)
     else:

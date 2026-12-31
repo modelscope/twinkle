@@ -4,13 +4,18 @@ import torch
 from dataclasses import field
 from typing import Dict, Optional
 
-from twinkle import requires
+from twinkle.utils import Platform
 from .base import Patch
 
 try:
     from vllm.lora.request import LoRARequest
+    try:
+        from vllm.lora.request import _TensorLoRARequest as NativeTensorLoRARequest
+    except ImportError:
+        NativeTensorLoRARequest = None
 except (ModuleNotFoundError, ImportError):
     LoRARequest = object
+    NativeTensorLoRARequest = None
 
 
 class TensorLoRARequest(LoRARequest):
@@ -27,12 +32,45 @@ class TensorLoRARequest(LoRARequest):
         return self.lora_embeddings
 
 
+def is_3d_lora_weight(peft_config: dict) -> bool:
+    """Whether the adapter's LoRA tensors are 3-D: a fused MoE mount (``moe_lora_fused``) or any
+    parameter-targeted mount (``target_parameters``, the fused expert projections) stores one matrix per
+    fused branch. vLLM's native worker stamps the request's flag from here, and a 3-D adapter loaded through
+    the 2-D wrapper skips the 3-D -> 2-D conversion."""
+    return bool(peft_config.get('moe_lora_fused', False)) or bool(peft_config.get('target_parameters'))
+
+
+def make_tensor_lora_request(*, lora_name: str, lora_int_id: int, lora_path: str, peft_config: dict, lora_tensors: dict,
+                             **kwargs):
+    """Build an in-memory adapter request, using vLLM's native private class when available."""
+    if NativeTensorLoRARequest is not None:
+        return NativeTensorLoRARequest(
+            lora_name=lora_name,
+            lora_int_id=lora_int_id,
+            lora_path=lora_path,
+            _peft_config=peft_config,
+            _lora_tensors=lora_tensors,
+            **kwargs,
+        )
+    return TensorLoRARequest(
+        lora_name=lora_name,
+        lora_int_id=lora_int_id,
+        lora_path=lora_path,
+        peft_config=peft_config,
+        lora_tensors=lora_tensors,
+        **kwargs,
+    )
+
+
 class VLLMLoraWeights(Patch):
 
     def __call__(self, sampler, **kwargs):
-        from twinkle.patch.vllm_moe_loader import patch_qwen35_moe_is_3d_moe_weight_false
-
-        patch_qwen35_moe_is_3d_moe_weight_false()
+        # On Ascend, keep the legacy layout override only for non-mixed LoRA workers.
+        lora_config = kwargs.get('lora_config')
+        legacy_worker = lora_config is not None and not getattr(lora_config, 'enable_mixed_moe_lora_format', False)
+        if Platform.device_prefix() != 'npu' or legacy_worker:
+            from twinkle.patch.vllm_moe_loader import patch_qwen35_moe_is_3d_moe_weight_false
+            patch_qwen35_moe_is_3d_moe_weight_false()
 
         _sampler_ref = sampler
 
@@ -69,6 +107,10 @@ class VLLMLoraWeights(Patch):
                     if module in packed_modules_mapping:
                         expected_lora_modules.extend(packed_modules_mapping[module])
                     else:
+                        expected_lora_modules.append(module)
+                    # Upstream keeps "experts" itself alongside its packed projections; dropping it
+                    # makes a fused MoE adapter report unexpected modules.
+                    if module == 'experts':
                         expected_lora_modules.append(module)
                 expected_lora_modules = list(set(expected_lora_modules))
                 lora_tensors = None
@@ -125,6 +167,10 @@ class VLLMLoraWeights(Patch):
             except Exception as e:
                 raise e
 
+            # Native vLLM stamps the request's MoE layout onto the model (lora/worker_manager.py);
+            # without it the 2D wrapper skips 3D->2D conversion and set_lora asserts on a tensor.
+            lora.is_3d_lora_weight = getattr(lora_request, 'is_3d_lora_weight', False)
+
             if hasattr(self.lora_config, 'lora_extra_vocab_size'):
                 if lora.extra_vocab_size > self.lora_config.lora_extra_vocab_size:
                     raise ValueError(f'LoRA added vocab size {lora.extra_vocab_size} is greater than '
@@ -161,10 +207,10 @@ class VLLMLoraWeights(Patch):
                 return self._old_get_lora_tokenizer(lora_request)
             return _ensure_max_token_id(tokenizer)
 
-        if not hasattr(LRUCacheWorkerLoRAManager, '_old_load_adapter'):
+        if NativeTensorLoRARequest is None and not hasattr(LRUCacheWorkerLoRAManager, '_old_load_adapter'):
             _old_load_adapter = LRUCacheWorkerLoRAManager._load_adapter
             LRUCacheWorkerLoRAManager._load_adapter = patched_load_adapter
             LRUCacheWorkerLoRAManager._old_load_adapter = _old_load_adapter
-            if TokenizerGroup is not None:
-                TokenizerGroup._old_get_lora_tokenizer = TokenizerGroup.get_lora_tokenizer
-                TokenizerGroup.get_lora_tokenizer = patched_get_lora_tokenizer
+        if TokenizerGroup is not None and not hasattr(TokenizerGroup, '_old_get_lora_tokenizer'):
+            TokenizerGroup._old_get_lora_tokenizer = TokenizerGroup.get_lora_tokenizer
+            TokenizerGroup.get_lora_tokenizer = patched_get_lora_tokenizer

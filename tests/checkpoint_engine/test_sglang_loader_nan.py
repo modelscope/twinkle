@@ -8,6 +8,7 @@ from torch import nn
 
 from twinkle.checkpoint_engine.delta.protocol.wire import DeltaParam, checksum
 from twinkle.checkpoint_engine.delta.rollout.sglang_loader import _assert_no_nan, apply_delta
+from twinkle.sampler.sglang_sampler.weight_sync import DELTA_STREAM_END_MARKER, DELTA_STREAM_START_MARKER
 
 
 class _CopyModel(nn.Module):
@@ -85,3 +86,41 @@ def test_dense_flush_replaces_the_whole_parameter():
     spec_u8 = torch.frombuffer(bytearray(json.dumps(spec).encode()), dtype=torch.uint8)
     apply_delta(model, [('__delta_spec__', spec_u8), ('__values__', values)])
     torch.testing.assert_close(model.w.detach(), values)
+
+
+def test_delta_stream_end_marker_is_consumed_and_clears_assembler():
+    model = _CopyModel()
+    flush = _indices_flush('w', (4,), [1], [20.0])
+    flush.append((DELTA_STREAM_END_MARKER, torch.zeros(1, dtype=torch.uint8)))
+    apply_delta(model, flush)
+    torch.testing.assert_close(model.w.detach(), torch.tensor([1.0, 20.0, 3.0, 4.0]))
+    assert getattr(model, '_twinkle_delta_atomic_assembler', None) is None
+
+
+def test_round_start_marker_discards_stale_pending_groups(monkeypatch):
+    from twinkle.sampler.sglang_sampler import weight_sync
+
+    class _PairModel(_CopyModel):
+
+        def __init__(self):
+            super().__init__()
+            self.pair = nn.Module()
+            self.pair.a = nn.Parameter(torch.zeros(4), requires_grad=False)
+            self.pair.b = nn.Parameter(torch.zeros(4), requires_grad=False)
+
+    monkeypatch.setattr(weight_sync, 'atomic_group_specs',
+                        lambda config: (weight_sync.AtomicGroupSpec('pair', ('pair.a', 'pair.b')),))
+    model = _PairModel()
+    # Round 1 ends without the end marker, leaving a half-filled group on the model.
+    apply_delta(model, _indices_flush('pair.a', (4, ), [0], [1.0]))
+    pending = getattr(model, '_twinkle_delta_atomic_assembler', None)
+    assert pending is not None and pending.pending
+
+    # Round 2 starts with the same member name; the stale pending group must be dropped
+    # before adding it, otherwise the assembler raises duplicate-member.
+    round_start = _indices_flush('pair.a', (4, ), [0], [5.0])
+    round_start.insert(0, (DELTA_STREAM_START_MARKER, torch.zeros(1, dtype=torch.uint8)))
+    apply_delta(model, round_start)
+    apply_delta(model, _indices_flush('pair.b', (4, ), [0], [6.0]))
+    assert model.pair.a[0].item() == 5.0
+    assert model.pair.b[0].item() == 6.0

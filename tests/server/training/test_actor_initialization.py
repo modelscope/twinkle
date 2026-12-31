@@ -74,7 +74,7 @@ async def test_heartbeat_keeps_healthy_peer_alive_while_probe_and_close_block():
             await probe_gate.wait()
         return {'unhealthy': instance is bad}
 
-    async def fail(*args):
+    async def fail(*args, **kwargs):
         close_started.set()
         await close_gate.wait()
 
@@ -168,3 +168,35 @@ async def test_shutdown_cancels_and_joins_initialization_before_closing_core():
     await cls.shutdown(actor)
     assert initialization.cancelled() and exited.is_set()
     actor.core.shutdown.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_late_health_failure_during_shutdown_preserves_release():
+    from tests.server.state.fake_backend import FakeBackend
+    from tests.server.training.helpers import create, setup
+
+    controller, state, runtime, _ = await setup(backend=FakeBackend(), min_replicas=1)
+    identity = await create(controller, state, 'plain')
+    instance = controller.instances[controller.trainings[identity].instance_id]
+    instance.single_adapter = True
+    entered, resume = asyncio.Event(), asyncio.Event()
+    shutdown = runtime.shutdown
+
+    async def stop(instance):
+        entered.set()
+        await resume.wait()
+        await shutdown(instance)
+
+    runtime.shutdown = stop
+    releasing = asyncio.create_task(controller.release(identity, 'owner'))
+    await asyncio.wait_for(entered.wait(), 1)
+    try:
+        cls = TrainingControllerActor.__ray_metadata__.modified_class
+        cls._fail_unhealthy(SimpleNamespace(core=controller), instance, 'worker exited during shutdown')
+        await asyncio.sleep(0)
+    finally:
+        resume.set()
+        await releasing
+    await controller.wait_for_jobs()
+    assert controller.trainings[identity].state == 'RELEASED'
+    await controller.shutdown()

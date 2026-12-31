@@ -65,12 +65,12 @@ async def test_concurrent_close_shares_one_stop_and_retries_quarantine(caplog, m
     assert not lifecycle.jobs and not lifecycle.closing
 
 @pytest.mark.asyncio
-async def test_shared_health_rule_tolerates_transient_probe_timeout():
+async def test_shared_health_rule_tolerates_busy_timeouts_but_retires_a_hung_replica():
     from twinkle_server.resources.instances import InstanceLifecycle
     clock = SimpleNamespace(now=0)
     lifecycle = InstanceLifecycle('health', clock=lambda: clock.now)
 
-    async def unreachable():
+    async def busy():
         raise TimeoutError('control-plane probe timed out')
 
     async def healthy():
@@ -79,15 +79,39 @@ async def test_shared_health_rule_tolerates_transient_probe_timeout():
     async def failed():
         return {'unhealthy': True}
 
-    assert await lifecycle.health('instance', unreachable) is None
-    clock.now = 29
-    assert await lifecycle.health('instance', unreachable) is None
-    clock.now = 30
-    assert await lifecycle.health('instance', unreachable) is False
+    async def unreachable():
+        raise RuntimeError('actor died')
+
+    # A busy replica keeps timing out through the 30s backend-failure window and survives.
+    for now in (0, 29, 30, 299):
+        clock.now = now
+        assert await lifecycle.health('instance', busy) is None
+    # An answer in between restarts the grace clock.
+    clock.now = 200
     assert await lifecycle.health('instance', healthy) is True
-    assert not lifecycle.unreachable_since
-    assert await lifecycle.health('instance', unreachable) is None
+    assert not lifecycle.timeout_since
+    clock.now = 499
+    assert await lifecycle.health('instance', busy) is None
+    # A replica whose probe never completes within the grace is retired.
+    clock.now = 500
+    assert await lifecycle.health('instance', busy) is False
+    assert await lifecycle.health('instance', healthy) is True
+    assert not lifecycle.unreachable_since and not lifecycle.timeout_since
+    assert await lifecycle.health('instance', busy) is None
     assert await lifecycle.health('instance', failed) is False
+    # A backend failure is not granted the busy grace.
+    clock.now = 501
+    assert await lifecycle.health('instance', unreachable) is None
+    clock.now = 530
+    assert await lifecycle.health('instance', unreachable) is False
+    # An unhealthy answer must not refresh the busy grace: a later timeout is judged from the
+    # last HEALTHY answer (800), not from the unhealthy one (1100).
+    clock.now = 800
+    assert await lifecycle.health('instance', healthy) is True
+    clock.now = 1100
+    assert await lifecycle.health('instance', failed) is False
+    clock.now = 1101
+    assert await lifecycle.health('instance', busy) is False
 
 
 def _patch_actor_cleanup_rpc(monkeypatch, rows):

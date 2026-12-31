@@ -191,6 +191,25 @@ def test_legacy_instance_callables(fake_ascend, monkeypatch):
     assert fake_ascend == []
 
 
+def test_gdn_patch_preserves_decoder_recomputation(tiny_model, fake_ascend, monkeypatch):
+    # This checks the patch preserves reentrant-checkpoint recomputation (grad off then on), not
+    # kernel numerics: run the torch reference path (fake_ascend) on CPU so it is deterministic and
+    # does not depend on the real fla/causal_conv1d kernel's CUDA + channel-divisible-by-8 constraints,
+    # which the tiny fixture model cannot satisfy.
+    decoder = tiny_model.model.layers[0]
+    _preserve_patches(monkeypatch, decoder)
+    tiny_model.train()
+    tiny_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': True})
+    GatedDeltaNetPaddingFreePatch()(tiny_model)
+
+    calls = []
+    decoder.linear_attn.register_forward_pre_hook(lambda *_: calls.append(torch.is_grad_enabled()))
+    x = torch.randn(1, 4, tiny_model.config.hidden_size, requires_grad=True)
+    decoder(x, position_embeddings=None).sum().backward()
+    # Reentrant checkpointing runs forward without grad, then replays it with grad.
+    assert calls == [False, True]
+
+
 def test_packed_native_and_ulysses_routes(tiny_model, fake_ascend, monkeypatch):
     decoder = tiny_model.model.layers[0]
     layer = decoder.linear_attn

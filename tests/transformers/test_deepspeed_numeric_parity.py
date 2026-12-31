@@ -113,3 +113,41 @@ def test_reverse_doubled_lr_moves_the_update(monkeypatch):
     ds_opt.zero_grad()
     assert any(not torch.allclose(a.detach(), b.detach(), atol=1e-6)
                for a, b in zip(ref.parameters(), ds.parameters()))
+
+
+@pytest.mark.parametrize('stage, flag, partitioned', [(2, None, False), (3, None, True), (3, 'false', False)])
+def test_pretrained_partition_timing(monkeypatch, stage, flag, partitioned):
+    from transformers.integrations.deepspeed import is_deepspeed_zero3_enabled
+    from twinkle.model.transformers.strategy.deepspeed import DeepSpeedStrategy
+
+    # ZeRO-3 zero.Init on the CPU accelerator drives DeepSpeed's shared-memory comm op
+    # (deepspeed_shm_comm). When that extension is not built in this environment the op cannot
+    # load, so skip the zero3 cases rather than fail on a missing optional backend.
+    if stage == 3:
+        from deepspeed.git_version_info import installed_ops
+        if not installed_ops.get('deepspeed_shm_comm', False):
+            pytest.skip('deepspeed CPU shm_comm op (deepspeed_shm_comm) is not built in this environment')
+
+    _dist_env(monkeypatch)
+    if flag is None:
+        monkeypatch.delenv('ACCELERATE_DEEPSPEED_ZERO3_INIT', raising=False)
+    else:
+        monkeypatch.setenv('ACCELERATE_DEEPSPEED_ZERO3_INIT', flag)
+    strategy = DeepSpeedStrategy(mixed_precision='no', deepspeed_config={
+        'zero_optimization': {'stage': stage}, 'train_micro_batch_size_per_gpu': 2,
+        'gradient_accumulation_steps': 1})
+    with strategy.pretrained_load_context():
+        assert is_deepspeed_zero3_enabled() == partitioned
+        model = _model()
+    assert all(hasattr(p, 'ds_id') == partitioned for p in model.parameters())
+
+    if flag == 'false':
+        with pytest.raises(ValueError, match='load failed'):
+            with strategy.pretrained_load_context():
+                raise ValueError('load failed')
+        assert is_deepspeed_zero3_enabled()
+        expected = _model()
+        strategy.wrap_model(model, torch.optim.AdamW(model.parameters()))
+        for param, ref in zip(model.parameters(), expected.parameters()):
+            assert param.numel() == 0
+            torch.testing.assert_close(param.ds_tensor, ref.detach().flatten())

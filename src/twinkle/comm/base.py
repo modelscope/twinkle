@@ -24,14 +24,15 @@ from __future__ import annotations
 
 import enum
 import inspect
-import logging
 import torch
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, ClassVar, Protocol
 
-logger = logging.getLogger(__name__)
+from twinkle.utils import get_logger
+
+logger = get_logger()
 
 DEFAULT_TIMEOUT = timedelta(seconds=300)
 
@@ -225,8 +226,7 @@ class Communicator(ABC):
 
     def synchronize(self) -> None:
         """Block the host until work queued on this communicator's device has finished."""
-        if self._destroyed:
-            self._check_alive()
+        self._check_alive()
         if self.device.type == 'cpu':
             return
         from twinkle.utils.framework import Torch

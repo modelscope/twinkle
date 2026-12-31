@@ -4,6 +4,15 @@ import torch
 from typing import Optional, Sequence, Union
 
 
+def subtract_group_baseline(grouped: torch.Tensor, baseline: torch.Tensor) -> torch.Tensor:
+    """Subtract the baseline without leaving roundoff in groups of equal scored rewards."""
+    missing = grouped.isnan()
+    low = grouped.masked_fill(missing, float('inf')).amin(dim=1, keepdim=True)
+    high = grouped.masked_fill(missing, -float('inf')).amax(dim=1, keepdim=True)
+    # Keep unscored rows as NaN until batch normalization is complete.
+    return grouped - torch.where(low == high, grouped, baseline)
+
+
 def nanstd(tensor: torch.Tensor, dim: Optional[int] = None, keepdim: bool = False) -> torch.Tensor:
     """Standard deviation ignoring NaNs, Bessel-corrected (NaN where fewer than 2 valid entries)."""
     mean = torch.nanmean(tensor, dim=dim, keepdim=True)
@@ -69,7 +78,8 @@ def compute_gdpo_advantages(
         r_i = rewards_per_func[:, i].view(-1, K)
         g_mean = torch.nanmean(r_i, dim=1, keepdim=True)
         g_std = nanstd(r_i, dim=1, keepdim=True) + 1e-8
-        norm_i = torch.nan_to_num((r_i - g_mean) / g_std, nan=0.0)
+        centered = subtract_group_baseline(r_i, g_mean)
+        norm_i = torch.nan_to_num(centered / g_std, nan=0.0)
         normalized.append(weights[i] * norm_i.view(-1))
     summed = sum(normalized)
     return (summed - summed.mean()) / (summed.std() + 1e-8)

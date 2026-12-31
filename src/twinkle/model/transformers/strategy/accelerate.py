@@ -6,7 +6,8 @@ from typing import Any, Dict, Literal, Mapping, Optional
 from twinkle import DeviceMesh
 from twinkle.model.state_dict_utils import collect_local_state, key_belongs_to_adapter
 from twinkle.utils import get_logger
-from .base import TransformerStrategyBase, fsdp_pretrained_load_context
+from .base import (TransformerStrategyBase, enable_moe_unused_param_sync, fsdp_pretrained_load_context,
+                   resolve_frozen_towers, settle_frozen_tower)
 
 logger = get_logger()
 
@@ -42,6 +43,8 @@ class AccelerateStrategy(TransformerStrategyBase):
         if self._tp_enabled:
             self._validate_tp_device_mesh(device_mesh)
         parallelism_config = self._parallelism_config_from_device_mesh(device_mesh)
+        # Frozen-tower paths the caller passes for the non-FSDP2 settle in wrap_model (FSDP2 reads the plugin).
+        self._frozen_tower_paths = [p for p in (fsdp_config or {}).get('ignored_modules', []) if isinstance(p, str)]
         fsdp_plugin = self._fsdp_config_from_device_mesh(device_mesh, fsdp_config, memory_efficient_init)
 
         kwargs_handlers = [
@@ -244,6 +247,13 @@ class AccelerateStrategy(TransformerStrategyBase):
         if duplicates and fsdp2:
             self._untie_shared_weights(model, [obj for obj in args if isinstance(obj, torch.optim.Optimizer)],
                                        duplicates)
+        frozen_towers = []
+        ignored_modules = getattr(plugin, 'ignored_modules', None) if fsdp2 else None
+        if isinstance(ignored_modules, (list, tuple)) and any(isinstance(path, str) for path in ignored_modules):
+            # accelerate resolves ignored_modules itself and only accepts modules or a regex over the wrapper's
+            # names, which a PEFT prefix shifts; resolve the base-relative paths to modules here.
+            frozen_towers = [tower for _, tower in resolve_frozen_towers(model, ignored_modules)]
+            plugin.ignored_modules = frozen_towers
         if fsdp2 and self.accelerator.is_fsdp2 and not any(isinstance(obj, torch.optim.Optimizer) for obj in args):
             # A frozen forward-only model never has an optimizer and Accelerator.prepare's FSDP2
             # guard refuses model-only calls; _prepare_fsdp2 handles model-only exactly.
@@ -262,6 +272,21 @@ class AccelerateStrategy(TransformerStrategyBase):
                                                         self.__dict__.get('_optimizer_param_names'))
                 self._remember_optimizer_params(prepared[0], optimizer)
         self._init_fsdp_dtype_bookkeeping(prepared[0])
+        if frozen_towers:
+            # FSDP2 leaves ignored params unsharded, unplaced and outside its mixed-precision cast;
+            # the same settle native FSDP applies to its frozen towers.
+            policy = getattr(plugin, 'mixed_precision_policy', None)
+            for tower in frozen_towers:
+                settle_frozen_tower(
+                    tower, device=self.accelerator.device, param_dtype=getattr(policy, 'param_dtype', None))
+        if fsdp2:
+            enable_moe_unused_param_sync(prepared[0])
+        elif self.__dict__.get('_frozen_tower_paths'):
+            # Outside FSDP2 nothing casts frozen (ignored) towers: they keep their loaded fp32 dtype and
+            # emit fp32 activations into a bf16 downstream conv, so settle them to the compute dtype.
+            param_dtype = {'bf16': torch.bfloat16, 'fp16': torch.float16}.get(self.__dict__.get('mixed_precision'))
+            for _, tower in resolve_frozen_towers(model, self._frozen_tower_paths):
+                settle_frozen_tower(tower, device=self.accelerator.device, param_dtype=param_dtype)
         return result
 
     def readout_forward(self, model, inputs):
