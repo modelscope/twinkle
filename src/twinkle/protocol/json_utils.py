@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import sys
 from collections.abc import Mapping
 from dataclasses import fields, is_dataclass
 from io import BytesIO
@@ -25,6 +26,9 @@ def json_safe(obj: Any) -> Any:
     tolist = getattr(obj, 'tolist', None)
     if callable(tolist) and not isinstance(obj, _PRIMITIVE_TYPES):
         try:
+            # Native tensors yield Python scalars; object arrays can still contain tensors.
+            if type(obj) is getattr(sys.modules.get('torch'), 'Tensor', None):
+                return tolist()
             return json_safe(tolist())
         except Exception:
             pass
