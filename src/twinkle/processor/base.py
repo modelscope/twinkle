@@ -715,12 +715,14 @@ class InputProcessor:
         attn_implementation = getattr(hf_config, '_attn_implementation', None)
         is_gdn = bool(kwargs.get('gdn_padding_free_enabled', False))
         supported = is_flash_attention_implementation(attn_implementation) and transformers_accepts_fa_varlen_kwargs()
-        if is_gdn and not supported:
+        padding_free = bool(self.padding_free or self._any_packing(inputs))
+        # The guard only applies when actually packing: a padded batch keeps each row separate, so
+        # GDN + SDPA forwards it normally (the GDN patch falls back when cu_seq_lens_q is None).
+        if is_gdn and not supported and padding_free:
             raise RuntimeError('Transformers padding_free/packed batches require a FlashAttention backend whose '
                                f'_flash_attention_forward takes cu_seq_lens_q; got attn_implementation='
                                f'{attn_implementation!r}. SDPA/eager attention cannot isolate logical sequences '
                                'after they are concatenated into one physical row.')
-        padding_free = bool(self.padding_free or self._any_packing(inputs))
         if not padding_free or not supported:
             return inputs
 

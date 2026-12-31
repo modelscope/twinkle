@@ -90,3 +90,20 @@ def test_packed_expert_lora_layouts_are_owned_by_mcore_bridge():
     lone, did_fuse = fuse_packed_expert_lora(adapter('down_proj'))
     assert not did_fuse
     assert set(lone) == set(adapter('down_proj'))
+
+
+@pytest.mark.parametrize(
+    ('peft_config', 'expected'),
+    [
+        # target_parameters (fused expert projections) stores one matrix per fused branch -> 3-D.
+        ({'target_parameters': ['mlp.experts.gate_up_proj', 'mlp.experts.down_proj']}, True),
+        ({'moe_lora_fused': True}, True),
+        ({'target_modules': ['q_proj', 'v_proj']}, False),
+        # An empty target_parameters list is not a parameter-targeted mount.
+        ({'target_modules': ['q_proj'], 'target_parameters': []}, False),
+        ({}, False),
+    ],
+    ids=['target_parameters', 'moe_fused', 'plain_2d', 'empty_target_parameters', 'empty_config'])
+def test_is_3d_lora_weight(peft_config, expected):
+    from twinkle.patch.vllm_lora_weights import is_3d_lora_weight
+    assert is_3d_lora_weight(peft_config) is expected

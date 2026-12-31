@@ -357,3 +357,104 @@ class TestResumeHorizon:
         assert new.num_training_steps == 30  # clobbered
         lr = _step_through(new, range(16, 41))
         assert lr[40] > 0.0  # resurrected
+
+
+class _MegatronLikeScheduler:
+    """Minimal independent replica of megatron's OptimizerParamScheduler (linear decay).
+
+    Only the surface restore_opt_param_scheduler touches: the live shape attrs
+    (lr_decay_steps / lr_warmup_steps / wd_incr_steps), a state_dict carrying the checkpoint
+    aliases, and a load_state_dict that adopts the dict and re-applies lr at the restored point.
+    The lr formula is the textbook linear warmup + linear decay, hand-derived independently of
+    the product code.
+    """
+
+    def __init__(self, max_lr, min_lr, lr_warmup_steps, lr_decay_steps, wd_incr_steps=0):
+        self.max_lr = max_lr
+        self.min_lr = min_lr
+        self.lr_warmup_steps = lr_warmup_steps
+        self.lr_decay_steps = lr_decay_steps
+        self.wd_incr_steps = wd_incr_steps
+        self.num_steps = 0
+        self.lr = self.get_lr()
+
+    def get_lr(self):
+        if self.num_steps <= self.lr_warmup_steps:
+            return self.max_lr * self.num_steps / max(1, self.lr_warmup_steps)
+        if self.num_steps >= self.lr_decay_steps:
+            return self.min_lr
+        ratio = (self.num_steps - self.lr_warmup_steps) / (self.lr_decay_steps - self.lr_warmup_steps)
+        return self.max_lr + (self.min_lr - self.max_lr) * ratio
+
+    def step(self, increment=1):
+        self.num_steps += increment
+        self.lr = self.get_lr()
+
+    def state_dict(self):
+        return {
+            'max_lr': self.max_lr,
+            'min_lr': self.min_lr,
+            'num_steps': self.num_steps,
+            'lr': self.lr,
+            'lr_decay_steps': self.lr_decay_steps,
+            'end_iter': self.lr_decay_steps,
+            'decay_steps': self.lr_decay_steps,
+            'lr_warmup_steps': self.lr_warmup_steps,
+            'warmup_iter': self.lr_warmup_steps,
+            'warmup_steps': self.lr_warmup_steps,
+            'wd_incr_steps': self.wd_incr_steps,
+        }
+
+    def load_state_dict(self, sd):
+        for key, value in sd.items():
+            setattr(self, key, value)
+        self.lr = self.get_lr()
+
+
+class TestRestoreOptParamScheduler:
+    """megatron-side resume (twinkle.module.scheduler._base.restore_opt_param_scheduler): a finished
+    old schedule must not pin the resumed run to min_lr; the shape entries are rewritten to the live
+    horizon while progress (num_steps) and the lr endpoints round-trip."""
+
+    def test_finished_old_schedule_rebases_to_new_horizon(self):
+        from twinkle.module.scheduler import restore_opt_param_scheduler
+        # Old run finished its 1000-step cosine/linear horizon at step 1000 (lr == min_lr).
+        old = _MegatronLikeScheduler(max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=100, lr_decay_steps=1000)
+        old.step(increment=1000)
+        assert old.lr == 1e-4
+        state = old.state_dict()
+        # Resume rebuilt with a longer horizon (2000 steps, 200 warmup).
+        live = _MegatronLikeScheduler(max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=200, lr_decay_steps=2000)
+        restore_opt_param_scheduler(live, state)
+        assert live.lr_decay_steps == 2000
+        assert live.lr_warmup_steps == 200
+        assert live.num_steps == 1000
+        # Hand-computed lr at step 1000 under the NEW plan: ratio=(1000-200)/(2000-200)=4/9.
+        expected = 1e-3 + (1e-4 - 1e-3) * (800 / 1800)
+        assert live.lr == pytest.approx(expected, rel=1e-9)
+        assert live.lr > 1e-4  # not pinned to min_lr by the stale horizon
+
+    def test_same_horizon_resume_recomputes_saved_lr(self):
+        from twinkle.module.scheduler import restore_opt_param_scheduler
+        old = _MegatronLikeScheduler(max_lr=2e-3, min_lr=1e-5, lr_warmup_steps=50, lr_decay_steps=500)
+        old.step(increment=200)
+        state = old.state_dict()
+        live = _MegatronLikeScheduler(max_lr=2e-3, min_lr=1e-5, lr_warmup_steps=50, lr_decay_steps=500)
+        restore_opt_param_scheduler(live, state)
+        assert live.num_steps == 200
+        assert live.lr == pytest.approx(state['lr'], rel=1e-12)
+
+    def test_input_state_not_mutated_and_endpoints_preserved(self):
+        from twinkle.module.scheduler import restore_opt_param_scheduler
+        old = _MegatronLikeScheduler(
+            max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=100, lr_decay_steps=1000, wd_incr_steps=1000)
+        old.step(increment=1000)
+        state = old.state_dict()
+        snapshot = dict(state)
+        live = _MegatronLikeScheduler(
+            max_lr=1e-3, min_lr=1e-4, lr_warmup_steps=200, lr_decay_steps=2000, wd_incr_steps=2000)
+        restore_opt_param_scheduler(live, state)
+        assert state == snapshot  # the caller's checkpoint dict is untouched
+        assert live.max_lr == 1e-3 and live.min_lr == 1e-4
+        # wd_incr_steps is a shape entry too: rewritten to the live plan, not the checkpoint's.
+        assert live.wd_incr_steps == 2000

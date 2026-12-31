@@ -605,3 +605,71 @@ def test_gkd_releases_local_ipc_refs_on_empty_response_early_exit(monkeypatch):
         {'labels': labels}, {'logits': student_local}, teacher_logits=[row], _vocab_parallel_logits=True)['loss']
     assert loss.item() == 0.0
     assert released == [['shard-0']]
+
+
+class TestReferenceKLPerToken:
+    """k3 KL estimator ``expm1(d) - d`` (twinkle.loss.utils.reference_kl_per_token).
+
+    Independent oracle: the Taylor series ``d^2/2 + d^3/6 + d^4/24`` evaluated in float64 from the
+    *actual* fp32 difference ``d = ref_logps - logps`` (the next term is < |d|^5/120, negligible).
+    A naive ``exp(d) - 1 - d`` loses the small difference to fp32 cancellation: at |d|=1e-4 the
+    exp-1 form rounds to exactly 0 (100% relative error), while expm1 stays within ~7e-4.
+    """
+
+    @pytest.mark.parametrize('delta', [1e-3, 1e-4, -1e-3, -1e-4])
+    def test_small_delta_matches_taylor_oracle(self, delta):
+        from twinkle.loss.utils import reference_kl_per_token
+        logps = torch.full((4, 6), -2.0, dtype=torch.float32)
+        ref_logps = logps + delta
+        d = (ref_logps - logps).double()
+        oracle = d**2 / 2 + d**3 / 6 + d**4 / 24
+        got = reference_kl_per_token(ref_logps, logps).double()
+        torch.testing.assert_close(got, oracle, rtol=2e-3, atol=0)
+
+    def test_naive_exp_minus_one_is_less_accurate(self):
+        # Demonstrates the failure surface the expm1 implementation kills: at |d|=1e-4 the
+        # cancellation-prone form collapses to 0 while the Taylor oracle is ~5e-9.
+        from twinkle.loss.utils import reference_kl_per_token
+        logps = torch.full((2, 3), -2.0, dtype=torch.float32)
+        ref_logps = logps + 1e-4
+        d = torch.clamp(ref_logps - logps, -20.0, 20.0)
+        naive = torch.clamp(torch.exp(d) - 1 - d, -10.0, 10.0)
+        oracle = (ref_logps - logps).double()**2 / 2
+        assert naive.double().max().item() == 0.0
+        assert reference_kl_per_token(ref_logps, logps).double().min().item() > 0.5 * oracle.min().item()
+
+    @pytest.mark.parametrize('delta', [30.0, -30.0])
+    def test_large_delta_is_clamped(self, delta):
+        from twinkle.loss.utils import reference_kl_per_token
+        logps = torch.zeros(2, 2)
+        ref_logps = logps + delta
+        got = reference_kl_per_token(ref_logps, logps)
+        # d clamps to +/-20; expm1(20)-20 and expm1(-20)+20 both exceed the +/-10 output clamp.
+        assert torch.all(got == 10.0)
+
+    def test_tiny_delta_stays_nonnegative(self):
+        from twinkle.loss.utils import reference_kl_per_token
+        logps = torch.full((1, 8), -1.0)
+        deltas = torch.tensor([1e-7, -1e-7, 1e-6, -1e-6, 0.0, 5e-8, -5e-8, 1e-8]).reshape(1, 8)
+        got = reference_kl_per_token(logps + deltas, logps)
+        assert torch.all(got >= 0.0)
+
+    def test_grpo_beta_penalty_consumes_k3(self):
+        # Reachable path: GRPOLoss._reduce_loss adds beta * reference_kl_per_token (grpo.py:502-504).
+        # With old_logps == logps the ratio is 1, so per-token loss is -adv + beta * k3; the default
+        # aggregation is sequence-mean then batch-mean. Oracle uses math.expm1 in float64.
+        import math
+        labels = torch.tensor([[1, -100, -100], [1, 1, 1]])
+        logps = torch.zeros(2, 3)
+        delta = 0.05
+        ref_logps = logps + delta
+        advantages = torch.tensor([[1.0], [3.0]])
+        beta = 0.1
+        result = GRPOLoss(beta=beta)(
+            {'labels': labels}, {'logps': logps}, old_logps=logps, ref_logps=ref_logps, advantages=advantages)
+        mask = labels != -100
+        d = (ref_logps - logps).double()
+        k3 = torch.tensor([[math.expm1(float(x)) - float(x) for x in row] for row in d])
+        per_token = -advantages + beta * k3
+        seq_mean = (per_token * mask).sum(1) / mask.sum(1)
+        assert result['loss'].item() == pytest.approx(seq_mean.mean().item(), abs=1e-6)

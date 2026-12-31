@@ -143,6 +143,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self.use_distributed_optimizer = False
         kwargs.pop('use_distributed_optimizer', None)
         self.variable_seq_lengths = kwargs.get('variable_seq_lengths', True)
+        # Mirrors MegatronModel.__init__: forward_backward reads _fused_log_probs to decide the fused
+        # logp path; this parallel __init__ must initialise it too (popped so it never reaches strategy).
+        self._fused_log_probs = bool(kwargs.pop('fused_log_probs', False))
         self.optimizer_group = {}
         # Popped here so neither key reaches MegatronStrategy / ModelConfig; mirrors the parent.
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))

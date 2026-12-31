@@ -61,3 +61,27 @@ class TestNoSplitModulesPatch:
         clean = SimpleNamespace()
         assert NoSplitModulesPatch().unpatch(clean) is clean
         assert not hasattr(clean, '_no_split_modules')
+
+
+class TestQuantMethodOf:
+    """quant_method_of reads quant_method off config.quantization_config in either spelling:
+    a dict on older configs, an attribute object on newer ones."""
+
+    @pytest.mark.parametrize('method', ['awq', 'gptq', 'fp8'])
+    def test_dict_spelling(self, method):
+        from twinkle.patch.quantization import quant_method_of
+        config = SimpleNamespace(quantization_config={'quant_method': method, 'bits': 4})
+        assert quant_method_of(config) == method
+
+    @pytest.mark.parametrize('method', ['awq', 'gptq', 'fp8'])
+    def test_object_spelling(self, method):
+        from twinkle.patch.quantization import quant_method_of
+        config = SimpleNamespace(quantization_config=SimpleNamespace(quant_method=method))
+        assert quant_method_of(config) == method
+
+    def test_absent_or_incomplete_quantization_is_none(self):
+        from twinkle.patch.quantization import quant_method_of
+        assert quant_method_of(SimpleNamespace()) is None
+        assert quant_method_of(SimpleNamespace(quantization_config=None)) is None
+        assert quant_method_of(SimpleNamespace(quantization_config={'bits': 4})) is None
+        assert quant_method_of(SimpleNamespace(quantization_config=SimpleNamespace(bits=4))) is None

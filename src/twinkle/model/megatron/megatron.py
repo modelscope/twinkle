@@ -2944,6 +2944,32 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             _models.append(_model)
         self.model = _models
 
+        # Audit LoRA mounts so a MoE all-linear adapter cannot silently drop its experts: count the
+        # expert LoraParallelLinear wrappers and fail loudly if all-linear was requested on a model
+        # with fused experts (TEGroupedLinear) yet none were mounted (the attention-only silent miss).
+        from mcore_bridge.tuners.lora import LoraParallelLinear
+        from megatron.core.extensions.transformer_engine import TEGroupedLinear
+        total_lora = expert_mounts = 0
+        grouped_present = False
+        for chunk in self.model:
+            # named_modules visits a wrapper's base_layer too, so one pass sees both the mounts and
+            # the grouped experts left unmounted.
+            for module in chunk.modules():
+                if isinstance(module, LoraParallelLinear):
+                    total_lora += 1
+                    expert_mounts += int(module.is_expert)
+                elif isinstance(module, TEGroupedLinear):
+                    grouped_present = True
+        logger.info(f'LoRA mount audit adapter={adapter_name}: total={total_lora} expert={expert_mounts} '
+                    f'fused_moe_present={grouped_present}')
+        requested_all_linear = (
+            original_target_modules == 'all-linear'
+            or (isinstance(original_target_modules, (list, tuple)) and 'all-linear' in original_target_modules))
+        if requested_all_linear and grouped_present and expert_mounts == 0:
+            raise ValueError(f'all-linear LoRA requested on a fused-MoE model but no expert LoRA mounted '
+                             f'(total={total_lora}, expert=0). The expert target expansion silently missed; '
+                             'refusing to train an attention-only adapter.')
+
         # peft's mark-only-adapters-as-trainable sweep froze the attached task readout head;
         # re-activation rules live on the task's spec (no-op without that task's component).
         decision_spec = get_task_spec_obj('decision')
