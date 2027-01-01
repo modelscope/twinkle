@@ -5,6 +5,9 @@ from typing import Any, List, Union
 from twinkle.data_format import Trajectory, ground_truth, last_assistant_text
 from twinkle.reward.base import Reward
 
+# What a brace group right after it belongs to: a power or index, a command, ``\sqrt[3]``, ``\frac1``.
+_TAKES_ARGUMENT = re.compile(r'(?:[\^_\]]|\\[A-Za-z]+|\\[cdt]?frac\d)$')
+
 
 class MathReward(Reward):
     """Boxed-answer math accuracy: the gold comes from the trajectory's ``user_data``."""
@@ -42,9 +45,36 @@ class MathReward(Reward):
 
     @staticmethod
     def clean_latex(latex_str):
-        latex_str = re.sub(r'\\\(|\\\)|\\\[|\\]', '', latex_str)
-        latex_str = latex_str.replace('}}', '}').replace('{', '').replace('}', '')
-        return latex_str.strip()
+        return re.sub(r'\\\(|\\\)|\\\[|\\]', '', latex_str).strip()
+
+    @staticmethod
+    def canonical_text(latex_str):
+        r"""Spell equal LaTeX the same way, for answers that can only be compared as text.
+
+        Braces that carry no meaning go: ``{7}`` is ``7`` and ``\frac{1}{2}`` is ``\frac12``. Braces that
+        say how far a fraction, root or power reaches stay, otherwise ``\frac{1}{12}`` and ``\frac{11}{2}``
+        would both read ``\frac112``.
+        """
+        # ``10^12`` is written for ``10^{12}``, although LaTeX itself raises only the first digit.
+        text = re.sub(r'([\^_])(\d{2,})', r'\1{\2}', latex_str)
+        out, groups = [], []
+        after_argument = False
+        for token in re.findall(r'\\[\\{}]|.', text, re.DOTALL):
+            if token == '{':
+                before = ''.join(out[groups[-1][0] if groups else 0:])
+                is_argument = after_argument or _TAKES_ARGUMENT.search(before) is not None
+                groups.append((len(out), is_argument))
+                after_argument = False
+            elif token == '}':
+                if not groups:
+                    return re.sub(r'[{}]', '', latex_str)  # unbalanced: the braces say nothing reliable
+                start, after_argument = groups.pop()
+                content = ''.join(out[start:])
+                out[start:] = ['{' + content + '}' if after_argument and len(content) != 1 else content]
+            else:
+                out.append(token)
+                after_argument = False
+        return re.sub(r'[{}]', '', latex_str) if groups else ''.join(out).strip()
 
     @staticmethod
     def parse_expression(latex_str):
@@ -61,8 +91,8 @@ class MathReward(Reward):
         cleaned_list = [MathReward.clean_latex(latex) for latex in [first, second]]
         parsed_exprs = [MathReward.parse_expression(latex) for latex in cleaned_list]
         if parsed_exprs[0] is None or parsed_exprs[1] is None:
-            # Fallback to cleaned string comparison when LaTeX parsing fails.
-            return cleaned_list[0] == cleaned_list[1]
+            # Fallback to string comparison when LaTeX parsing fails.
+            return MathReward.canonical_text(cleaned_list[0]) == MathReward.canonical_text(cleaned_list[1])
         if hasattr(parsed_exprs[0], 'equals') and hasattr(parsed_exprs[1], 'equals'):
             value = parsed_exprs[0].equals(parsed_exprs[1])
         else:
