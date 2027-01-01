@@ -377,3 +377,258 @@ class TestGRPOValidateInputs:
         assert torch.isfinite(result['loss'])
         result['loss'].backward()
         assert torch.isfinite(outputs['logps'].grad).all()
+
+
+def _vocab_parallel_gkd_data():
+    torch.manual_seed(1234)
+    batch, seq, vocab = 2, 4, 16
+    student = torch.randn(batch, seq, vocab)
+    teacher = torch.randn(batch, seq, vocab)
+    labels = torch.tensor([[0, 1, 2, -100], [3, 4, -100, -100]])
+    return student, teacher, labels
+
+
+def _vocab_parallel_gkd_cases():
+    return [
+        {'kind': 'full_wrapped', 'beta': 0.0, 'apply_sft': False},
+        {'kind': 'full_wrapped', 'beta': 0.5, 'apply_sft': False},
+        {'kind': 'full_wrapped', 'beta': 1.0, 'apply_sft': False},
+        {'kind': 'full_wrapped', 'beta': 0.5, 'apply_sft': True},
+        {'kind': 'topk', 'beta': 0.5, 'apply_sft': False, 'topk': 4},
+        {'kind': 'full_fallback', 'beta': 0.5, 'apply_sft': False},
+        {'kind': 'full_tensor', 'beta': 0.5, 'apply_sft': False},
+    ]
+
+
+def _vocab_parallel_gkd_worker(rank, init_file, out_prefix):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import torch.distributed as dist
+
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2)
+    try:
+        if 'megatron.core' not in sys.modules:
+            megatron = ModuleType('megatron')
+            core = ModuleType('megatron.core')
+            megatron.core = core
+            sys.modules['megatron'] = megatron
+            sys.modules['megatron.core'] = core
+        else:
+            import megatron.core as core
+        fake_mpu = SimpleNamespace(
+            get_tensor_model_parallel_world_size=lambda: 2,
+            get_tensor_model_parallel_rank=lambda: rank,
+            get_tensor_model_parallel_group=lambda: None,
+        )
+        core.parallel_state = fake_mpu
+        sys.modules['megatron.core.parallel_state'] = fake_mpu
+
+        student_full, teacher_full, labels = _vocab_parallel_gkd_data()
+        local_vocab = student_full.shape[-1] // 2
+        start = rank * local_vocab
+        teacher_rows_full = [teacher_full[0, :3], teacher_full[1, :2]]
+        teacher_rows = [
+            VocabParallelRow([row[..., :local_vocab], row[..., local_vocab:]])
+            for row in teacher_rows_full
+        ]
+        cases = _vocab_parallel_gkd_cases()
+        results = []
+        for case in cases:
+            kind, beta, apply_sft = case['kind'], case['beta'], case['apply_sft']
+            student_local = student_full[..., start:start + local_vocab].clone().requires_grad_(True)
+            loss_fn = GKDLoss(beta=beta, temperature=1.2, chunk_size=2, sft_alpha=0.25)
+            if kind == 'full_tensor':
+                teacher_arg = teacher_full
+            elif kind == 'full_fallback':
+                teacher_arg = teacher_rows_full
+            else:
+                teacher_arg = teacher_rows
+            loss = loss_fn(
+                {'labels': labels},
+                {'logits': student_local},
+                teacher_logits=teacher_arg,
+                topk=case.get('topk'),
+                apply_sft_loss=apply_sft,
+                _vocab_parallel_logits=True)['loss']
+            loss.backward()
+            results.append((loss.detach().clone(), student_local.grad.detach().clone()))
+        torch.save(results, f'{out_prefix}-{rank}.pt')
+    finally:
+        dist.destroy_process_group()
+
+
+def test_gkd_vocab_parallel_matches_full_reference(tmp_path):
+    import torch.multiprocessing as mp
+
+    student_full, teacher_full, labels = _vocab_parallel_gkd_data()
+    teacher_rows_full = [teacher_full[0, :3], teacher_full[1, :2]]
+    cases = _vocab_parallel_gkd_cases()
+    expected = []
+    for case in cases:
+        student_ref = student_full.clone().requires_grad_(True)
+        loss_fn = GKDLoss(beta=case['beta'], temperature=1.2, chunk_size=2, sft_alpha=0.25)
+        teacher_arg = teacher_full if case['kind'] == 'full_tensor' else teacher_rows_full
+        loss = loss_fn(
+            {'labels': labels},
+            {'logits': student_ref},
+            teacher_logits=teacher_arg,
+            topk=case.get('topk'),
+            apply_sft_loss=case['apply_sft'])['loss']
+        loss.backward()
+        expected.append((loss.detach().clone(), student_ref.grad.detach().clone()))
+
+    out_prefix = str(tmp_path / 'shards')
+    init_file = str(tmp_path / 'gloo')
+    mp.spawn(_vocab_parallel_gkd_worker, args=(init_file, out_prefix), nprocs=2, join=True)
+    shards = [torch.load(f'{out_prefix}-{rank}.pt', weights_only=True) for rank in range(2)]
+    local_vocab = student_full.shape[-1] // 2
+    for case_idx, (expected_loss, expected_grad) in enumerate(expected):
+        for rank in range(2):
+            actual_loss, actual_grad = shards[rank][case_idx]
+            torch.testing.assert_close(actual_loss, expected_loss, atol=1e-5, rtol=1e-4)
+            start = rank * local_vocab
+            torch.testing.assert_close(
+                actual_grad, expected_grad[..., start:start + local_vocab], atol=1e-5, rtol=1e-4)
+
+
+def test_gkd_rejects_vocab_parallel_teacher_rows_with_full_student_logits(monkeypatch):
+    from twinkle.loss import gkd as gkd_module
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    monkeypatch.setattr(gkd_module, 'vocab_parallel_context', lambda: (None, 0, 1))
+    labels = torch.tensor([[0, 1, -100]])
+    row = VocabParallelRow([torch.zeros(2, 8), torch.zeros(2, 8)])
+    with pytest.raises(ValueError, match='vocab-parallel teacher rows'):
+        GKDLoss(beta=0.5)(
+            {'labels': labels},
+            {'logits': torch.randn(1, 3, 16)},
+            teacher_logits=[row])
+
+
+def _vocab_parallel_precision_worker(rank, init_file, out_prefix):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    import torch.distributed as dist
+    import torch.nn.functional as F
+
+    from twinkle.utils.vocab_parallel import vocab_parallel_cross_entropy, vocab_parallel_log_softmax
+
+    dist.init_process_group('gloo', init_method=f'file://{init_file}', rank=rank, world_size=2)
+    try:
+        if 'megatron.core' not in sys.modules:
+            megatron = ModuleType('megatron')
+            core = ModuleType('megatron.core')
+            megatron.core = core
+            sys.modules['megatron'] = megatron
+            sys.modules['megatron.core'] = core
+        else:
+            import megatron.core as core
+        fake_mpu = SimpleNamespace(
+            get_tensor_model_parallel_world_size=lambda: 2,
+            get_tensor_model_parallel_rank=lambda: rank,
+            get_tensor_model_parallel_group=lambda: None,
+        )
+        core.parallel_state = fake_mpu
+        sys.modules['megatron.core.parallel_state'] = fake_mpu
+
+        torch.manual_seed(2025)
+        vocab = 65536
+        x = torch.randn(2, vocab, dtype=torch.bfloat16)
+        local_vocab = vocab // 2
+        start = rank * local_vocab
+        x_local = x[:, start:start + local_vocab].clone()
+        expected_dense = F.log_softmax(x, dim=-1)
+        log_probs = vocab_parallel_log_softmax(x_local)
+        labels = torch.tensor([3, 65500], dtype=torch.long)
+        ce = vocab_parallel_cross_entropy(labels, x_local)
+        torch.save({
+            'log_probs': log_probs,
+            'ce': ce,
+            'dense_log_probs': expected_dense[:, start:start + local_vocab],
+            'dense_ce': F.cross_entropy(x, labels),
+        }, f'{out_prefix}-{rank}.pt')
+    finally:
+        dist.destroy_process_group()
+
+
+def test_vocab_parallel_low_precision_normalization_matches_dense(tmp_path):
+    import torch.multiprocessing as mp
+
+    out_prefix = str(tmp_path / 'precision')
+    init_file = str(tmp_path / 'gloo')
+    mp.spawn(_vocab_parallel_precision_worker, args=(init_file, out_prefix), nprocs=2, join=True)
+    shards = [torch.load(f'{out_prefix}-{rank}.pt', weights_only=True) for rank in range(2)]
+    torch.manual_seed(2025)
+    vocab = 65536
+    x = torch.randn(2, vocab, dtype=torch.bfloat16)
+    ref_fp32 = torch.log_softmax(x.float(), dim=-1)
+    dense = torch.log_softmax(x, dim=-1)
+    actual = torch.cat([shards[0]['log_probs'], shards[1]['log_probs']], dim=-1)
+    actual_err = (actual.float() - ref_fp32).abs().max().item()
+    dense_err = (dense.float() - ref_fp32).abs().max().item()
+    assert actual_err <= dense_err + 1e-2, (actual_err, dense_err)
+    labels = torch.tensor([3, 65500], dtype=torch.long)
+    ref_ce = torch.nn.functional.cross_entropy(x.float(), labels)
+    dense_ce = shards[0]['dense_ce']
+    actual_ce = shards[0]['ce']
+    assert abs(actual_ce.float().item() - ref_ce.item()) <= abs(dense_ce.float().item() - ref_ce.item()) + 0.15
+
+
+def test_gkd_releases_local_ipc_refs_on_empty_response_early_exit(monkeypatch):
+    from twinkle.loss import gkd as gkd_module
+    from twinkle.utils.ipc import CudaIpcRef
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    released = []
+    monkeypatch.setattr(gkd_module, 'release_cuda_ipc_refs',
+                        lambda refs: released.append([ref.row_key for ref in refs]))
+    labels = torch.tensor([[-100, -100]])
+    student = torch.randn(1, 2, 16)
+
+    monkeypatch.setattr(gkd_module, 'vocab_parallel_context', lambda: (None, 0, 1))
+    direct = CudaIpcRef((None, ()), 'cpu', row_key='direct-0')
+    loss = GKDLoss(beta=0.5)({'labels': labels}, {'logits': student}, teacher_logits=[direct])['loss']
+    assert loss.item() == 0.0
+    assert released == [['direct-0']]
+
+    released.clear()
+    monkeypatch.setattr(gkd_module, 'vocab_parallel_context', lambda: (None, 0, 2))
+    shards = [CudaIpcRef((None, ()), 'cpu', row_key='shard-0'),
+              CudaIpcRef((None, ()), 'cpu', row_key='shard-1')]
+    row = VocabParallelRow(shards)
+    student_local = torch.randn(1, 2, 8)
+    loss = GKDLoss(beta=0.5)(
+        {'labels': labels}, {'logits': student_local}, teacher_logits=[row], _vocab_parallel_logits=True)['loss']
+    assert loss.item() == 0.0
+    assert released == [['shard-0']]
+
+
+class TestReferenceKLPerToken:
+    """k3 KL estimator ``expm1(d) - d`` (twinkle.loss.utils.reference_kl_per_token).
+
+    Independent oracle: the Taylor series ``d^2/2 + d^3/6 + d^4/24`` evaluated in float64 from the
+    *actual* fp32 difference ``d = ref_logps - logps`` (the next term is < |d|^5/120, negligible).
+    A naive ``exp(d) - 1 - d`` loses the small difference to fp32 cancellation: at |d|=1e-4 it
+    rounds to exactly 0 while the oracle is ~5e-9, so the 1e-4 row already kills that regression.
+    """
+
+    def test_small_delta_matches_taylor_oracle_and_stays_nonnegative(self):
+        from twinkle.loss.utils import reference_kl_per_token
+        logps = torch.full((1, 6), -2.0, dtype=torch.float32)
+        deltas = torch.tensor([1e-3, -1e-3, 1e-4, -1e-4, 1e-7, 0.0])
+        ref_logps = logps + deltas
+        got = reference_kl_per_token(ref_logps, logps).double()
+        d = (ref_logps - logps).double()[0]
+        torch.testing.assert_close(got[0, :4], d[:4]**2 / 2 + d[:4]**3 / 6 + d[:4]**4 / 24, rtol=2e-3, atol=0)
+        assert torch.all(got >= 0), got  # 1e-7 underflows fp32 subtraction; never negative
+
+    def test_large_delta_is_clamped(self):
+        from twinkle.loss.utils import reference_kl_per_token
+        logps = torch.zeros(1, 2)
+        got = reference_kl_per_token(logps + torch.tensor([30.0, -30.0]), logps)
+        # d clamps to +/-20; expm1(20)-20 and expm1(-20)+20 both exceed the +/-10 output clamp.
+        assert torch.all(got == 10.0)

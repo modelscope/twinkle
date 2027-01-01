@@ -61,6 +61,8 @@ class Check:
         value: expected substring / exact text / JSON value, per kind.
         pattern: regex alternative to ``value`` where the kind allows it.
         code: shell command (``shell``) or python source (``python``).
+        code_path: script file on the env filesystem to run instead of inline ``code`` (mutually
+            exclusive with it); resolved and executed in the episode's env, cwd stays the workspace.
         key: dotted path into the document for ``file_json``, e.g. ``a.b.0.c``.
         expect_exit: required exit status for ``shell`` / ``python``.
         weight: contribution to the score; defaults to 1.0.
@@ -72,6 +74,7 @@ class Check:
     value: Any = None
     pattern: str = ''
     code: str = ''
+    code_path: str = ''
     key: str = ''
     expect_exit: int = 0
     weight: float = 1.0
@@ -98,6 +101,14 @@ class Check:
             raise ValueError(f'unknown check kind {self.kind!r}; expected one of {_KINDS}')
         if self.weight <= 0:
             raise ValueError(f'check weight must be positive, got {self.weight}')
+        if self.kind in ('shell', 'python', 'hidden_python'):
+            # A running check carries exactly one program: inline source or a referenced script file.
+            # Both would leave which one runs ambiguous; neither has nothing to run.
+            if bool(self.code.strip()) == bool(self.code_path.strip()):
+                raise ValueError(f'{self.kind} check needs exactly one of code or code_path '
+                                 f'(got code={bool(self.code.strip())}, code_path={bool(self.code_path.strip())})')
+        elif self.code_path:
+            raise ValueError(f'code_path is only meaningful for shell/python/hidden_python, not {self.kind!r}')
         if self.kind == 'answer_one_of':
             if (not isinstance(self.value, (list, tuple)) or not self.value
                     or any(not isinstance(item, (str, int, float, bool)) for item in self.value)):
@@ -189,16 +200,20 @@ class CheckContext:
     receipts: Sequence[Dict[str, Any]] = ()
 
 
-def _run_local(workspace: str, source: str, interpreter: str, timeout: int) -> Tuple[int, str]:
+def _run_local(workspace: str, source: str, interpreter: str, timeout: int, code_path: str = '') -> Tuple[int, str]:
     """Run a check in ``workspace`` on this machine via LocalEnv's executor; no session is opened (the directory is the
-    episode's).
+    episode's). ``code_path`` names a script file on this machine to run instead of ``source``.
     """
     # Imported lazily: the env package pulls in remote-class machinery, and file_*-only
     # tasks should not pay its import time.
+    from ..envs.base import _path_launcher
     from ..envs.localenv import LocalEnv, _LocalSession
     workspace = workspace or '.'
     env = LocalEnv(root=workspace, command_timeout=DEFAULT_TIMEOUT, memory_limit_gb=_MEM_LIMIT_GB)
-    return env._run_script(_LocalSession(workspace), source, interpreter, timeout)
+    state = _LocalSession(workspace)
+    if code_path:
+        source = _path_launcher(env._resolve_script_path(state, code_path), interpreter)
+    return env._run_script(state, source, interpreter, timeout)
 
 
 def checks_from_dicts(raw: Sequence[Dict[str, Any]]) -> List[Check]:
@@ -296,9 +311,10 @@ def _eval_one(check: Check, ctx: CheckContext) -> CheckOutcome:
         interpreter = 'shell' if kind == 'shell' else 'python'
         try:
             if ctx.env is not None:
-                code, out = ctx.env.run_script(ctx.episode_id, check.code, interpreter, check.timeout)
+                code, out = ctx.env.run_script(
+                    ctx.episode_id, check.code, interpreter, check.timeout, code_path=check.code_path)
             else:
-                code, out = _run_local(ctx.workspace, check.code, interpreter, check.timeout)
+                code, out = _run_local(ctx.workspace, check.code, interpreter, check.timeout, check.code_path)
         except Exception as e:  # noqa
             where = type(ctx.env).__name__ if ctx.env is not None else 'LocalEnv'
             return CheckOutcome(check, False, f'{where} raised {type(e).__name__}: {e}')

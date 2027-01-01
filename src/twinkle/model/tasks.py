@@ -13,7 +13,7 @@ from twinkle.processor.tasks import TaskSpec as TaskRow
 
 __all__ = [
     'TaskSpec', 'get_task_spec_obj', 'TASK_SPECS', 'HEAD_MODULE_NAMES', 'NATIVE_HEAD_MODULE_NAMES',
-    'has_native_classification_head', 'head_state_prefixes'
+    'ALL_HEAD_MODULE_NAMES', 'has_native_classification_head', 'head_state_prefixes', 'native_classification_head_spec'
 ]
 
 #: Dual mount names for the shared head module (``task_head`` readout, ``scoring_head`` legacy);
@@ -24,10 +24,64 @@ HEAD_MODULE_NAMES = ('task_head', 'scoring_head')
 #: (peft ``modules_to_save``) instead of an attached readout head.
 NATIVE_HEAD_MODULE_NAMES = ('score', 'classifier', 'output_layer')
 
+#: Every module name a trained readout head is stored under: the native family head names plus the
+#: attached-head mount names. The one set the save/load key convention recognizes
+#: (``split_head_adapter_key`` in ``twinkle.model.base``).
+ALL_HEAD_MODULE_NAMES = frozenset(NATIVE_HEAD_MODULE_NAMES) | frozenset(HEAD_MODULE_NAMES)
+
 
 def has_native_classification_head(model) -> bool:
     """Whether the model builds its own classification head, so no readout head is attached."""
     return any(getattr(model, name, None) is not None for name in NATIVE_HEAD_MODULE_NAMES)
+
+
+_NATIVE_HEAD_SPEC_CACHE: dict = {}
+
+
+def native_classification_head_spec(config) -> Optional[dict]:
+    """The family's own classification head as ``{'name', 'bias'}``, or ``None`` when transformers
+    maps no ``*ForSequenceClassification`` class for this config (the generation-class fallback that
+    rides an attached readout head).
+
+    Generic across families: resolve the Auto seq_cls class for ``config.model_type``, build it
+    weightless, and read which standard head name is a Linear and whether it carries a bias. An
+    attached head built from this spec is key- and shape-identical to the native ``modules_to_save``
+    head, so local-native and remote-attached checkpoints interchange. ``None`` means the attached
+    head keeps its own default (``classifier`` with bias).
+
+    Resolved once per distinct config: the resolution constructs the whole seq_cls class, which is
+    too expensive to repeat for every adapter of a multi-tenant host or every webui preview.
+    """
+    from transformers.models.auto.modeling_auto import MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
+
+    model_type = getattr(config, 'model_type', None)
+    if model_type is None or model_type not in MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES:
+        return None
+    try:
+        key = (type(config).__name__, config.to_json_string())
+    except Exception:
+        # A config that cannot be serialized still resolves; it just is not cached.
+        return _resolve_native_head_spec(config)
+    if key not in _NATIVE_HEAD_SPEC_CACHE:
+        _NATIVE_HEAD_SPEC_CACHE[key] = _resolve_native_head_spec(config)
+    return _NATIVE_HEAD_SPEC_CACHE[key]
+
+
+def _resolve_native_head_spec(config) -> Optional[dict]:
+    import torch.nn as nn
+    from accelerate import init_empty_weights
+    from transformers import AutoModelForSequenceClassification
+
+    try:
+        with init_empty_weights(include_buffers=False):
+            model = AutoModelForSequenceClassification.from_config(config, trust_remote_code=True)
+    except Exception:
+        return None
+    for name in NATIVE_HEAD_MODULE_NAMES:
+        module = getattr(model, name, None)
+        if isinstance(module, nn.Linear):
+            return {'name': name, 'bias': module.bias is not None}
+    return None
 
 
 def head_state_prefixes(model) -> tuple:
@@ -220,7 +274,11 @@ class SeqCls(TaskSpec):
             hidden_size = getattr(text_config, 'hidden_size', None) if text_config is not None else None
         if hidden_size is None:
             raise ValueError(f'cannot build a {self.task_name} head: the config has no hidden_size.')
-        return SeqClsHead(hidden_size, num_labels, squeeze_single=self._squeeze_single)
+        # Mirror the family's native classification head bias so the attached head's checkpoint is
+        # key- and shape-identical to the native modules_to_save head (None spec keeps the default).
+        spec = native_classification_head_spec(config)
+        bias = spec['bias'] if spec is not None else True
+        return SeqClsHead(hidden_size, num_labels, squeeze_single=self._squeeze_single, bias=bias)
 
     def transformers_context(self, model, template=None):
         if self.carries_task_head(model):

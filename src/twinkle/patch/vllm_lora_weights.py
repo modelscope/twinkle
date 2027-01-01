@@ -4,6 +4,7 @@ import torch
 from dataclasses import field
 from typing import Dict, Optional
 
+from twinkle.utils import Platform
 from .base import Patch
 
 try:
@@ -31,6 +32,14 @@ class TensorLoRARequest(LoRARequest):
         return self.lora_embeddings
 
 
+def is_3d_lora_weight(peft_config: dict) -> bool:
+    """Whether the adapter's LoRA tensors are 3-D: a fused MoE mount (``moe_lora_fused``) or any
+    parameter-targeted mount (``target_parameters``, the fused expert projections) stores one matrix per
+    fused branch. vLLM's native worker stamps the request's flag from here, and a 3-D adapter loaded through
+    the 2-D wrapper skips the 3-D -> 2-D conversion."""
+    return bool(peft_config.get('moe_lora_fused', False)) or bool(peft_config.get('target_parameters'))
+
+
 def make_tensor_lora_request(*, lora_name: str, lora_int_id: int, lora_path: str, peft_config: dict, lora_tensors: dict,
                              **kwargs):
     """Build an in-memory adapter request, using vLLM's native private class when available."""
@@ -56,9 +65,12 @@ def make_tensor_lora_request(*, lora_name: str, lora_int_id: int, lora_path: str
 class VLLMLoraWeights(Patch):
 
     def __call__(self, sampler, **kwargs):
-        from twinkle.patch.vllm_moe_loader import patch_qwen35_moe_is_3d_moe_weight_false
-
-        patch_qwen35_moe_is_3d_moe_weight_false()
+        # On Ascend, keep the legacy layout override only for non-mixed LoRA workers.
+        lora_config = kwargs.get('lora_config')
+        legacy_worker = lora_config is not None and not getattr(lora_config, 'enable_mixed_moe_lora_format', False)
+        if Platform.device_prefix() != 'npu' or legacy_worker:
+            from twinkle.patch.vllm_moe_loader import patch_qwen35_moe_is_3d_moe_weight_false
+            patch_qwen35_moe_is_3d_moe_weight_false()
 
         _sampler_ref = sampler
 
@@ -95,6 +107,10 @@ class VLLMLoraWeights(Patch):
                     if module in packed_modules_mapping:
                         expected_lora_modules.extend(packed_modules_mapping[module])
                     else:
+                        expected_lora_modules.append(module)
+                    # Upstream keeps "experts" itself alongside its packed projections; dropping it
+                    # makes a fused MoE adapter report unexpected modules.
+                    if module == 'experts':
                         expected_lora_modules.append(module)
                 expected_lora_modules = list(set(expected_lora_modules))
                 lora_tensors = None

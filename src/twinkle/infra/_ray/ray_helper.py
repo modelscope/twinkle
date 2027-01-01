@@ -5,7 +5,7 @@ import threading
 import uuid
 from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Tuple, Type, TypeVar, Union
 
-from twinkle import Platform, find_free_port, find_node_ip, get_logger, requires
+from twinkle import Platform, find_node_ip, get_logger, requires
 from .. import _torch_setup
 from .resource_manager import ResourceManager, _allocation_address
 
@@ -713,9 +713,11 @@ class RayHelper:
     def get_master_id_port(placement_group):
         import ray
 
+        from twinkle.utils.parallel import find_free_master_port
+
         @ray.remote
         def get_node_address():
-            return find_node_ip(), find_free_port()
+            return find_node_ip(), find_free_master_port()
 
         ip, port = ray.get(get_node_address.options(placement_group=placement_group, num_cpus=0.01).remote())
         return ip, port

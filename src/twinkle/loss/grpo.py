@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Union
 
 from twinkle.data_format import LossOutput
 from twinkle.loss.base import Loss
-from twinkle.loss.utils import count_loss_tokens
+from twinkle.loss.utils import count_loss_tokens, reference_kl_per_token
 from twinkle.utils.torch_utils import selective_log_softmax
 
 if TYPE_CHECKING:
@@ -500,7 +500,7 @@ class GRPOLoss(Loss):
         per_token_loss = self._compute_per_token_loss(ratio, advantages, logps)
 
         if self.beta > 0.0 and ref_logps is not None:
-            per_token_kl = (torch.exp(ref_logps - logps) - (ref_logps - logps) - 1)
+            per_token_kl = reference_kl_per_token(ref_logps, logps)
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
         if self.entropy_coef > 0.0:
@@ -676,8 +676,7 @@ class GRPOLoss(Loss):
 
         if self.beta > 0.0 and ref_logps is not None:
             ref = self._pad_and_align_to_batch(ref_logps, alignment_mask, device, dtype)
-            ref_delta = torch.clamp(ref - logps, min=-20.0, max=20.0)
-            per_token_kl = torch.clamp(torch.exp(ref_delta) - ref_delta - 1.0, min=-10.0, max=10.0)
+            per_token_kl = reference_kl_per_token(ref, logps)
             per_token_loss = per_token_loss + self.beta * per_token_kl
 
         rollout = None
@@ -1148,7 +1147,7 @@ class REALLoss(GRPOLoss):
         # REAL's KL is a standalone global token-mean term (legacy grpo_trainer.py:1137-1139), not the
         # per-token penalty the base surrogate folds into per_token_loss.
         if self.beta != 0.0 and ref_logps is not None:
-            per_token_kl = torch.exp(ref_logps - logps) - (ref_logps - logps) - 1
+            per_token_kl = reference_kl_per_token(ref_logps, logps)
             kl_loss = (per_token_kl * loss_mask).sum() / loss_mask.sum().clamp(min=1.0)
             loss = loss + self.beta * kl_loss
 

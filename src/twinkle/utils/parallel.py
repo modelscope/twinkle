@@ -187,6 +187,26 @@ def _node_index() -> int:
     return rank // (int(os.environ.get('LOCAL_WORLD_SIZE', 1)) or 1)
 
 
+def find_free_master_port(retry: int = 100) -> int:
+    """Pick a MASTER_PORT whose derived coordination port is free too.
+
+    The store binds MASTER_PORT + _COORD_PORT_OFFSET, so probing MASTER_PORT alone lets two
+    concurrent runs collide on the derived port: rank 0 then cannot bind and model construction
+    fails while the rendezvous port itself looked free.
+    """
+    from .network import find_free_port
+
+    for _ in range(retry):
+        port = find_free_port()
+        try:
+            find_free_port(start_port=port + _COORD_PORT_OFFSET, retry=1)
+        except RuntimeError:
+            continue
+        return port
+    raise RuntimeError(f'No MASTER_PORT found in {retry} tries whose coordination port '
+                       f'(+{_COORD_PORT_OFFSET}) is also free.')
+
+
 def _get_store():
     """Join the coordination store; a failed join raises.
 

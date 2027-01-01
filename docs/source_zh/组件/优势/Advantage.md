@@ -28,7 +28,7 @@ class Advantage:
 | 组 | 参数 |
 |---|---|
 | 分组与归一化 | `num_generations=1`，`scale_rewards=None`（`'group'` / `'batch'` / `'none'` / `'gdpo'`） |
-| 奖励合成 | `reward_weights`（多 ORM 的权重），`env_reward_weight=1.0`（rollout 记录的 `rewards.env` 与 `rewards.check`） |
+| 奖励合成 | `reward_weights`（多 ORM 的权重），`env_reward_weight=1.0`（rollout 记录的 `rewards.env`） |
 | KL | `beta=0.0`，`kl_in_reward=False`，`kl_kind='k3'`（PPO 用 `'k1'`），`kl_coef=0.0` |
 | PRM | `use_prm=False`，`prm_orm_mix=0.0`，`prm_weights` |
 | 教师重加权 | `teacher_reweight=None`（`'rlsd'` / `'expand'`），`teacher_kl_coef`，`rlsd_lambda`、`rlsd_lambda_warmup_steps`、`rlsd_lambda_decay_steps`、`rlsd_reweight_clip_range`、`rlsd_negative_only`，`sdar_loss_coef` |

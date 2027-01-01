@@ -122,6 +122,48 @@ class TestFindAllLinears:
         found = set(find_all_linears(self._model(), sub_module='language.layer'))
         assert found == {'q_proj', 'gate_proj'}
 
+    def test_linear_named_container_is_not_targeted(self):
+        class _LinearAttention(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.q_proj = nn.Linear(2, 2)
+
+        model = nn.Module()
+        model.self_attn = _LinearAttention()
+        assert set(find_all_linears(model)) == {'q_proj'}
+
+    def _patched_model(self):
+        # A multi-tenant host already carrying a LoRA wrapper on q_proj, plus a plain k_proj,
+        # nested under a *LinearAttention container (class name contains 'linear' but has children).
+        from peft import LoraConfig
+        from peft.tuners.lora import Linear as LoraLinear
+        config = LoraConfig(r=2, lora_alpha=4, target_modules=['q_proj'])
+
+        class _LinearAttention(nn.Module):
+
+            def __init__(self):
+                super().__init__()
+                self.q_proj = LoraLinear(nn.Linear(2, 2), 'default', config, r=2, lora_alpha=4)
+                self.k_proj = nn.Linear(2, 2)
+
+        model = nn.Module()
+        model.self_attn = _LinearAttention()
+        return model
+
+    def test_include_adapted_recognizes_lora_wrapper_and_excludes_container(self):
+        from peft.tuners.tuners_utils import BaseTunerLayer
+        model = self._patched_model()
+        assert isinstance(model.self_attn.q_proj, BaseTunerLayer)
+        found = set(find_all_linears(model, include_adapted=True))
+        # The wrapper itself is the targetable linear; the container and the wrapper's own
+        # base_layer / lora_A / lora_B children must never appear.
+        assert found == {'q_proj', 'k_proj'}
+        for excluded in ('self_attn', 'base_layer', 'lora_A', 'lora_B'):
+            assert excluded not in found
+        # Default narrowing on the same patched model sees only the still-plain linear.
+        assert set(find_all_linears(model)) == {'k_proj'}
+
 
 class TestFindNormAndEmbedding:
 

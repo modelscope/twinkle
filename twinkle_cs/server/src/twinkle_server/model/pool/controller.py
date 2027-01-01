@@ -20,6 +20,7 @@ from twinkle_server.state.models import FutureFailureRecord
 from twinkle_server.state.training_records import (LIVE_INSTANCES, TERMINAL_TRAINING, CreateTraining, InstanceRecord,
                                                    RuntimeOwner, TrainingRecord, TrainingRoute)
 from twinkle_server.state.training_store import TrainingStore
+from twinkle_server.task_errors import exception_summary
 from twinkle_server.telemetry.admission import record_admission_rejection
 from twinkle_server.telemetry.metrics import MetricsRegistry, TrainingInstanceMetrics, TrainingInstanceSnapshot
 from typing import Any, Protocol
@@ -67,7 +68,7 @@ def failure_for(exc: Exception) -> FutureFailureRecord:
         reason, attribution = 'startup_failed', 'server'
     return FutureFailureRecord(
         reason_code=reason,
-        message=str(exc)[:1024],
+        message=exception_summary(exc)[:1024],
         attribution=attribution,
         diagnostic=traceback.format_exc() if attribution == 'server' else None,
     )

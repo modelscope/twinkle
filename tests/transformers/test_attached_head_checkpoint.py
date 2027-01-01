@@ -1,5 +1,6 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 import copy
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -87,16 +88,31 @@ def test_attached_head_checkpoint_roundtrip(tmp_path, monkeypatch, task):
         sorted(optimizer_names)[:8]
 
     saved = model.save('trained', output_dir=str(tmp_path), adapter_name='a')
-    head_path = f'{saved}/task_head.safetensors'
-    head_state = load_file(head_path)
-    assert set(head_state) == {'task_head.classifier.weight', 'task_head.classifier.bias'}
+    # Unified format: the head rides the adapter's modules_to_save keys (normalized on disk),
+    # not a separate task_head.safetensors sidecar. The head is written under the family's native
+    # head name (native_classification_head_spec), mirroring its bias, so it matches a native head.
+    import json
+    import os
+    from twinkle.model.tasks import native_classification_head_spec
+    assert not os.path.exists(f'{saved}/task_head.safetensors')
+    adapter_state = load_file(f'{saved}/adapter_model.safetensors')
+    spec = native_classification_head_spec(model.hf_config)
+    save_name = spec['name'] if spec is not None else 'classifier'
+    head_keys = {f'base_model.model.{save_name}.weight'}
+    if spec is None or spec['bias']:
+        head_keys.add(f'base_model.model.{save_name}.bias')
+    assert head_keys <= set(adapter_state)
+    cfg = json.load(open(f'{saved}/adapter_config.json'))
+    assert save_name in (cfg.get('modules_to_save') or [])
     slot = model.task_head_slots.bindings['a']
     host = model._task_head_host()
     saved_head = dict(model.task_head_slots.head_of('a', host).named_parameters())
-    for key, tensor in head_state.items():
+    for key in head_keys:
+        leaf = key.split('.')[-1]
+        tensor = adapter_state[key]
         # The file carries the tenant's label count; the slot keeps the full capacity.
         rows = tensor.shape[0]
-        torch.testing.assert_close(tensor, saved_head[key[len('task_head.'):]].detach()[:rows], rtol=0, atol=0)
+        torch.testing.assert_close(tensor, saved_head[f'classifier.{leaf}'].detach()[:rows], rtol=0, atol=0)
         
     # A fresh tenant on a released slot must restore BOTH the LoRA and the head:
     # the released slot is back at build-time weights, so the fresh tenant reads as initial.
@@ -118,25 +134,26 @@ def test_attached_head_checkpoint_roundtrip(tmp_path, monkeypatch, task):
     cold.load(saved, adapter_name='a')
     torch.testing.assert_close(read(cold, 'a'), trained, rtol=0, atol=0)
 
-    # Legacy checkpoint without the head file stays loadable: the LoRA base restores,
-    # the head keeps whatever the slot currently carries (nothing to fail on).
+    # Legacy checkpoint: head in a task_head.safetensors sidecar, NOT in the adapter keys.
+    # The sidecar fallback restores the head; the LoRA base restores from the adapter.
     legacy = f'{tmp_path}/legacy'
     import shutil
     shutil.copytree(saved, legacy)
     import os
-    os.remove(f'{legacy}/task_head.safetensors')
+    from safetensors.torch import save_file
+    legacy_adapter = load_file(f'{legacy}/adapter_model.safetensors')
+    legacy_head = {}
+    for key in list(legacy_adapter):
+        if key.startswith('base_model.model.score.'):
+            leaf = key.split('.')[-1]
+            legacy_head[f'task_head.classifier.{leaf}'] = legacy_adapter.pop(key)
+    save_file(legacy_adapter, f'{legacy}/adapter_model.safetensors')
+    save_file(legacy_head, f'{legacy}/task_head.safetensors')
     legacy_model = build()
     add(legacy_model, 'a')
-    host = legacy_model._task_head_host()
-    head_before = {k: p.detach().clone() for k, p in
-                   legacy_model.task_head_slots.head_of('a', host).named_parameters()}
     legacy_model.load(legacy, adapter_name='a')
-    assert not torch.equal(read(legacy_model, 'a'), trained)
-    head_after = {k: p.detach().clone() for k, p in
-                  legacy_model.task_head_slots.head_of('a', host).named_parameters()}
-    assert head_before.keys() == head_after.keys()
-    for key in head_before:
-        torch.testing.assert_close(head_after[key], head_before[key], rtol=0, atol=0)
+    # The sidecar fallback restores the trained head, so the legacy checkpoint scores as trained.
+    torch.testing.assert_close(read(legacy_model, 'a'), trained, rtol=0, atol=0)
 
 
 def test_head_checkpoint_rejected_on_slotless_host(tmp_path, monkeypatch):
@@ -179,8 +196,8 @@ def _encoded(tmp_path, paths):
 
 def _head_state(saved):
     from safetensors.torch import load_file
-    state = load_file(f'{saved}/task_head.safetensors')
-    assert {'task_head.classifier.weight', 'task_head.classifier.bias'} <= set(state)
+    state = load_file(f'{saved}/adapter_model.safetensors')
+    assert 'base_model.model.score.weight' in set(state)
     return state
 
 
@@ -310,6 +327,101 @@ def test_single_model_attached_head_trains(tmp_path, monkeypatch):
     assert any(not torch.equal(before[k], after[k]) for k in before)
 
 
+def test_single_model_unified_head_survives_both_load_entries(tmp_path, monkeypatch):
+    """A single (non-multi-tenant) model's attached head rides the adapter's modules_to_save keys.
+    Both load entries -- add_adapter_to_model(dir) and load(dir) -- must write it back into the
+    rebuilt head; a legacy sidecar still restores; a native-head model is left to peft."""
+    import json
+    import shutil
+
+    from peft import LoraConfig
+    from safetensors.torch import load_file, save_file
+
+    from tests.server.integration.cs_tasks.task_models import prepare_models, tiny_backbone
+    from twinkle import Platform, initialize
+    from twinkle.model.tasks import native_classification_head_spec
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    monkeypatch.setenv('ACCELERATE_USE_CPU', 'true')
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: 'cpu')
+    initialize(mode='local')
+    paths = prepare_models(tiny_backbone(tmp_path / 'source'), tmp_path / 'bases')
+    targets = ['q_proj', 'v_proj']
+    known = torch.arange(3 * 64, dtype=torch.float32).reshape(3, 64) / 1000
+    # Exactly representable in float32, so the reloaded LoRA values compare bit-exactly.
+    lora_fill = 0.25
+
+    def build(base):
+        return TransformersModel(model_id=base, mixed_precision='no', gradient_checkpointing=False)
+
+    def lora_cfg(**kwargs):
+        return LoraConfig(r=4, lora_alpha=8, target_modules=targets, lora_dropout=0.0, **kwargs)
+
+    def mark(model, adapter):
+        head = model._attached_head(adapter)
+        assert head is not None
+        with torch.no_grad():
+            head.classifier.weight.copy_(known)
+        for name, parameter in model.named_parameters():
+            if 'lora_B' in name:
+                parameter.data.fill_(lora_fill)
+
+    def restored(model, adapter):
+        head = model._attached_head(adapter)
+        lora = [p.detach().flatten()[0].item() for n, p in model.named_parameters() if 'lora_B' in n]
+        return torch.equal(head.classifier.weight.detach().cpu(), known) and bool(lora) \
+            and all(value == lora_fill for value in lora)
+
+    # A unified checkpoint off the plain causal backbone (no native head class -> attached head).
+    model = build(paths['embedding'])
+    model.add_adapter_to_model('default', lora_cfg(), is_trainable=True, task='seq_cls', num_labels=3)
+    mark(model, 'default')
+    saved = model.save('ckpt', output_dir=str(tmp_path), adapter_name='default')
+    spec = native_classification_head_spec(model.hf_config)
+    save_name, has_bias = (spec['name'], spec['bias']) if spec else ('classifier', True)
+    adapter_state = load_file(f'{saved}/adapter_model.safetensors')
+    head_keys = {f'base_model.model.{save_name}.weight'} | ({f'base_model.model.{save_name}.bias'} if has_bias else set())
+    assert head_keys <= set(adapter_state)
+    assert not os.path.exists(f'{saved}/task_head.safetensors')
+
+    # add_adapter_to_model(dir): the head is rebuilt, then restored from the unified keys.
+    from_dir = build(paths['embedding'])
+    from_dir.add_adapter_to_model('default', saved, is_trainable=False, task='seq_cls', num_labels=3)
+    assert restored(from_dir, 'default')
+
+    # load(dir): the head already hangs on the model; the unified keys overwrite it.
+    by_load = build(paths['embedding'])
+    by_load.add_adapter_to_model('default', lora_cfg(), is_trainable=False, task='seq_cls', num_labels=3)
+    by_load.load(saved, adapter_name='default')
+    assert restored(by_load, 'default')
+
+    # Legacy sidecar: the same head weights, moved out of the adapter into task_head.safetensors.
+    legacy = str(tmp_path / 'legacy')
+    shutil.copytree(saved, legacy)
+    sidecar = {f'task_head.classifier.{key.split(".")[-1]}': adapter_state.pop(key) for key in head_keys}
+    save_file(adapter_state, f'{legacy}/adapter_model.safetensors')
+    save_file(sidecar, f'{legacy}/task_head.safetensors')
+    config = json.load(open(f'{legacy}/adapter_config.json'))
+    config['modules_to_save'] = None
+    json.dump(config, open(f'{legacy}/adapter_config.json', 'w'))
+    from_legacy = build(paths['embedding'])
+    from_legacy.add_adapter_to_model('default', legacy, is_trainable=False, task='seq_cls', num_labels=3)
+    assert restored(from_legacy, 'default')
+
+    # Native head (Qwen2ForSequenceClassification): peft owns modules_to_save; the twinkle head
+    # restore must leave those keys alone on both entries.
+    native = build(paths['seq_cls'])
+    native.add_adapter_to_model('default', lora_cfg(task_type='SEQ_CLS', modules_to_save=['score']), is_trainable=True)
+    with torch.no_grad():
+        native.strategy.unwrap_model(native.model).base_model.model.score.weight.copy_(known)
+    saved_native = native.save('ckpt_native', output_dir=str(tmp_path), adapter_name='default')
+    reloaded = build(paths['seq_cls'])
+    reloaded.add_adapter_to_model('default', saved_native, is_trainable=False)
+    reloaded.load(saved_native, adapter_name='default')
+    score = reloaded.strategy.unwrap_model(reloaded.model).base_model.model.score
+    assert torch.equal(score.weight.detach().cpu(), known)
+
+
 def _megatron_head_wrapper(chunk):
     """One-chunk MegatronModel-shaped object with the real head-checkpoint methods bound
     (SimpleNamespace cannot take a __class__ swap; unbound methods bind to any object)."""
@@ -320,7 +432,8 @@ def _megatron_head_wrapper(chunk):
     )
     for name in ('_save_task_head_checkpoint', '_load_task_head_checkpoint',
                  '_task_head_state', '_restore_task_head_state', '_attached_head',
-                 '_task_head_host', '_task_head_is_master', '_task_head_carries_on_this_rank'):
+                 '_task_head_host', '_task_head_is_master', '_task_head_carries_on_this_rank',
+                 '_params_read_scope'):
         setattr(wrapper, name, getattr(MegatronModel, name).__get__(wrapper))
     return wrapper
 
@@ -515,3 +628,149 @@ def test_native_classification_head_covers_every_head_name():
         assert has_native_classification_head(SimpleNamespace(**{name: nn.Linear(2, 2)}))
     assert not has_native_classification_head(nn.Module())
 
+
+
+def test_split_head_adapter_key_convention():
+    """The one save/load key convention: normalized shallow (SeqClsHead) and deep (decision subtree)
+    forms lift the whole relative subtree; LoRA pairs on a head-named module stay with the adapter;
+    non-head modules_to_save and empty-leaf wrapper keys fail loudly instead of being dropped."""
+    import pytest
+
+    from twinkle.model.base import split_head_adapter_key
+    from twinkle.model.tasks import HEAD_MODULE_NAMES, NATIVE_HEAD_MODULE_NAMES
+    head_names = set(NATIVE_HEAD_MODULE_NAMES) | set(HEAD_MODULE_NAMES)
+    lifted = {
+        'base_model.model.score.weight': ('score', 'weight'),
+        'base_model.model.score.bias': ('score', 'bias'),
+        'base_model.model.scoring_head.mlp.weight': ('scoring_head', 'mlp.weight'),
+        'base_model.model.scoring_head.sub.linear.bias': ('scoring_head', 'sub.linear.bias'),
+        'base_model.model.score.modules_to_save.default.weight': ('score', 'weight'),
+        'base_model.model.scoring_head.modules_to_save.default.mlp.weight': ('scoring_head', 'mlp.weight'),
+    }
+    for key, expected in lifted.items():
+        assert split_head_adapter_key(key, head_names) == expected
+    passthrough = (
+        'base_model.model.score.lora_A.weight',
+        'base_model.model.score.lora_B.default.weight',
+        'base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight',
+        'base_model.model.model.norm.weight',
+    )
+    for key in passthrough:
+        assert split_head_adapter_key(key, head_names) is None
+    for bad in ('base_model.model.norm.modules_to_save.default.weight',
+                'base_model.model.score.modules_to_save.default'):
+        with pytest.raises(ValueError):
+            split_head_adapter_key(bad, head_names)
+
+
+def test_decision_head_rides_adapter_modules_to_save_subtree():
+    """A decision / custom head (non-SeqClsHead) writes its WHOLE subtree -- params AND non-persistent
+    calibration buffers -- under base_model.model.scoring_head.<rel>, registered as ['scoring_head'];
+    split_head_adapter_key lifts the same subtree back (save/load one convention)."""
+    from torch import nn
+
+    from twinkle.model.base import TrainableModel, split_head_adapter_key
+    from twinkle.model.tasks import HEAD_MODULE_NAMES, NATIVE_HEAD_MODULE_NAMES
+
+    head = nn.Linear(4, 3)
+    head.register_buffer('verbalizer_ids', torch.arange(3), persistent=False)
+    wrapper = SimpleNamespace(_attached_head=lambda name: head, task_head_slots=None)
+    head_state = {
+        f'task_head.{name}': tensor.detach().clone()
+        for name, tensor in list(head.named_parameters()) + list(head.named_buffers())
+    }
+    extra, names = TrainableModel._task_head_adapter_keys(wrapper, 'a', head_state)
+    assert names == ['scoring_head']
+    assert set(extra) == {
+        'base_model.model.scoring_head.weight',
+        'base_model.model.scoring_head.bias',
+        'base_model.model.scoring_head.verbalizer_ids',
+    }
+    head_names = set(NATIVE_HEAD_MODULE_NAMES) | set(HEAD_MODULE_NAMES)
+    lifted = {split_head_adapter_key(key, head_names)[1]: value for key, value in extra.items()}
+    assert set(lifted) == {'weight', 'bias', 'verbalizer_ids'}
+    for rel, value in lifted.items():
+        torch.testing.assert_close(value, head_state[f'task_head.{rel}'])
+
+
+def test_full_model_save_keeps_the_head_in_the_sidecar(tmp_path, monkeypatch):
+    """A full fine-tune (adapter_name='') owns the model's own key space: the attached head must ride
+    the task_head sidecar, never base_model.model.* adapter keys, which no plain loader can read."""
+    from safetensors.torch import load_file
+
+    from tests.server.integration.cs_tasks.task_models import prepare_models, tiny_backbone
+    from twinkle import Platform, initialize
+    from twinkle.model.state_dict_utils import verify_saved_checkpoint_keys
+    from twinkle.model.transformers.transformers import TransformersModel
+
+    monkeypatch.setenv('ACCELERATE_USE_CPU', 'true')
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: 'cpu')
+    initialize(mode='local')
+    paths = prepare_models(tiny_backbone(tmp_path / 'source'), tmp_path / 'bases')
+    model = TransformersModel(model_id=paths['embedding'], mixed_precision='no', gradient_checkpointing=False,
+                              task='seq_cls', num_labels=3)
+    assert model._attached_head('') is not None
+    saved = model.save('full', output_dir=str(tmp_path))
+    state = {}
+    for name in sorted(os.listdir(saved)):
+        if name.endswith('.safetensors') and name != 'task_head.safetensors':
+            state.update(load_file(os.path.join(saved, name)))
+    assert state, sorted(os.listdir(saved))
+    assert not [key for key in state if key.startswith('base_model.model.')], sorted(state)[:8]
+    assert not verify_saved_checkpoint_keys(saved, set(state))
+    sidecar = os.path.join(saved, 'task_head.safetensors')
+    assert os.path.exists(sidecar), sorted(os.listdir(saved))
+    expected = model._task_head_state('')
+    written = load_file(sidecar)
+    assert set(written) == set(expected), (sorted(written), sorted(expected))
+    for key, value in written.items():
+        torch.testing.assert_close(value, expected[key].detach().cpu())
+
+
+class TestNativeHeadSpecCache:
+    """config-level caching of native_classification_head_spec (twinkle.model.tasks): the cache key
+    must distinguish configs of the same class, and a real tiny config resolves once and is reused."""
+
+    def test_real_tiny_config_resolves_and_is_cached(self, monkeypatch):
+        from transformers import LlamaConfig
+        import twinkle.model.tasks as tasks
+        monkeypatch.setattr(tasks, '_NATIVE_HEAD_SPEC_CACHE', {})
+        config = LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+            num_key_value_heads=2, vocab_size=32)
+        spec = tasks.native_classification_head_spec(config)
+        assert spec == {'name': 'score', 'bias': False}
+        # Second call hits the cache: identical object, no second model construction.
+        assert tasks.native_classification_head_spec(config) is spec
+        assert len(tasks._NATIVE_HEAD_SPEC_CACHE) == 1
+
+    def test_unmapped_model_type_returns_none(self, monkeypatch):
+        import twinkle.model.tasks as tasks
+        monkeypatch.setattr(tasks, '_NATIVE_HEAD_SPEC_CACHE', {})
+        assert tasks.native_classification_head_spec(SimpleNamespace(model_type='no_such_family')) is None
+
+    def test_same_class_different_config_does_not_share_cache_entry(self, monkeypatch):
+        # The resolver builds a whole seq_cls model; stub it with a config-dependent spec so the
+        # case isolates the cache-key logic (the changed path), not the model construction.
+        import twinkle.model.tasks as tasks
+        from transformers import LlamaConfig
+        monkeypatch.setattr(tasks, '_NATIVE_HEAD_SPEC_CACHE', {})
+        calls = []
+
+        def fake_resolve(config):
+            calls.append(config.num_labels)
+            return {'name': 'score', 'bias': config.num_labels == 2}
+
+        monkeypatch.setattr(tasks, '_resolve_native_head_spec', fake_resolve)
+        base = dict(hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+                    num_key_value_heads=2, vocab_size=32)
+        config_a = LlamaConfig(num_labels=1, **base)
+        config_b = LlamaConfig(num_labels=2, **base)
+        spec_a = tasks.native_classification_head_spec(config_a)
+        spec_b = tasks.native_classification_head_spec(config_b)
+        assert spec_a == {'name': 'score', 'bias': False}
+        assert spec_b == {'name': 'score', 'bias': True}
+        assert calls == [1, 2]  # resolved separately, not served from a type-only key
+        # Re-requesting config_a is cached (no third resolution).
+        assert tasks.native_classification_head_spec(config_a) is spec_a
+        assert calls == [1, 2]

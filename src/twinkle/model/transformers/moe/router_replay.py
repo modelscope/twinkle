@@ -307,8 +307,8 @@ class RouterReplay:
         ``_run_router()`` instead of the original gate logic."""
         import types
 
-        from .expert_parallel import (ExpertParallelConfig, _get_gate, _get_norm_topk_prob, _get_top_k,
-                                      _maybe_run_shared_expert, _run_router)
+        from .expert_parallel import (ExpertParallelConfig, _get_gate, _get_norm_topk_prob, _get_router_dtype,
+                                      _get_top_k, _maybe_run_shared_expert, _run_router)
 
         for name, block in blocks:
             gate = _get_gate(block)
@@ -343,14 +343,20 @@ class RouterReplay:
                         raise ValueError(f'Unsupported hidden_states ndim: {hidden_states.ndim}')
 
                     replay_state = RouterReplay._registry.get(_name)
+                    # Same router precision as the EP path: the gate computes its top-k weights in
+                    # fp32 and casts last, so recomputing them in the activation dtype would change
+                    # the weights for identical expert assignments.
+                    cfg = ExpertParallelConfig()
                     router_logits, routing_weights, selected_experts = _run_router(
                         gate=_gate,
                         hidden_states=hidden_states_2d,
                         top_k=_top_k,
-                        router_dtype=hidden_states_2d.dtype,
+                        router_dtype=_get_router_dtype(cfg.router_dtype, hidden_states_2d.dtype),
                         norm_topk_prob=_norm_topk_prob,
                         replay_state=replay_state,
                     )
+                    if routing_weights.dtype != hidden_states_2d.dtype:
+                        routing_weights = routing_weights.to(hidden_states_2d.dtype)
 
                     if isinstance(self.experts, nn.ModuleList):
                         routed_output = torch.zeros_like(hidden_states_2d)
@@ -367,7 +373,7 @@ class RouterReplay:
                     else:
                         routed_output = self.experts(hidden_states_2d, selected_experts, routing_weights)
 
-                    shared_out = _maybe_run_shared_expert(_block, hidden_states_2d, ExpertParallelConfig())
+                    shared_out = _maybe_run_shared_expert(_block, hidden_states_2d, cfg)
                     if shared_out is not None:
                         routed_output = routed_output + shared_out
 

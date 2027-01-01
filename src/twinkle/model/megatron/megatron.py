@@ -6,6 +6,7 @@ import numpy as np
 import os
 import random
 import re
+import shutil
 import torch
 import torch.distributed as dist
 import torch.nn as nn
@@ -33,7 +34,7 @@ from twinkle.hub import HubOperation
 from twinkle.loss import CrossEntropyLoss, Loss
 from twinkle.metric import LossMetric, Metric, TrainMetric
 from twinkle.model.base import (ModelLoaderProtocol, TrainableModel, set_vision_tower_checkpointing,
-                                stage_checkpoint_args)
+                                stage_checkpoint_args, with_head_modules_to_save)
 from twinkle.model.megatron.lora_export import hf_export_kwargs, prune_frozen_sharded_entries
 from twinkle.model.micro_batch import (MicroBatchConfig, agree_micro_batch_count, equalize_packed_micro_batch_plan,
                                        global_loss_normalizer, plan_micro_batches_contiguous,
@@ -50,9 +51,11 @@ from twinkle.template import Template
 from twinkle.template.utils import construct_template
 from twinkle.utils import (construct_class, get_logger, pad_and_stack_tensors, seed_from_env, selective_log_softmax,
                            token_logps_from_logits)
+from twinkle.utils.ipc import materialize_transport_kwargs
 from twinkle.utils.storage import WriteLease, is_remote_url, to_local
-from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from twinkle.utils.transformers_utils import unwrap_tokenizer
+from twinkle.utils.vocab_parallel import vocab_parallel_context
 from .moe.router_replay import RouterReplay
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
@@ -147,6 +150,107 @@ def _project_backbone_kwargs(unwrapped_model, model_kwargs):
         if key not in named:
             model_kwargs.pop(key)
     return model_kwargs
+
+
+def _has_lora_or_override(module):
+    return (getattr(module, 'base_layer', None) is not None or getattr(module, 'original_module', None) is not None
+            or hasattr(module, 'lora_A') or 'forward' in vars(module)
+            or any('lora' in name.lower() for name, _ in module.named_parameters()))
+
+
+def _resolve_megatron_fused_logps_target(unwrapped_model):
+    """Return ``(target, reason)`` where ``target`` is the eligible GPT/Hybrid chunk or None."""
+    from peft import PeftModel
+    target = unwrapped_model
+    while isinstance(target, PeftModel):
+        target = target.base_model.model
+    try:
+        from mcore_bridge.model.gpt_model import GPTModel as BridgeGPTModel
+        from mcore_bridge.model.hybrid_model import HybridModel as BridgeHybridModel
+        from mcore_bridge.model.mm_gpt_model import MultimodalGPTModel as BridgeMultimodalModel
+    except ImportError:
+        return None, 'mcore_bridge unavailable'
+    outer = target
+    if isinstance(target, BridgeMultimodalModel):
+        target = getattr(target, 'language_model', None)
+        if target is None:
+            return None, 'multimodal language_model missing'
+    is_gpt = isinstance(target, BridgeGPTModel)
+    is_hybrid = isinstance(target, BridgeHybridModel)
+    if not (is_gpt or is_hybrid):
+        return None, f'unsupported megatron model {type(target).__name__}'
+    if is_hybrid and not getattr(target, 'supports_output_processor', False):
+        return None, 'HybridModel output_processor requires megatron-core >= 0.21'
+    if not getattr(target, 'post_process', False):
+        return None, 'model chunk is not a post-process stage'
+    import inspect
+    if 'output_processor' not in inspect.signature(type(outer).forward).parameters:
+        return None, f'{type(outer).__name__}.forward has no output_processor hook'
+    if 'output_processor' not in inspect.signature(type(target).forward).parameters:
+        return None, f'{type(target).__name__}.forward has no output_processor hook'
+    if is_gpt:
+        if type(target)._postprocess is not BridgeGPTModel._postprocess:
+            return None, 'custom _postprocess implementation'
+        if type(target)._forward_output_layer is not BridgeGPTModel._forward_output_layer:
+            return None, 'custom output-layer logits transform'
+    cfg = getattr(target, 'config', None)
+    if getattr(cfg, 'task_type', 'causal_lm') != 'causal_lm':
+        return None, f'task_type={getattr(cfg, "task_type", None)!r}'
+    if getattr(cfg, 'sequence_parallel', False):
+        return None, 'sequence_parallel enabled'
+    if getattr(cfg, 'defer_embedding_wgrad_compute', False):
+        return None, 'defer_embedding_wgrad_compute enabled'
+    if getattr(cfg, 'fp8', None) or getattr(cfg, 'fp4', None):
+        return None, 'low-precision output layer'
+    if getattr(cfg, 'use_mup', False):
+        return None, 'MuP output scaling'
+    output_layer = getattr(target, 'output_layer', None)
+    if output_layer is None:
+        return None, 'output_layer missing'
+    if _has_lora_or_override(output_layer):
+        return None, 'LoRA or overridden output_layer'
+    if getattr(target, 'share_embeddings_and_output_weights', False):
+        embedding = getattr(target, 'embedding', None)
+        if embedding is not None and _has_lora_or_override(embedding):
+            return None, 'LoRA on tied embedding'
+    weight = getattr(output_layer, 'weight', None)
+    if weight is None and not getattr(target, 'share_embeddings_and_output_weights', False):
+        return None, 'output_layer.weight missing'
+    if weight is not None and weight.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return None, f'unsupported output dtype {weight.dtype}'
+    return target, None
+
+
+def _fused_megatron_logps(hidden, labels, context, temperature, return_entropy):
+    from megatron.core import mpu
+
+    from twinkle.kernel.ops.fused_linear_selective_log_softmax import chunked_fused_linear_selective_log_softmax
+    from twinkle.model.fused_log_probs import readable_param
+    if labels is None:
+        raise ValueError('fused log probabilities require labels')
+    if hidden.shape[:-1] != labels.shape:
+        raise ValueError(f'hidden states {tuple(hidden.shape)} do not match labels {tuple(labels.shape)}')
+    masked_labels = labels.masked_fill(labels == -100, 0)
+    tp_group = getattr(context.output_layer, 'tp_group', None)
+    if tp_group is None and mpu.get_tensor_model_parallel_world_size() > 1:
+        tp_group = mpu.get_tensor_model_parallel_group()
+    bias = None if getattr(context.output_layer, 'skip_bias_add', False) else context.bias()
+    with readable_param(context.weight()) as weight, readable_param(bias) as bias:
+        # vocab_size stays None: the softmax covers the full padded output width, matching
+        # token_logps_from_logits / vocab-parallel CE. Pass the actual vocab size here if the dense
+        # path ever starts masking padded output columns.
+        result = chunked_fused_linear_selective_log_softmax(
+            hidden,
+            weight,
+            masked_labels,
+            temperature,
+            return_entropy,
+            bias=bias,
+            tp_group=tp_group,
+        )
+    if return_entropy:
+        return result
+    return result, None
 
 
 def _last_valid_positions(processor, batch, output_tensor):
@@ -250,6 +354,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         align_grad_reduce: bool = True,
         nccl_comm_warmup: bool = False,
         attn_impl: Optional[str] = None,
+        fused_log_probs: bool = False,
         **kwargs,
     ):
         # Must land before backend imports can create a CUDA context (the driver latches
@@ -277,6 +382,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         self._default_tokenizer = None
         self.use_distributed_optimizer = kwargs.pop('use_distributed_optimizer', True)
         self.variable_seq_lengths = kwargs.get('variable_seq_lengths', True)
+        self._fused_log_probs = bool(fused_log_probs)
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
         self._router_replay_applied = False
         if self._router_replay_enabled:
@@ -293,7 +399,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         import mcore_bridge  # noqa: F401
         finalize_megatron_npu_patches()
         # Route batched pipeline P2P through the WORLD group to avoid subgroup-P2P PP hangs.
-        from twinkle.patch.megatron_p2p import MegatronBatchedP2PGroupPatch
+        # Forward-first op order first: the WORLD patch wraps _batched_p2p_ops and must wrap that order.
+        from twinkle.patch.megatron_p2p import MegatronBatchedP2PGroupPatch, MegatronP2PForwardFirstPatch
+        apply_patch(None, MegatronP2PForwardFirstPatch())
         apply_patch(None, MegatronBatchedP2PGroupPatch())
         # Parallelize torch DCP checkpoint reads (mcore optimizer/RNG resume) for faster loading.
         from twinkle.patch.torch_dcp_reader import TorchDCPParallelReaderPatch
@@ -504,9 +612,18 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         return MegatronOptimizerGroup(
             loss_instance=CrossEntropyLoss(reduction='sum'),
             template=Template(self.tokenizer_id),
-            processor=InputProcessor(self.device_mesh, framework='megatron'),
+            processor=InputProcessor(self.device_mesh, framework='megatron', **self._processor_kwargs()),
             _device_mesh=self.device_mesh,
         )
+
+    def _processor_kwargs(self) -> dict:
+        """The model-owned input-layout knobs the processor must cut the batch with: the CP layout
+        lives on the mcore config (``cp_partition_mode_of``), so the processor's split and the
+        model's gather undo the same cut instead of both defaulting separately."""
+        from mcore_bridge.utils import cp_partition_mode_of
+
+        config = getattr(getattr(self.strategy, 'bridge', None), 'config', None)
+        return {'cp_partition_mode': cp_partition_mode_of(config)}
 
     def _lazy_wrap_model(self):
         if not self._model_wrapped:
@@ -576,6 +693,21 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         if output_fields is not None:
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
             kwargs['output_fields'] = tuple(output_fields)
+        stash_fields = tuple(kwargs.pop('_stash_fields', ()) or ())
+        keep_logits_on_device = bool(kwargs.pop('_keep_logits_on_device', False))
+        if keep_logits_on_device:
+            from twinkle.utils.ipc import cuda_ipc_supported
+
+            cp_size = getattr(self.device_mesh, 'cp_world_size', 1) or 1
+            if not cuda_ipc_supported():
+                logger.warning_once('MegatronModel CUDA IPC logits transport is unavailable on this platform; '
+                                    'using host transport.')
+                keep_logits_on_device = False
+            elif cp_size > 1:
+                logger.warning_once('MegatronModel CUDA IPC logits transport requires CP=1; using host transport.')
+                keep_logits_on_device = False
+        if keep_logits_on_device:
+            kwargs['_keep_logits_on_device'] = True
         response_rows = self._capture_response_rows(inputs)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
@@ -595,12 +727,33 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         module.training = False
                         changed.append(module)
         try:
-            return self.forward_backward(inputs=inputs, micro_batch_size=micro_batch_size, forward_only=True, **kwargs)
+            result = self.forward_backward(
+                inputs=inputs, micro_batch_size=micro_batch_size, forward_only=True, **kwargs)
+            remaining_stash = stash_fields
+            if keep_logits_on_device and result.get('logits'):
+                logits_rows = result['logits']
+                if all(isinstance(row, torch.Tensor) and row.device.type == 'cuda' for row in logits_rows):
+                    from twinkle.utils.ipc import export_cuda_ipc_rows
+
+                    result['logits'] = export_cuda_ipc_rows(logits_rows)
+                    remaining_stash = tuple(field for field in stash_fields if field != 'logits')
+                else:
+                    logger.warning_once('MegatronModel logits were not kept on CUDA; using host transport.')
+            if remaining_stash:
+                from twinkle.infra.dispatch import _stash_channels
+                result = _stash_channels(result, remaining_stash)
+            return result
         finally:
             for module in changed:
                 module.training = True
 
-    def _project_response_output(self, model_output, inputs, response_rows, optimizer_config):
+    def _project_response_output(self,
+                                 model_output,
+                                 inputs,
+                                 response_rows,
+                                 optimizer_config,
+                                 *,
+                                 keep_logits_on_device=False):
         """Flatten the megatron micro-batch layout to rows, then run the shared projection.
 
         ``inputs`` is the unpacked micro-batch dict list; per micro-batch labels/completion_mask
@@ -626,12 +779,31 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             channel = projected.get(key)
             if isinstance(channel, list):
                 projected[key] = [row for tensor in channel for row in tensor]
-        return self.project_response_frame(
+        projected = self.project_response_frame(
             projected,
             labels=labels_rows,
             completion_mask=completion_mask,
             rows=response_rows,
-            tokenizer=optimizer_config.template)
+            tokenizer=optimizer_config.template,
+            keep_logits_on_device=keep_logits_on_device)
+        logits_rows = projected.get('logits')
+        if (keep_logits_on_device and logits_rows is not None
+                and all(isinstance(row, torch.Tensor) and row.device.type == 'cuda' for row in logits_rows)):
+            _, tp_rank, tp_size = vocab_parallel_context()
+            if tp_size > 1:
+                try:
+                    from megatron.core import parallel_state as mpu
+
+                    dp_rank = int(mpu.get_data_parallel_rank())
+                except (ImportError, AttributeError, AssertionError, OSError):
+                    dp_rank = 0
+                projected['_vocab_parallel_logits'] = {
+                    'field': 'logits',
+                    'tp_rank': tp_rank,
+                    'tp_size': tp_size,
+                    'dp_rank': dp_rank,
+                }
+        return projected
 
     def _build_micro_batch_plan(self, inputs, config, processor, mpu):
         """Plan token-budget micro-batches, agreeing on the count across model DP ranks.
@@ -754,6 +926,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         output_frame = kwargs.pop('output_frame', 'sequence')
         output_fields = frozenset(kwargs.pop('output_fields', None) or ())
         response_rows = kwargs.pop('_response_rows', None)
+        keep_logits_on_device = bool(kwargs.pop('_keep_logits_on_device', False))
+        if keep_logits_on_device and getattr(self.device_mesh, 'cp_world_size', 1) > 1:
+            keep_logits_on_device = False
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=not forward_only)
         # Per-call opt-in to skip the configured loss and return logps only (empty-loss probe);
         # megatron's calculate_loss is a raise, so eval_loss depends on forward_only computing it here.
@@ -863,6 +1038,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         )
         # Get parallelism settings for sequence padding and splitting
         cp_size = self.device_mesh.cp_world_size
+        _, tp_rank, tp_size = vocab_parallel_context()
         # MoE routing replay orchestration of this call (a null object when disabled or mode-less);
         # the per-microbatch dance lives in forward_step_func (pre_mb / post_mb).
         rr = RouterReplay(
@@ -918,10 +1094,35 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             for chunk in self.model:
                 chunk.train()
 
-        def post_loss_function(output_tensor, inputs, logps, unpacked_logits=None, entropies=None, embeddings=None):
+        loss_require_logits = getattr(loss_instance, 'require_logits', False) or 'logits' in output_fields
+        loss_require_logps = (
+            getattr(loss_instance, 'require_logps', True) or bool({'logps', 'entropies'}.intersection(output_fields)))
+        fused_requested = (
+            self._fused_log_probs and task == 'causal_lm' and not feed_mtp
+            and not getattr(loss_instance, 'fused_lm_head', False)
+            and not getattr(loss_instance, 'require_values', False) and loss_require_logps and not loss_require_logits
+            and not return_logits and not {'logits', 'values'}.intersection(output_fields))
+        if fused_requested:
+            ddp_config = getattr(self.strategy, 'ddp_config', None) or {}
+            uses_fsdp = bool(getattr(self.strategy, 'uses_fsdp', None) and self.strategy.uses_fsdp(ddp_config))
+            if ddp_config.get('overlap_param_gather') or uses_fsdp:
+                fused_requested = False
+                logger.warning_once(
+                    'fused_log_probs falls back to materialized logits under overlap_param_gather / '
+                    'Megatron-FSDP: the output-layer forward hook that gathers its parameters is bypassed')
+        _fused_target_cache = {}
+
+        def post_loss_function(output_tensor,
+                               inputs,
+                               logps,
+                               unpacked_logits=None,
+                               entropies=None,
+                               embeddings=None,
+                               hidden_output=False):
             mb_idx = _mb_counter[0]
             _mb_counter[0] += 1
             current_kwargs = loss_extra_kwargs_per_mb[mb_idx % len(loss_extra_kwargs_per_mb)]
+            vocab_parallel_loss = False
             decision_outputs = inputs.pop('decision_outputs', None)
             if decision_outputs is not None:
                 # The decision readout replaced the whole output: per-question logits plus the
@@ -931,10 +1132,16 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             elif embeddings is not None:
                 outputs = ModelOutput(embeddings=embeddings)
             else:
-                logits = unpacked_logits if unpacked_logits is not None else output_tensor
-                if compute_loss and unpacked_logits is None and getattr(loss_instance, 'requires_full_vocab_logits',
-                                                                        False):
-                    logits = _gather_vocab_parallel(logits)
+                if hidden_output:
+                    logits = None
+                else:
+                    logits = unpacked_logits if unpacked_logits is not None else output_tensor
+                    vocab_parallel_loss = (
+                        compute_loss and unpacked_logits is None and cp_size == 1 and tp_size > 1
+                        and getattr(loss_instance, 'accepts_vocab_parallel_logits', False))
+                    if compute_loss and unpacked_logits is None and getattr(loss_instance, 'requires_full_vocab_logits',
+                                                                            False) and not vocab_parallel_loss:
+                        logits = _gather_vocab_parallel(logits)
                 if getattr(loss_instance, 'require_values', False):
                     # The value task: per-token V(s_t) rides the logits channel internally, but its
                     # loss reads it as 'values' (same key mapping as the transformers backend).
@@ -948,6 +1155,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 zero = torch.zeros((), device=Platform.get_local_device(), dtype=torch.float32)
                 result = {'loss': zero, 'num_tokens': zero.clone()}
             else:
+                if vocab_parallel_loss:
+                    current_kwargs = {**current_kwargs, '_vocab_parallel_logits': True}
+                current_kwargs = materialize_transport_kwargs(current_kwargs, outputs, inputs)
                 result = loss_instance(inputs, outputs, **current_kwargs)
             # The value task's readout rides 'values' (see above); report it on the logits
             # channel so callers keep one key for "the model's per-position scores".
@@ -975,7 +1185,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     # Later gathered: SUM loss -> global_num_tokens; PER-TOKEN-MEAN loss ->
                     # gradient_accumulation_steps * world_size; grad is divided by the gathered value.
                     counts = torch.tensor(1, device=losses.device)
-            reduced = self.strategy.reduce_loss(losses, counts, reported_logits, logps)
+            # Transactional pre-scales by 1/global_normalizer and skips the finalize token division, so
+            # the cp compensation that pairs with that division must be skipped here as well.
+            reduced = self.strategy.reduce_loss(losses, counts, reported_logits, logps, compensate_cp=not transactional)
             if reported_loss is not None:
                 reduced[2]['loss'] = reported_loss.detach().clone()
             # Report the ORIGINAL num_tokens (0 for MEAN-contract losses) so the aggregator averages;
@@ -1022,7 +1234,38 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     model_kwargs['loss_mask'] = mtp_loss_mask
                     self._mtp.fed = True
             unwrapped_model = self.strategy.unwrap_model([model])[0]
+            is_last_pp = mpu.is_pipeline_last_stage(False, unwrapped_model.vp_stage)
             model_kwargs = _project_backbone_kwargs(unwrapped_model, model_kwargs)
+            wrapper_overlap = bool(getattr(getattr(model, 'ddp_config', None), 'overlap_param_gather', False))
+            if fused_requested and wrapper_overlap:
+                logger.warning_once('fused_log_probs falls back to materialized logits under overlap_param_gather: the '
+                                    'output-layer forward hook that gathers its parameters is bypassed')
+            fused_ctx = None
+            if fused_requested and labels is not None and is_last_pp and not wrapper_overlap:
+                cache_key = id(unwrapped_model)
+                if cache_key not in _fused_target_cache:
+                    target, reason = _resolve_megatron_fused_logps_target(unwrapped_model)
+                    _fused_target_cache[cache_key] = (target, reason)
+                    if target is None and reason is not None:
+                        logger.warning_once('fused_log_probs falls back to materialized logits for %s: %s',
+                                            type(unwrapped_model).__name__, reason)
+                resolved_target, _ = _fused_target_cache[cache_key]
+                if resolved_target is not None:
+                    from mcore_bridge.model.hybrid_model import HybridModel as BridgeHybridModel
+
+                    from twinkle.model.fused_log_probs import LMHeadContext, hidden_states_output_processor
+                    fused_ctx = LMHeadContext()
+                    model_kwargs = dict(model_kwargs)
+                    # GPTModel derives MTP targets from a loss_mask-only pass; drop it on fused
+                    # non-MTP forwards so a stray field cannot trigger MTP and bypass the hook.
+                    model_kwargs.pop('loss_mask', None)
+                    if isinstance(resolved_target, BridgeHybridModel) and getattr(resolved_target.config,
+                                                                                  'mtp_num_layers', 0):
+                        # Upstream HybridModel defaults compute_mtp_loss=True even when twinkle does not feed
+                        # MTP (forward_only scoring, frozen heads, or a disable_lora base pass).
+                        model_kwargs['compute_mtp_loss'] = False
+                    model_kwargs['output_processor'] = hidden_states_output_processor
+                    model_kwargs['output_processor_context'] = fused_ctx
             rr.pre_mb(unwrapped_model, batch, routed_experts_mb, replay_mask_mb)
             if disable_lora and isinstance(unwrapped_model, PeftModel):
                 with unwrapped_model.disable_adapter():
@@ -1043,7 +1286,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             entropies = None
             embeddings = None
             _loss_instance = loss_instance
-            is_last_pp = mpu.is_pipeline_last_stage(False, unwrapped_model.vp_stage)
             spec = get_task_spec(task)
             # Readout-family dispatch runs ahead of the legacy per-task branches: the row's
             # readout kinds + the model's own components decide, never the task name alone.
@@ -1151,8 +1393,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     _packed = batch.get('packed_seq_params')
                     cu_seqlens_q = getattr(_packed, 'cu_seqlens_q', None) if _packed is not None else None
                     if _loss_require_logps:
-                        logps, entropies = token_logps_from_logits(
-                            output_tensor, labels, temperature, return_entropy=_loss_require_entropy)
+                        if fused_ctx is not None:
+                            logps, entropies = _fused_megatron_logps(output_tensor, labels, fused_ctx, temperature,
+                                                                     _loss_require_entropy)
+                        else:
+                            logps, entropies = token_logps_from_logits(
+                                output_tensor, labels, temperature, return_entropy=_loss_require_entropy)
                         # Reconstruct full-length tensors from CP-split shards
                         logps = processor.postprocess_tensor_cp(logps, cu_seqlens=cu_seqlens_q)
                         if entropies is not None:
@@ -1176,12 +1422,17 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     _outputs = {'logps': logps}
                     if entropies is not None:
                         _outputs['entropies'] = entropies
+                    keep_vocab_parallel_for_loss = (not forward_only and cp_size == 1 and tp_size > 1
+                                                    and not return_logits and 'logits' not in output_fields
+                                                    and getattr(_loss_instance, 'accepts_vocab_parallel_logits', False))
                     if unpacked_logits is not None:
                         _outputs['logits'] = unpacked_logits
-                    elif getattr(_loss_instance, 'require_logits', False) or 'logits' in output_fields:
+                    elif (getattr(_loss_instance, 'require_logits', False)
+                          or 'logits' in output_fields) and not keep_vocab_parallel_for_loss:
                         # Logit readers (score centering, SDAR) need the full sequence, like logps above.
-                        _outputs['logits'] = _gather_vocab_parallel(
-                            processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q))
+                        logits_tensor = processor.postprocess_tensor_cp(output_tensor, cu_seqlens=cu_seqlens_q)
+                        _outputs['logits'] = logits_tensor if keep_logits_on_device else _gather_vocab_parallel(
+                            logits_tensor)
                     # Token-level losses that accept packed layout skip the per-sequence split;
                     # public outputs and losses that index sequences still need unpacked tensors.
                     keep_packed = (not forward_only and not return_outputs and not return_logits and not output_fields
@@ -1205,6 +1456,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 unpacked_logits=unpacked_logits,
                 entropies=entropies,
                 embeddings=embeddings,
+                hidden_output=fused_ctx is not None,
             )
 
         # Megatron's forward-backward function selects the schedule by PP config:
@@ -1377,7 +1629,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 optimizer_config.eval_status.forward_kwargs = kwargs
                 if output_frame == 'response':
                     # The public return copy only; eval_status.outputs keeps the full-length tensors.
-                    model_output = self._project_response_output(model_output, inputs, response_rows, optimizer_config)
+                    model_output = self._project_response_output(
+                        model_output,
+                        inputs,
+                        response_rows,
+                        optimizer_config,
+                        keep_logits_on_device=keep_logits_on_device)
                 # Under PP > 1 only the last stage produces the payload channels and only its return is
                 # collected; the other stages' empty outputs have no reader.
                 if output_fields and mpu.is_pipeline_last_stage():
@@ -1814,13 +2071,24 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 self._merge_lora_adapters(optimizer_config.adapter_name)
                 self._save_hf_format(checkpoint_dir, _default_adapter_name, lease, max_shard_size=max_shard_size)
                 lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
-                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                lease.run(self._save_task_head_checkpoint, checkpoint_dir, adapter_name)
                 self._unmerge_lora_adapters()
             else:
+                # Unify the attached head into the adapter's modules_to_save keys (local == remote):
+                # SeqClsHead under the native head name, decision/custom under scoring_head; a head-less
+                # task ({} keys) falls back to the sidecar below.
+                head_state = self._task_head_state(adapter_name) if is_lora else {}
+                head_adapter_keys, head_module_names = self._task_head_adapter_keys(adapter_name, head_state)
                 self._save_hf_format(
-                    checkpoint_dir, optimizer_config.adapter_name, lease, max_shard_size=max_shard_size)
+                    checkpoint_dir,
+                    optimizer_config.adapter_name,
+                    lease,
+                    max_shard_size=max_shard_size,
+                    head_adapter_keys=head_adapter_keys,
+                    head_module_names=head_module_names)
                 lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
-                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                if not head_adapter_keys:
+                    lease.run(self._save_task_head_checkpoint, checkpoint_dir, adapter_name)
 
             # Optionally save mcore optimizer state (for training resumption).
             async_request = None
@@ -1930,7 +2198,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 checkpoint_dir,
                 peft_format=(adapter_name != _default_adapter_name),
             )
-            self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+            # A native-head model leaves the unified keys to the bridge (already loaded).
+            self._load_task_head(checkpoint_dir, adapter_name)
             optimizer_config = self.optimizer_group.get(adapter_name)
             if optimizer_config is not None and optimizer_config.optimizer is not None:
                 self._refresh_optimizer_weights(optimizer_config.optimizer)
@@ -1965,7 +2234,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
     # lazy_collect=False: the driver consumes the returned training-state dict immediately
     # (loop.resume subscripts state['cur_step']); a lazy callable default would break it.
-    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
+    # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable
+    # (TWINKLE_RESUME_TIMEOUT_S); a large checkpoint over NFS legitimately outlasts a fixed hour.
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=resume_timeout_s())
     @timed
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', self._get_default_group())
@@ -2297,13 +2568,15 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                 key = f'model{i}'
                 if key in state_dict:
                     m.load_state_dict(state_dict[key], strict=False)
+        self._reload_offloaded_ple_tables()
 
         # Restore optimizer + LR scheduler.
         if not no_load_optim and optimizer is not None and 'optimizer' in state_dict:
             with torch.no_grad():
                 optimizer.load_state_dict(state_dict['optimizer'])
             if (opt_param_scheduler is not None and 'opt_param_scheduler' in state_dict):
-                opt_param_scheduler.load_state_dict(state_dict['opt_param_scheduler'], )
+                from twinkle.module.scheduler import restore_opt_param_scheduler
+                restore_opt_param_scheduler(opt_param_scheduler, state_dict['opt_param_scheduler'])
 
         if not no_load_rng and 'rng_state' in state_dict:
             rng = state_dict['rng_state']
@@ -2330,6 +2603,16 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         logger.info(f'Resumed from mcore checkpoint at iteration {iteration} '
                     f'from {checkpoint_dir}')
+
+    def _reload_offloaded_ple_tables(self) -> None:
+        """Repopulate the CPU-offloaded PLE n-gram host tables after a distcp load.
+
+        With ``NGRAM_EMBEDDING_CPU_OFFLOAD=1`` the tables are unregistered host tensors, so a Megatron
+        checkpoint never carries them; they come from the HF model directory instead.
+        """
+        load_tables = getattr(self.strategy.bridge, 'load_offloaded_ple_tables', None)
+        if load_tables is not None:
+            load_tables(self.model, self._model_path)
 
     @staticmethod
     def _read_iteration(tracker_path: str) -> int:
@@ -2394,7 +2677,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                         adapter_name: str,
                         lease: WriteLease,
                         lora_converter=None,
-                        max_shard_size: str = '5GB'):
+                        max_shard_size: str = '5GB',
+                        head_adapter_keys=None,
+                        head_module_names=()):
         """Save in HuggingFace format using bridge adapter.
 
         For distributed training:
@@ -2433,14 +2718,55 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             supports_missing_weights = False
         if supports_missing_weights:
             save_kwargs['save_missing_weights'] = True
-        save_weights(model, output_dir, **save_kwargs)
+        saved_keys = save_weights(model, output_dir, **save_kwargs)
+
+        # The attached head lives on the last PP stage while the adapter writer is global rank 0:
+        # gather every rank's head keys (empty off the head stage) so rank 0 can unify them into
+        # adapter_model.safetensors as modules_to_save keys -- the same on-disk form a native-head
+        # adapter stores (base.py split_head_adapter_key is the load-side inverse).
+        if is_peft_format:
+            local = (head_adapter_keys or {}, list(head_module_names or ()))
+            if dist.is_initialized():
+                gathered = [None] * dist.get_world_size()
+                dist.all_gather_object(gathered, local)
+            else:
+                gathered = [local]
+            head_adapter_keys, head_module_names = {}, []
+            for keys, names in gathered:
+                head_adapter_keys.update(keys)
+                for name in names:
+                    if name not in head_module_names:
+                        head_module_names.append(name)
 
         def _write_configs() -> None:
             self._export_hf_config().save_pretrained(output_dir)
+            # Inference engines take their default sampling knobs from generation_config.json, which
+            # save_pretrained writes only when the config carries one: backfill the source model's file.
+            generation_config = os.path.join(output_dir, 'generation_config.json')
+            source = os.path.join(self._model_path, 'generation_config.json')
+            if not os.path.exists(generation_config) and os.path.isfile(source):
+                shutil.copy(source, generation_config)
             # Only write adapter_config for a real PEFT adapter: merge_lora saves merged weights with
             # adapter_name='' while still PeftModel-wrapped; peft_config[''] would raise KeyError.
             if is_peft_format and isinstance(model[0], PeftModel):
-                self._adapter_config_for_save(model[0].peft_config[adapter_name]).save_pretrained(output_dir)
+                # The bridge owns the adapter's key format, so it reports the mount scope; an older
+                # bridge that reports none falls back to the caller's requested targets below.
+                mount_scope = getattr(self.strategy.bridge, 'peft_mount_scope', None)
+                config = self._adapter_config_for_save(model[0].peft_config[adapter_name],
+                                                       mount_scope(saved_keys) if mount_scope else None)
+                if head_adapter_keys:
+                    from safetensors.torch import load_file, save_file
+
+                    config = with_head_modules_to_save(config, head_module_names)
+                    adapter_path = os.path.join(output_dir, 'adapter_model.safetensors')
+                    state = load_file(adapter_path)
+                    overlap = set(state) & set(head_adapter_keys)
+                    if overlap:
+                        raise ValueError(f'head keys {sorted(overlap)} already written by the bridge; the attached '
+                                         'head and a native modules_to_save head cannot both ride one adapter.')
+                    state.update({k: v.contiguous() for k, v in head_adapter_keys.items()})
+                    save_file(state, adapter_path)
+                config.save_pretrained(output_dir)
 
         # Rank 0 alone writes the configs (avoid concurrent writers); its failure goes to the lease's seal,
         # which raises it on every rank.
@@ -2448,17 +2774,39 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             lease.run(_write_configs)
 
     @staticmethod
-    def _adapter_config_for_save(config: PeftConfig) -> PeftConfig:
+    def _adapter_config_for_save(config: PeftConfig, mount_scope=None) -> PeftConfig:
         """The adapter config a checkpoint records, carrying the LoRA scope its reload can act on.
 
         The config in use holds this host's expansion of the caller's target spec (per chunk, with
-        backend-specific module names), which means nothing where the adapter is reloaded. The
-        caller's request, kept on the config as ``_requested_target_modules``, is recorded instead;
-        an adapter added from a directory carries none and keeps the widest keyword.
+        backend-specific module names), which means nothing where the adapter is reloaded. The bridge
+        owns the exported key format and reports ``mount_scope`` (target_modules / target_parameters),
+        so the config names exactly what the file holds and PEFT injects nothing the file does not
+        carry -- a keyword such as ``all-linear`` would also wrap the layers that were not trained.
+        Without a scope (a bridge that reports none, a Megatron-format checkpoint) the caller's
+        request, kept on the config as ``_requested_target_modules``, is recorded instead; an adapter
+        added from a directory carries none and keeps the widest keyword.
         """
         from dataclasses import replace
 
-        return replace(config, target_modules=getattr(config, '_requested_target_modules', None) or 'all-linear')
+        changes = {}
+        if mount_scope and (mount_scope['target_modules'] or mount_scope['target_parameters']):
+            changes['target_modules'] = mount_scope['target_modules']
+            if mount_scope['target_parameters']:
+                if 'target_parameters' not in config.__dataclass_fields__:
+                    raise ValueError('This adapter adapts the stacked experts of a layer, which the installed peft '
+                                     'loads through LoraConfig.target_parameters; upgrade peft to load or merge '
+                                     'it.')
+                changes['target_parameters'] = mount_scope['target_parameters']
+        if 'target_modules' not in changes:
+            changes['target_modules'] = getattr(config, '_requested_target_modules', None) or 'all-linear'
+        from twinkle.model.tasks import NATIVE_HEAD_MODULE_NAMES
+        requested = getattr(config, '_requested_modules_to_save', None) or []
+        hf_head = next((n for n in requested if n in NATIVE_HEAD_MODULE_NAMES and n != 'output_layer'), None)
+        mts = list(config.modules_to_save or [])
+        if hf_head and 'output_layer' in mts:
+            # Reload (peft on the HF model, vLLM's whitelist) knows the HF name, not mcore's.
+            changes['modules_to_save'] = [hf_head if n == 'output_layer' else n for n in mts]
+        return replace(config, **changes)
 
     def _save_megatron_format(self, output_dir: str, adapter_name: str, lora_converter=None):
         """Save in Megatron checkpoint format."""
@@ -2567,6 +2915,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             # The loop overwrites target_modules on this very object with each chunk's expansion. The
             # request stays reachable beside it: it is what a saved adapter_config has to record.
             config_or_dir._requested_target_modules = original_target_modules
+            config_or_dir._requested_modules_to_save = original_modules_to_save
 
         _models = []
         for _model in model:
@@ -2596,6 +2945,32 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     _model = get_peft_model(_model, config, adapter_name=adapter_name)  # noqa
             _models.append(_model)
         self.model = _models
+
+        # Audit LoRA mounts so a MoE all-linear adapter cannot silently drop its experts: count the
+        # expert LoraParallelLinear wrappers and fail loudly if all-linear was requested on a model
+        # with fused experts (TEGroupedLinear) yet none were mounted (the attention-only silent miss).
+        from mcore_bridge.tuners.lora import LoraParallelLinear
+        from megatron.core.extensions.transformer_engine import TEGroupedLinear
+        total_lora = expert_mounts = 0
+        grouped_present = False
+        for chunk in self.model:
+            # named_modules visits a wrapper's base_layer too, so one pass sees both the mounts and
+            # the grouped experts left unmounted.
+            for module in chunk.modules():
+                if isinstance(module, LoraParallelLinear):
+                    total_lora += 1
+                    expert_mounts += int(module.is_expert)
+                elif isinstance(module, TEGroupedLinear):
+                    grouped_present = True
+        logger.info(f'LoRA mount audit adapter={adapter_name}: total={total_lora} expert={expert_mounts} '
+                    f'fused_moe_present={grouped_present}')
+        requested_all_linear = (
+            original_target_modules == 'all-linear'
+            or (isinstance(original_target_modules, (list, tuple)) and 'all-linear' in original_target_modules))
+        if requested_all_linear and grouped_present and expert_mounts == 0:
+            raise ValueError(f'all-linear LoRA requested on a fused-MoE model but no expert LoRA mounted '
+                             f'(total={total_lora}, expert=0). The expert target expansion silently missed; '
+                             'refusing to train an attention-only adapter.')
 
         # peft's mark-only-adapters-as-trainable sweep froze the attached task readout head;
         # re-activation rules live on the task's spec (no-op without that task's component).
@@ -2657,6 +3032,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         kwargs['framework'] = 'megatron'
         # processor/base.py: self.device_mesh.cp_world_size
         kwargs['device_mesh'] = kwargs.get('device_mesh', self.device_mesh)
+        kwargs = {**self._processor_kwargs(), **kwargs}
         processor = construct_class(processor_cls, InputProcessor, twinkle.processor, **kwargs)
         if processor.padding_free and not self.variable_seq_lengths:
             raise ValueError('padding_free=True requires variable_seq_lengths=True in MegatronModel. '
@@ -2851,6 +3227,10 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         _peft_config = config.to_dict() if hasattr(config, 'to_dict') else dict(config)
         config.target_modules = target_modules
         _peft_config['target_modules'] = target_modules
+        # The bridge owns the exported expert layout; declare it so the sampler forwards the tensors
+        # without inspecting them. vLLM's PEFTHelper drops unknown keys, so this ride-along is safe.
+        hf_experts_fused = getattr(self.strategy.bridge, 'hf_experts_fused', None)
+        _peft_config['moe_lora_fused'] = bool(hf_experts_fused()) if hf_experts_fused else False
         return _peft_config
 
     def _tower_prefixes(self):
@@ -2893,8 +3273,12 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             from megatron.core.extensions.transformer_engine import (TEGroupedLinear, TELayerNormColumnParallelLinear,
                                                                      TELinear)
 
+            from twinkle.model.tasks import ALL_HEAD_MODULE_NAMES
+
             def _cond(name: str, module: torch.nn.Module) -> bool:
-                if name == 'output_layer' or 'lora' in name:
+                # A readout head is trained in full through modules_to_save; LoRA-wrapping it leaves the
+                # random base head unsaved. Exclude the whole head subtree, as the transformers path does.
+                if any(seg in ALL_HEAD_MODULE_NAMES for seg in name.split('.')) or 'lora' in name:
                     return False
                 if isinstance(module, (TELinear, TELayerNormColumnParallelLinear, TEGroupedLinear, torch.nn.Linear)):
                     return True
@@ -2948,10 +3332,19 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
             raise ValueError("modules_to_save 'all-norm' is not supported on the megatron backend: mcore fuses the "
                              'normalization into its linear layers, so there is no standalone norm module to save. '
                              'List the concrete module names to save instead.')
-        if 'all-embedding' not in modules_to_save:
-            return list(modules_to_save)
-        explicit = [m for m in modules_to_save if m != 'all-embedding']
-        found = _find_embedding(model)
-        if not found:
-            logger.warning("modules_to_save 'all-embedding' matched no mcore embedding module; ignored.")
-        return list(dict.fromkeys(explicit + found))
+        names = list(modules_to_save)
+        if 'all-embedding' in names:
+            names = [m for m in names if m != 'all-embedding']
+            found = _find_embedding(model)
+            if not found:
+                logger.warning("modules_to_save 'all-embedding' matched no mcore embedding module; ignored.")
+            names += found
+        from twinkle.model.tasks import HEAD_MODULE_NAMES, NATIVE_HEAD_MODULE_NAMES
+        if any(n in NATIVE_HEAD_MODULE_NAMES for n in names):
+            # mcore calls the readout head 'output_layer'; the caller asks for the HF name, which
+            # matches no module here and would leave the head frozen and absent from the adapter.
+            leaves = {name.rsplit('.', 1)[-1] for name, _ in model.named_modules()}
+            # An attached readout head rides its own save slot; translating would wrap the LM head.
+            if 'output_layer' in leaves and not leaves & set(HEAD_MODULE_NAMES):
+                names = ['output_layer' if n in NATIVE_HEAD_MODULE_NAMES and n not in leaves else n for n in names]
+        return list(dict.fromkeys(names))

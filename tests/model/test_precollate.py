@@ -303,3 +303,76 @@ def test_precollated_megatron_defers_cp_padding_to_actor():
     assert actual['packed_seq_params'].cu_seqlens_q.tolist() == [0, 4, 12]
     assert actual['input_ids'].shape[-1] == 6
     torch.testing.assert_close(actual['labels'][0].cpu(), torch.tensor([1, -100, 4, 5, -100, -100]))
+
+
+@pytest.mark.parametrize('padding_free,attn_impl,packed,expect_raise', [
+    (True, 'sdpa', True, True),            # A3: packed GDN+SDPA cannot isolate sequences -> raise
+    (False, 'sdpa', False, False),         # A4: non-packed GDN+SDPA is legal (fix3b gates on packing)
+    (True, 'flash_attention_2', True, False),  # A5: packed GDN+FA2 is supported -> no raise
+])
+def test_gdn_varlen_guard_gates_on_padding_free(padding_free, attn_impl, packed, expect_raise):
+    processor = InputProcessor(padding_free=padding_free, framework='transformers')
+    pos = [0, 1, 0, 1] if packed else [0, 1, 2, 3]
+    row = {'input_ids': [1, 2, 3, 4], 'labels': [1, 2, 3, 4], 'position_ids': torch.tensor([pos])}
+    kwargs = {'hf_config': SimpleNamespace(_attn_implementation=attn_impl),
+              'gdn_padding_free_enabled': True, 'enable_sp': False}
+    if expect_raise:
+        with pytest.raises(RuntimeError, match='FlashAttention'):
+            processor.prepare_padding_free_varlen_args([row], **kwargs)
+    else:
+        out = processor.prepare_padding_free_varlen_args([row], **kwargs)
+        assert isinstance(out, list) and len(out) == 1
+        if attn_impl == 'sdpa':
+            assert 'cu_seq_lens_q' not in out[0]
+
+
+def test_gdn_guard_reverse_ungated_raises_on_nonpacked(monkeypatch):
+    # Reverse control for fix3b: revert the guard's padding_free gating (the HEAD pre-fix form) and
+    # prove the legal non-packed A4 scenario turns red. Fails EXIT=2-style if the control is not installed.
+    import inspect
+    import textwrap
+
+    from twinkle.processor.base import transformers_accepts_fa_varlen_kwargs
+    from twinkle.utils.transformers_utils import is_flash_attention_implementation
+
+    src = inspect.getsource(InputProcessor.prepare_padding_free_varlen_args)
+    buggy_src = src.replace('if is_gdn and not supported and padding_free:', 'if is_gdn and not supported:')
+    assert buggy_src != src, 'reverse control not installed: fix3b gating absent from source'
+    ns = {'torch': torch, 'is_flash_attention_implementation': is_flash_attention_implementation,
+          'transformers_accepts_fa_varlen_kwargs': transformers_accepts_fa_varlen_kwargs}
+    exec('from __future__ import annotations\n' + textwrap.dedent(buggy_src), ns)
+    buggy = ns['prepare_padding_free_varlen_args']
+    monkeypatch.setattr(InputProcessor, 'prepare_padding_free_varlen_args', buggy)
+    assert InputProcessor.prepare_padding_free_varlen_args is buggy, 'reverse control not active'
+
+    processor = InputProcessor(padding_free=False, framework='transformers')
+    row = {'input_ids': [1, 2, 3, 4], 'labels': [1, 2, 3, 4], 'position_ids': torch.tensor([[0, 1, 2, 3]])}
+    kwargs = {'hf_config': SimpleNamespace(_attn_implementation='sdpa'),
+              'gdn_padding_free_enabled': True, 'enable_sp': False}
+    with pytest.raises(RuntimeError, match='FlashAttention'):
+        processor.prepare_padding_free_varlen_args([row], **kwargs)
+
+
+def test_rollout_features_keep_family_payload():
+    # The model view is FEATURE_KEYS plus the family payload the template staged (decision_meta,
+    # target_probs). A text-only whitelist would drop that payload before collate reads it.
+    from twinkle.model.base import TrainableModel
+    row = {
+        'response_token_ids': [1, 2],
+        'input_ids': [1, 2, 3],
+        'attention_mask': [1, 1, 1],
+        'decision_meta': {'route': 'expert'},
+        'target_probs': [0.5, 0.5],
+        'messages': [],
+        '_private': 1,
+    }
+    features, kwargs = TrainableModel._rollout_features([row], {}, lift=False)
+    assert kwargs == {}
+    kept = features[0]
+    assert kept['decision_meta'] == {'route': 'expert'}
+    assert kept['target_probs'] == [0.5, 0.5]
+    assert kept['input_ids'] == [1, 2, 3]
+    # Trajectory metadata and private keys stay out of the model view.
+    assert 'response_token_ids' not in kept
+    assert 'messages' not in kept
+    assert '_private' not in kept

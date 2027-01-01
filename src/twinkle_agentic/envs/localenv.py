@@ -118,6 +118,16 @@ class LocalEnv(Env):
         finally:
             shutil.rmtree(holder, ignore_errors=True)
 
+    def _resolve_script_path(self, state: _LocalSession, code_path: str) -> str:
+        workspace = os.path.realpath(state.workspace or '.')
+        resolved = os.path.realpath(code_path)
+        if resolved == workspace or resolved.startswith(workspace + os.sep):
+            raise ValueError(f'check code_path {code_path!r} resolves inside the episode workspace '
+                             f'({resolved}); the model could edit its own grader there')
+        if not os.path.isfile(resolved):
+            raise FileNotFoundError(f'check code_path {code_path!r} does not exist on the env filesystem ({resolved})')
+        return resolved
+
     def _step(self, state: _LocalSession, tool_name: str, arguments: Dict[str, Any]) -> StepResult:
         try:
             if tool_name == 'run_command':

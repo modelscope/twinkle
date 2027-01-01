@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import os
 import re
+import threading
 import torch
 import uuid
 from typing import Optional
@@ -13,6 +14,10 @@ from twinkle.utils.framework import Torch
 from twinkle.utils.zmq_utils import configure_zmq_socket, get_timeout_s_from_env
 
 logger = get_logger()
+
+#: While waiting for a socket reply, re-check the in-process worker task at this interval (ms) so a
+#: failed worker (e.g. OOM in ``_load_weights``) aborts the sync instead of waiting for the timeout.
+_WORKER_POLL_INTERVAL_MS = 100
 
 
 class VLLMWeightSender:
@@ -184,12 +189,38 @@ class VLLMWeightSender:
 
         loop = asyncio.get_running_loop()
 
+        # A worker failure on the same loop (e.g. OOM in ``_load_weights``) is reported through the
+        # collective_rpc task, not the socket: surface it while waiting on the reply instead of
+        # blocking until the IPC timeout hides the cause.
+        worker_failed = threading.Event()
+        worker_errors: list[BaseException] = []
+
+        def _on_worker_done(task: asyncio.Future) -> None:
+            if task.cancelled():
+                worker_errors.append(RuntimeError('vLLM worker cancelled the weight sync'))
+            else:
+                error = task.exception()
+                if error is not None:
+                    worker_errors.append(error)
+            if worker_errors:
+                worker_failed.set()
+
         # Run blocking socket ops in the default executor: with TP > 1, collective_rpc is an async
         # task on the same loop and a blocking recv() would deadlock it.
         def _zmq_send_recv(payload, where: str):
             try:
                 send_auth_pyobj(socket, payload, auth_key)
-                return socket.recv()
+                deadline = time.monotonic() + zmq_timeout_s
+                while True:
+                    if socket.poll(timeout=_WORKER_POLL_INTERVAL_MS):
+                        return socket.recv()
+                    if worker_failed.is_set():
+                        error = worker_errors[0]
+                        if hasattr(error, 'add_note'):
+                            error.add_note(f'vLLM worker failed during weight sync ({where}).')
+                        raise error
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f'IPC timeout ({zmq_timeout_s}s) during {where} on {zmq_handle}')
             except zmq.error.Again as e:
                 raise RuntimeError(f'IPC timeout ({zmq_timeout_s}s) during {where} on {zmq_handle}') from e
 
@@ -210,6 +241,7 @@ class VLLMWeightSender:
                             'auth_key': auth_key,
                         },
                     ))
+                worker_task.add_done_callback(_on_worker_done)
 
             # Send IPC/SHM handle, wait for worker ready (non-blocking)
             handle_payload = ipc_handle if use_device_ipc else {'name': shm_name, 'size': bucket_size}

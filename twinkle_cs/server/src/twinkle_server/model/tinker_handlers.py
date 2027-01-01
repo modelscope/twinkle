@@ -86,7 +86,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             )
 
         datum_list = body.forward_input.data
-        input_tokens = sum(len(d.model_input.to_ints()) for d in datum_list)
+        lengths = [len(d.model_input.to_ints()) for d in datum_list]
+        input_tokens = sum(lengths)
         batch_size = len(datum_list)
         return await submit_training_task(
             self,
@@ -96,6 +97,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             stream='tinker::forward',
             token=token,
             input_tokens=input_tokens,
+            max_seq_tokens=max(lengths, default=0),
             batch_size=batch_size,
             data_world_size=self.data_world_size,
             task_type='forward',
@@ -140,7 +142,8 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             )
 
         datum_list = body.forward_backward_input.data
-        input_tokens = sum(len(d.model_input.to_ints()) for d in datum_list)
+        lengths = [len(d.model_input.to_ints()) for d in datum_list]
+        input_tokens = sum(lengths)
         batch_size = len(datum_list)
         loss_fn = body.forward_backward_input.loss_fn
         is_dpo = validate_tinker_loss(loss_fn, datum_list, data_world_size=self.data_world_size)
@@ -152,6 +155,7 @@ def _register_model_tinker_routes(app: FastAPI, self_fn: Callable[[], ModelManag
             stream='tinker::forward_backward',
             token=token,
             input_tokens=input_tokens,
+            max_seq_tokens=max(lengths, default=0),
             batch_size=batch_size,
             data_world_size=self.data_world_size,
             batch_size_multiple=2 if is_dpo else None,

@@ -20,13 +20,14 @@ from twinkle.data_format import InputFeature, Trajectory
 from twinkle.hub import HubOperation
 from twinkle.loss import Loss
 from twinkle.metric import Metric
+from twinkle.module.scheduler import restore_opt_param_scheduler
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger, seed_from_env
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
-from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state
-from ..base import ModelLoaderProtocol
+from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
+from ..base import ModelLoaderProtocol, accept_head_modules_to_save, split_head_adapter_key
 from ..multi_lora import MultiLora, MultiLoraTaskHeadSlots
-from ..tasks import get_task_spec_obj
+from ..tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj
 from .megatron import MegatronModel, MegatronOptimizerGroup
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
@@ -142,6 +143,9 @@ class MultiLoraMegatronModel(MegatronModel):
         self.use_distributed_optimizer = False
         kwargs.pop('use_distributed_optimizer', None)
         self.variable_seq_lengths = kwargs.get('variable_seq_lengths', True)
+        # Mirrors MegatronModel.__init__: forward_backward reads _fused_log_probs to decide the fused
+        # logp path; this parallel __init__ must initialise it too (popped so it never reaches strategy).
+        self._fused_log_probs = bool(kwargs.pop('fused_log_probs', False))
         self.optimizer_group = {}
         # Popped here so neither key reaches MegatronStrategy / ModelConfig; mirrors the parent.
         self._router_replay_enabled = bool(kwargs.pop('enable_router_replay', False))
@@ -498,7 +502,7 @@ class MultiLoraMegatronModel(MegatronModel):
                         if isinstance(v, torch.Tensor):
                             group_state[k] = v.to(device)
             if optimizer_config.lr_scheduler is not None and 'opt_param_scheduler' in state_dict:
-                optimizer_config.lr_scheduler.load_state_dict(state_dict['opt_param_scheduler'])
+                restore_opt_param_scheduler(optimizer_config.lr_scheduler, state_dict['opt_param_scheduler'])
         # RNG is intentionally not restored (shared across tenants); the skip must never be silent:
         # warn on every dropped rng_state, even when the caller asked for restoration.
         if 'rng_state' in state_dict:
@@ -551,25 +555,42 @@ class MultiLoraMegatronModel(MegatronModel):
             name = f'checkpoint-step-{optimizer_config.cur_step}'
         if output_dir is None:
             output_dir = 'output'
-        checkpoint_dir = os.path.join(output_dir, name)
+        # The lease carries the config writes and seals the save on every rank.
+        lease = self._open_checkpoint(output_dir, name)
+        checkpoint_dir = lease.path
 
-        with self.multi_adapter.save_context(adapter_name) as real_adapter_name:
+        with lease, self.multi_adapter.save_context(adapter_name) as real_adapter_name:
             save_format = kwargs.pop('save_format', 'hf')  # 'hf' or 'megatron'
+            # Capture the slot head while the tenant owns it: in hf format the head rides the adapter's
+            # modules_to_save keys (SeqClsHead under the native name, decision/custom under scoring_head;
+            # unified local == remote). Head-less tasks and the megatron dist-checkpoint format keep the sidecar.
+            head_state = self._task_head_state(adapter_name)
+            head_adapter_keys, head_module_names = self._task_head_adapter_keys(adapter_name, head_state)
             # Use partial to bind adapter_name to save_lora_converter
             lora_converter = partial(self.multi_adapter.save_lora_converter, adapter_name=real_adapter_name)
             # Mask non-target LoraParallelLinear modules so the bridge skips them,
             # avoiding Megatron-vs-HF key format mismatch in save_lora_converter.
             with self.multi_adapter.hf_lora_key_context(real_adapter_name):
                 if save_format == 'hf':
-                    self._save_hf_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
+                    lease.run(
+                        self._save_hf_format,
+                        checkpoint_dir,
+                        real_adapter_name,
+                        lease,
+                        lora_converter=lora_converter,
+                        head_adapter_keys=head_adapter_keys,
+                        head_module_names=head_module_names)
                 else:
-                    self._save_megatron_format(checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
-            self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
+                    lease.run(
+                        self._save_megatron_format, checkpoint_dir, real_adapter_name, lora_converter=lora_converter)
+            if save_format != 'hf' or not head_adapter_keys:
+                lease.run(self._save_task_head_checkpoint, checkpoint_dir, adapter_name)
 
-            self._save_tokenizer(checkpoint_dir, adapter_name=adapter_name)
+            lease.run(self._save_tokenizer, checkpoint_dir, adapter_name=adapter_name)
             if save_optimizer:
                 with self.optimizer_context(adapter_name):
-                    self._save_multi_lora_optimizer(
+                    lease.run(
+                        self._save_multi_lora_optimizer,
                         checkpoint_dir,
                         optimizer_config=optimizer_config,
                         **kwargs,
@@ -584,12 +605,15 @@ class MultiLoraMegatronModel(MegatronModel):
                 rank = dist.get_rank() if dist.is_initialized() else 0
                 if rank == 0:
                     os.makedirs(checkpoint_dir, exist_ok=True)
-                    dump_trainer_state(trainer_state, os.path.join(checkpoint_dir, 'trainer_state.json'), indent=2)
-            # Final synchronization to ensure all ranks complete save
+                    lease.run(
+                        dump_trainer_state, trainer_state, os.path.join(checkpoint_dir, 'trainer_state.json'), indent=2)
+            # Commit this rank's files, then the seal orders barrier + markers before rotation; the final
+            # barrier guards rotation. Without it a remote save stays in staging and never completes.
+            lease.commit()
             if dist.is_initialized():
                 dist.barrier()
 
-            return checkpoint_dir
+        return lease.target
 
     @remote_function(dispatch='all')
     def load(self, name: str, output_dir: Optional[str] = None, **kwargs):
@@ -604,6 +628,15 @@ class MultiLoraMegatronModel(MegatronModel):
         else:
             checkpoint_dir = os.path.join(output_dir, name)
         bridge = self.strategy.bridge
+
+        # Unified head keys ride the task-head slot, not the LoRA base: drop them at the converter
+        # boundary (the bridge would not match them against any tenant module) and restore them
+        # into the bound slot after the bridge load. Unrecognized modules_to_save keys fail loudly.
+        def _converter(name, parameter, **converter_kwargs):
+            if split_head_adapter_key(name, ALL_HEAD_MODULE_NAMES) is not None:
+                return None
+            return self.multi_adapter.load_lora_converter(name, parameter, **converter_kwargs)
+
         with (
                 self.multi_adapter.save_context(adapter_name) as real_adapter_name,
                 self.multi_adapter.hf_lora_key_context(real_adapter_name),
@@ -611,12 +644,8 @@ class MultiLoraMegatronModel(MegatronModel):
         ):
             model = self.strategy.unwrap_model(self.model)
             bridge.load_weights(
-                model,
-                checkpoint_dir,
-                peft_format=True,
-                adapter_name=real_adapter_name,
-                converter=self.multi_adapter.load_lora_converter)
-        self._load_task_head_checkpoint(checkpoint_dir, adapter_name)
+                model, checkpoint_dir, peft_format=True, adapter_name=real_adapter_name, converter=_converter)
+        self._load_task_head(checkpoint_dir, adapter_name)
 
         optimizer_config = self.optimizer_group.get(adapter_name)
         if optimizer_config is not None and optimizer_config.optimizer is not None:
@@ -633,7 +662,9 @@ class MultiLoraMegatronModel(MegatronModel):
 
     # lazy_collect=False: the driver consumes the returned dict immediately (loop.resume
     # subscripts state['cur_step']); a lazy callable default would break it.
-    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=3600)
+    # Restore time scales with checkpoint size and storage bandwidth, so the hang guard is configurable
+    # (TWINKLE_RESUME_TIMEOUT_S); a large checkpoint over NFS legitimately outlasts a fixed hour.
+    @remote_function(dispatch='all', collect='first', sync=True, lazy_collect=False, timeout=resume_timeout_s())
     def resume_from_checkpoint(self, checkpoint_dir, *, resume_only_model=False, **kwargs):
         adapter_name = kwargs.pop('adapter_name', None)
         self._check_adapter_valid(adapter_name)
@@ -692,7 +723,9 @@ class MultiLoraMegatronModel(MegatronModel):
             raise ValueError('config_or_dir must be a LoraConfig instance')
         config_or_dir = deepcopy(config_or_dir)
         if config_or_dir.modules_to_save:
-            raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
+            # A classification/scoring head named in modules_to_save rides the tenant's task-head slot;
+            # the shared check strips it (or refuses anything else).
+            accept_head_modules_to_save(config_or_dir, kwargs.get('task') or self._default_head_task)
         self.multi_adapter.validate_tenant_target_modules(config_or_dir.target_modules,
                                                           getattr(config_or_dir, 'target_parameters', None))
         # Limit the max peft version in pyproject.toml, in case any newer version opens some untested module grad.

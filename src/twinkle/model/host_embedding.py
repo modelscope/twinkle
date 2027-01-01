@@ -31,13 +31,20 @@ class HostEmbedding(nn.Module):
         if buffer is None or buffer.shape[0] < n:
             if event is not None:
                 event.synchronize()  # an in-flight copy may still be reading the old buffer
-            buffer = torch.empty(n, table.shape[-1], dtype=table.dtype, pin_memory=torch.cuda.is_available())
+            # Later training steps also write into buffers allocated during inference.
+            with torch.inference_mode(False):
+                buffer = torch.empty(n, table.shape[-1], dtype=table.dtype, pin_memory=torch.cuda.is_available())
             event = torch.cuda.Event() if use_event and buffer.is_pinned() else None
             object.__setattr__(self, '_staging', (buffer, event))
         return buffer[:n], event
 
     def forward(self, input_ids):
         table = self._embedding.weight
+        # A table that was moved off the host (or CPU ids) needs no staging: look it up directly.
+        if table.device.type != 'cpu':
+            return self._embedding(input_ids.to(table.device)).to(input_ids.device)
+        if input_ids.device.type == 'cpu':
+            return self._embedding(input_ids)
         ids = input_ids.detach().to('cpu', copy=False)
         # `torch.cuda.Event` only orders streams on CUDA devices.
         buffer, event = self._staging_buffer(ids.numel(), use_event=input_ids.device.type == 'cuda')

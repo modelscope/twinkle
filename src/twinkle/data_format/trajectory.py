@@ -28,6 +28,9 @@ class Trajectory(InputFeature, total=False):
     # Identity: episode_id unique per episode; group_key groups one prompt's generations.
     episode_id: str
     group_key: Any
+    # sample_index names one generation within a group; group_attempt counts its regenerations.
+    sample_index: int
+    group_attempt: int
     policy_version: int
     role: str
     # Response frame: response_positions address shifted labels; labels[positions] == token ids.
@@ -56,6 +59,13 @@ class Trajectory(InputFeature, total=False):
     truncated: bool
     stop_reason: Any
     turns: int
+    # Which closed segment of a multi-turn episode this row is; rollout writes and reads it back.
+    segment_index: int
+    # Harness episode facts: the agent program's exit code, its compaction-segment count, and the
+    # episode_end hook result. Row-level metadata, never model tensor inputs.
+    agent_exit_code: Optional[int]
+    segments: int
+    episode_end: Any
 
 
 # The conversational half of a trajectory: what another model re-encodes with its own template.

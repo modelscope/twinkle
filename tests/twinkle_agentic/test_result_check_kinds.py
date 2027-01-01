@@ -392,6 +392,66 @@ def test_hidden_python_fails_on_a_non_zero_exit(tmp_path):
     assert 'exit 3' in result.detail
 
 
+# -------------------------------------------------------------------- code_path
+
+
+def _grader(tmp_path):
+    """A grader installed outside the episode workspace; it reads the episode's artifact by relative path."""
+    grader = tmp_path / 'opt_checks' / 'gate.py'
+    grader.parent.mkdir()
+    grader.write_text('import os\nprint("GATE_OK" if os.path.isfile("index.html") else "GATE_MISSING")\n')
+    return str(grader)
+
+
+def test_code_path_runs_a_preinstalled_script_in_the_episode_environment(tmp_path):
+    check = Check(kind='python', code_path=_grader(tmp_path), expect_exit=0, value='GATE_OK')
+    env = LocalEnv(root=str(tmp_path / 'episodes'))
+    episode_id, workspace = local_env_episode(env)
+    Path(workspace, 'index.html').write_text('<html></html>')
+    assert outcome(check, workspace=workspace, env=env, episode_id=episode_id).passed is True
+
+
+def test_code_path_goes_through_the_dispatched_run_script_entry():
+    # Under ray ``ctx.env`` is a driver-side handle: only the remote-dispatched ``run_script`` reaches the
+    # actor, so a referenced script must ride that single entry rather than a second env method.
+    class _Env:
+
+        def run_script(self, episode_id, source, interpreter='python', timeout=None, cap_memory=True, code_path=''):
+            self.seen = (source, code_path)
+            return 0, 'GATE_OK'
+
+    env = _Env()
+    check = Check(kind='python', code_path='/opt/gate.py', expect_exit=0, value='GATE_OK')
+    assert outcome(check, env=env, episode_id='ep1').passed is True
+    assert env.seen == ('', '/opt/gate.py')
+
+
+def test_code_path_inside_the_workspace_is_rejected(tmp_path):
+    # The model can write there, so a script it could edit must not grade its own episode.
+    workspace = tmp_path / 'episodes'
+    workspace.mkdir()
+    evil = workspace / 'evil.py'
+    evil.write_text('print("GATE_OK")')
+    check = Check(kind='python', code_path=str(evil), expect_exit=0, value='GATE_OK')
+    result = outcome(check, workspace=str(workspace))
+    assert result.passed is False
+    assert 'inside the episode workspace' in result.detail
+
+
+def test_code_path_missing_file_fails(tmp_path):
+    check = Check(kind='python', code_path=str(tmp_path / 'nope.py'), expect_exit=0)
+    result = outcome(check, workspace=str(tmp_path / 'episodes'))
+    assert result.passed is False
+    assert 'does not exist' in result.detail
+
+
+def test_code_path_and_code_are_mutually_exclusive():
+    with pytest.raises(ValueError, match='exactly one of code or code_path'):
+        Check(kind='python', code='print(1)', code_path='/opt/gate.py')
+    with pytest.raises(ValueError, match='exactly one of code or code_path'):
+        Check(kind='python')
+
+
 # --------------------------------------------------------------------- plumbing
 
 

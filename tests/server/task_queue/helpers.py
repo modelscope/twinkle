@@ -35,7 +35,7 @@ class _DummyState:
 
 class _AllowingRateLimiter:
 
-    async def check_and_record(self, token, input_tokens):
+    async def check_and_record(self, token, input_tokens, *, apply_tps=True):
         return True, None
 
 

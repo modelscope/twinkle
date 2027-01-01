@@ -230,6 +230,7 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
         _not_encoded=lambda inputs: False,
         _rollout_features=MegatronModel._rollout_features,
         _router_replay_enabled=False,
+        _fused_log_probs=False,
         _maybe_apply_router_replay=lambda: None,
         _mtp=SimpleNamespace(note_num_microbatches=lambda count: None),
         _mtp_training_enabled=lambda **kwargs: False,
@@ -241,7 +242,7 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
             sequence_parallel=False,
             unwrap_model=lambda model: model,
             transactional_grad_schedule=lambda *args, **kwargs: nullcontext(),
-            reduce_loss=lambda loss, count, logits, logps: (
+            reduce_loss=lambda loss, count, logits, logps, compensate_cp=True: (
                 loss, count, {
                     "loss": loss.detach(),
                     "logps": logps.detach() if logps is not None else None,
@@ -268,3 +269,153 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
         torch.testing.assert_close(internal.weight.grad, baseline.weight.grad)
         expected_reported = sum(losses) if task == 'causal_lm_sum' else expected
         assert result["loss"] == pytest.approx(expected_reported.item())
+
+
+def test_tensor_dict_merges_vocab_parallel_rows():
+    from twinkle.infra.collectors import tensor_dict
+    from twinkle.utils.vocab_parallel import VocabParallelRow
+
+    rows0 = [torch.ones(2, 4), torch.ones(1, 4)]
+    rows1 = [torch.zeros(2, 4), torch.zeros(1, 4)]
+    outputs = [
+        {
+            'logits': rows0,
+            'field_frames': {'logits': 'response'},
+            '_vocab_parallel_logits': {'field': 'logits', 'tp_rank': 0, 'tp_size': 2, 'dp_rank': 0},
+        },
+        {
+            'logits': rows1,
+            'field_frames': {'logits': 'response'},
+            '_vocab_parallel_logits': {'field': 'logits', 'tp_rank': 1, 'tp_size': 2, 'dp_rank': 0},
+        },
+    ]
+    mesh = SimpleNamespace(
+        world_size=2,
+        get_collect_ranks=lambda: [0],
+        get_data_rank_from_global_rank=lambda rank: 0,
+    )
+    result = tensor_dict(outputs, mesh)
+    assert '_vocab_parallel_logits' not in result
+    assert len(result['logits']) == 2
+    assert all(isinstance(row, VocabParallelRow) and row.tp_size == 2 for row in result['logits'])
+    assert torch.equal(result['logits'][0].local(0), rows0[0])
+    assert torch.equal(result['logits'][0].local(1), rows1[0])
+    assert torch.equal(result['logits'][1].local(1), rows1[1])
+
+
+def test_megatron_gkd_vocab_parallel_training_skips_full_vocab_gather(monkeypatch):
+    from twinkle import Platform
+    from twinkle.loss import GKDLoss
+    from twinkle.model.megatron import megatron as megatron_module
+    from twinkle.model.megatron.megatron import MegatronModel
+    from twinkle.model.optimizer_group import BaseOptimizerGroup, TrainStatus
+    from twinkle.processor import InputProcessor
+
+    seen = []
+
+    class SpyGKD(GKDLoss):
+        require_logps = False
+
+        def __call__(self, inputs, outputs, **kwargs):
+            seen.append((tuple(outputs['logits'].shape), kwargs.get('_vocab_parallel_logits')))
+            return {'loss': outputs['logits'].sum() * 0.0, 'num_tokens': torch.tensor(1)}
+
+    class Processor(InputProcessor):
+
+        def __call__(self, rows, *, micro_batch_size, **kwargs):
+            return [{
+                'input_ids': torch.tensor([row['input_ids'] for row in rows[start:start + micro_batch_size]]),
+                'labels': torch.tensor([row['labels'] for row in rows[start:start + micro_batch_size]]),
+            } for start in range(0, len(rows), micro_batch_size)]
+
+        def postprocess_tensor_cp(self, value, **kwargs):
+            return value
+
+        def unpack_inputs(self, inputs, **kwargs):
+            return inputs
+
+        def unpack_packed_sequences(self, inputs, outputs=None, task='causal_lm'):
+            return inputs, outputs
+
+    class Chunk(torch.nn.Module):
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.tensor(0.12, dtype=torch.float64))
+            self.config, self.vp_stage = SimpleNamespace(), None
+
+        def forward(self, input_ids):
+            scores = input_ids * self.weight
+            return torch.stack([scores, -scores, scores * 0.5, -scores * 0.5], dim=-1)
+
+    def schedule(*, forward_step_func, data_iterator, model, num_microbatches, **kwargs):
+        reports = []
+        for _ in range(num_microbatches):
+            output, calculate = forward_step_func(data_iterator, model[0])
+            loss, count, report = calculate(output)
+            reports.append(report)
+            if not kwargs['forward_only']:
+                loss.backward()
+        return reports
+
+    core = ModuleType('megatron.core')
+    core.parallel_state = SimpleNamespace(
+        is_pipeline_last_stage=lambda *args: True,
+        get_pipeline_model_parallel_world_size=lambda: 1,
+        get_tensor_model_parallel_world_size=lambda: 2,
+        get_tensor_model_parallel_rank=lambda: 0,
+        get_tensor_model_parallel_group=lambda: None,
+        get_data_parallel_group=lambda with_context_parallel=False: SimpleNamespace(size=lambda: 1),
+    )
+    pipeline = ModuleType('megatron.core.pipeline_parallel')
+    pipeline.get_forward_backward_func = lambda: schedule
+    monkeypatch.setitem(sys.modules, 'megatron', ModuleType('megatron'))
+    monkeypatch.setitem(sys.modules, 'megatron.core', core)
+    monkeypatch.setitem(sys.modules, 'megatron.core.pipeline_parallel', pipeline)
+    monkeypatch.setattr(Platform, 'get_local_device', lambda: torch.device('cpu'))
+    monkeypatch.setattr(megatron_module, '_gather_vocab_parallel', lambda tensor: (_ for _ in ()).throw(
+        AssertionError('vocab-parallel GKD training must not gather full logits')))
+
+    group = BaseOptimizerGroup(
+        loss_instance=SpyGKD(beta=0.5), processor=Processor(), train_status=TrainStatus(), eval_status=TrainStatus())
+    runtime = SimpleNamespace(
+        _lazy_wrap_model=lambda: None,
+        _lazy_finish_param_config=lambda: None,
+        _get_default_group=lambda: 'default',
+        _not_encoded=lambda inputs: False,
+        _rollout_features=MegatronModel._rollout_features,
+        _router_replay_enabled=False,
+        _fused_log_probs=False,
+        _maybe_apply_router_replay=lambda: None,
+        _mtp=SimpleNamespace(note_num_microbatches=lambda count: None),
+        _mtp_training_enabled=lambda **kwargs: False,
+        optimizer_group={'default': group},
+        model=[Chunk()],
+        device_mesh=SimpleNamespace(cp_world_size=1, tp_world_size=2, vpp_size=1),
+        variable_seq_lengths=False,
+        strategy=SimpleNamespace(
+            sequence_parallel=False,
+            unwrap_model=lambda model: model,
+            transactional_grad_schedule=lambda *args, **kwargs: nullcontext(),
+            reduce_loss=lambda loss, count, logits, logps, compensate_cp=True: (loss, count, {
+                'loss': loss.detach(),
+                'logits': logits.detach() if logits is not None else None,
+                'logps': logps.detach() if logps is not None else None,
+                'num_tokens': count,
+            }),
+        ),
+    )
+    runtime._before_backward_schedule = MethodType(MegatronModel._before_backward_schedule, runtime)
+    runtime._distributed_training_scope = MethodType(MegatronModel._distributed_training_scope, runtime)
+    result = inspect.unwrap(MegatronModel.forward_backward)(
+        runtime,
+        inputs=[{
+            'input_ids': [1, 2, 3],
+            'labels': [0, 1, 2]
+        }],
+        micro_batch_size=1,
+        task='causal_lm',
+        forward_only=False,
+        compute_loss=True)
+    assert seen == [((1, 3, 4), True)]
+    assert 'loss' in result
