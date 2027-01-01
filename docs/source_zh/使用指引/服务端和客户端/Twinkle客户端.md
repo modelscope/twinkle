@@ -58,6 +58,12 @@ model = client.model(f'ms://{base_model}')
 
 使用 `client.model(...)` 绑定当前客户端的会话与认证。数据处理和训练循环可以沿用该模型服务支持的操作；迁移前核对 loss、优化器、调度器和恢复能力。
 
+### 多模态批次
+
+客户端和服务端都支持时，远程 DataLoader 和模型请求会把 `pixel_values` 等已声明的多模态张量编码成 Base64，随数据类型和形状一起传输。远程 DataLoader 返回的这些字段是 CPU 张量（未安装 PyTorch 时为 NumPy 数组，通过 ml-dtypes 保留 bfloat16，每个元素仍占两个字节）。可以直接将批次传给模型，只有下游需要列表时才调用 `.tolist()`。
+
+与旧版本通信时仍使用 JSON 列表。文本、媒体路径和已有列表输入保持不变。单个二进制张量最多 8 维，Base64 编码前不超过 256 MiB。
+
 ## SFT 训练示例
 
 本例需要启用 Qwen3.5-4B、LoRA、`CrossEntropyLoss` 和 `Adam` 的模型服务。

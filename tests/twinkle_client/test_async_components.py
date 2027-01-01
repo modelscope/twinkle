@@ -29,14 +29,14 @@ def _completed(result):
     return {'request_id': 'req-test', 'status': 'completed', 'result': result}
 
 
-def _recorder(calls, result_factory):
+def _recorder(calls, result_factory, **capabilities):
     """A Session.post stand-in that records the URL and decoded JSON body."""
 
     def post(url, headers=None, data=None, timeout=None, **kwargs):
         body = json.loads(data) if data else kwargs.get('json') or {}
         calls.append((url, body))
         if '/model/' in url and url.endswith('/create'):
-            return _Response({'training_handles': True})
+            return _Response({'training_handles': True, **capabilities})
         if url.endswith('/add_adapter_to_model'):
             return _Response(_completed({'training_id': 'training-test', 'adapter_name': body['adapter_name']}))
         return _Response(result_factory(url))
@@ -80,6 +80,43 @@ def test_model_forward_backward_sends_multiple_data_refs(monkeypatch) -> None:
     assert body['input_field'] == 'train_input'
     assert body['kwarg_fields'] == {'advantages': 'advantage'}
     assert body['adapter_name'] == 'adapter'
+
+
+@pytest.mark.parametrize('capabilities', [{}, {'tensor_wire_v1': True}])
+def test_model_negotiates_packed_tensor_inputs(monkeypatch, capabilities):
+    import torch
+
+    from twinkle.protocol.types.model import ForwardRequest
+    from twinkle_client.http import ClientContext, ClientTransport
+    from twinkle_client.model.multi_lora_transformers import MultiLoraTransformersModel
+    from twinkle_server.lifecycle.submit import to_backend_inputs
+
+    calls = []
+    transport = ClientTransport(ClientContext(base_url='http://server', api_key='test-key'))
+    post = _recorder(calls, lambda url: _completed({'result': {}}), **capabilities)
+    monkeypatch.setattr(transport._session, 'post', post)
+    model = MultiLoraTransformersModel('base', transport=transport)
+    model.add_adapter_to_model('adapter', None)
+    pixels = torch.tensor([[1., -2.]], dtype=torch.bfloat16)
+    source = {
+        'input_ids': [1], 'position_ids': torch.tensor([0]), 'pixel_values': pixels, 'image_grid_thw': [[1, 1, 2]]
+    }
+    model.forward([[source]])
+
+    _, body = calls[-1]
+    [[wire]] = body['inputs']
+    assert wire['position_ids'] == [0]
+    assert wire['image_grid_thw'] == [[1, 1, 2]]
+    if capabilities:
+        assert wire['pixel_values'] == {
+            'format': 'twinkle.tensor.v1', 'dtype': 'bfloat16', 'shape': [1, 2], 'data': 'gD8AwA=='
+        }
+    else:
+        assert wire['pixel_values'] == [[1., -2.]]
+    [[row]] = to_backend_inputs(ForwardRequest.model_validate(body).inputs)
+    torch.testing.assert_close(row['pixel_values'], pixels if capabilities else pixels.float(), rtol=0, atol=0)
+    torch.testing.assert_close(row['image_grid_thw'], torch.tensor([[1, 1, 2]]))
+    assert source['pixel_values'] is pixels
 
 
 def test_model_inline_forward_methods_keep_the_original_endpoints(monkeypatch) -> None:

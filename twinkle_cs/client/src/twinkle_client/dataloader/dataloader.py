@@ -1,10 +1,13 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, Type, Union
+from typing import TYPE_CHECKING, Callable
 
+from twinkle.protocol.types.data import decode_tensor_batch
+from twinkle.protocol.types.processor import DATALOADER_TENSORS_V1, H_DATALOADER_TENSORS
 from twinkle_client.common.remote_component import RemoteComponent
 from twinkle_client.http import ClientTransport
+from twinkle_client.http.client import DEFAULT_TIMEOUT
 
 if TYPE_CHECKING:
     from twinkle.processor import InputProcessor
@@ -38,7 +41,8 @@ class DataLoader(RemoteComponent):
         return self
 
     def __next__(self):
-        return self._call('__next__')
+        response = self._call_response('__next__', DEFAULT_TIMEOUT, {H_DATALOADER_TENSORS: DATALOADER_TENSORS_V1})
+        return decode_tensor_batch(response.result, response.tensor_fields)
 
     def skip_consumed_samples(self, consumed_train_samples: int):
         return self._call('skip_consumed_samples', consumed_train_samples=consumed_train_samples)

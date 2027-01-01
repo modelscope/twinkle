@@ -37,6 +37,11 @@ class RemoteComponent:
         self.processor_id = ProcessorCreateResponse(**response.json()).processor_id
 
     def _call(self, function: str, http_timeout: Any = DEFAULT_TIMEOUT, /, **kwargs: Any) -> Any:
+        return self._call_response(function, http_timeout, None, **kwargs).result
+
+    def _call_response(self, function: str, http_timeout: Any, headers: dict[str, str] | None, /,
+                       **kwargs: Any) -> ProcessorCallResponse:
         body = build_request(ProcessorCallRequest, processor_id=self.processor_id, function=function, **kwargs)
-        response = self._transport.post_model(self._transport.url('processor/twinkle/call'), body, timeout=http_timeout)
-        return ProcessorCallResponse(**response.json()).result
+        response = self._transport.post_model(
+            self._transport.url('processor/twinkle/call'), body, headers=headers, timeout=http_timeout)
+        return ProcessorCallResponse(**response.json())

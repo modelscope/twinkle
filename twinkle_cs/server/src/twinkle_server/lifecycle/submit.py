@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from twinkle.data_format import InputFeature, Trajectory, is_encoded
 from twinkle.protocol.json_utils import json_safe
+from twinkle.protocol.tensor_wire import decode_tensor, is_tensor_payload
 from twinkle.protocol.types.base import FieldRole, fields_with_role
 from twinkle.protocol.types.data import VLM_TENSOR_FIELDS, export_batch
 from twinkle.protocol.types.lifecycle import TaskEnvelope
@@ -65,7 +66,9 @@ def _as_backend_entry(entry: dict[str, Any]) -> Any:
     if media:
         import torch
         for key in media:
-            if result[key] is not None and not isinstance(result[key], torch.Tensor):
+            if key in VLM_TENSOR_FIELDS and is_tensor_payload(result[key]):
+                result[key] = decode_tensor(result[key])
+            elif result[key] is not None and not isinstance(result[key], torch.Tensor):
                 result[key] = torch.as_tensor(result[key])
     return result
 

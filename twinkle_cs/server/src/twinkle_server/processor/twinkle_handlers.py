@@ -19,6 +19,8 @@ from twinkle_server.telemetry.tracing import traced_operation
 import twinkle.protocol.types as types
 from twinkle.protocol.json_utils import json_safe
 from twinkle.protocol.serialize import deserialize_object
+from twinkle.protocol.types.data import encode_tensor_batch
+from twinkle.protocol.types.processor import DATALOADER_TENSORS_V1, H_DATALOADER_TENSORS
 from twinkle.utils.logger import get_logger
 
 logger = get_logger()
@@ -111,7 +113,7 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
             raise
         return types.ProcessorCreateResponse(processor_id='pid:' + processor_id)
 
-    @app.post('/twinkle/call', response_model=types.ProcessorCallResponse)
+    @app.post('/twinkle/call', response_model=types.ProcessorCallResponse, response_model_exclude_unset=True)
     async def call(
         request: Request, body: types.ProcessorCallRequest,
         self: ProcessorManagement = Depends(self_fn)) -> types.ProcessorCallResponse:
@@ -141,6 +143,12 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                 value = deserialize_object(value)
                 resolved_kwargs[key] = value
 
+        encode_batch = function_name == '__next__' and request.headers.get(
+            H_DATALOADER_TENSORS) == DATALOADER_TENSORS_V1
+        if encode_batch:
+            from twinkle.dataloader import DataLoader
+            encode_batch = isinstance(processor, DataLoader)
+
         # Run in a thread; StopIteration cannot cross coroutine boundaries (Python 3.7+ turns
         # it into RuntimeError), so capture it as a sentinel tuple.
         def _do_call():
@@ -150,23 +158,23 @@ def _register_processor_routes(app: FastAPI, self_fn: Callable[[], ProcessorMana
                 # (ObjectRef / LazyCollect) here, at the serialization boundary.
                 from twinkle.infra._ray import RayHelper
                 (result, ), _ = RayHelper.do_get_and_collect([result], {})
-                return False, json_safe(result)
+                if encode_batch:
+                    result, fields = encode_tensor_batch(result)
+                    if fields:
+                        return types.ProcessorCallResponse(result=json_safe(result), tensor_fields=fields)
+                return types.ProcessorCallResponse(result=json_safe(result))
             except StopIteration:
-                return True, None
+                return None
 
         # Span the primary processor.call op so each invocation is observable.
         with traced_operation(
                 f'processor.call.{function_name}',
                 attrs={TENANT_FINGERPRINT: getattr(request.state, 'tenant_fingerprint', None)},
         ):
-            is_exhausted, result = await asyncio.get_running_loop().run_in_executor(None, _do_call)
+            response = await asyncio.get_running_loop().run_in_executor(None, _do_call)
 
-        if function_name == '__next__':
-            if is_exhausted:
-                # HTTP 410 Gone signals iterator exhausted
-                raise HTTPException(status_code=410, detail='Iterator exhausted')
-            return types.ProcessorCallResponse(result=result)
-
+        if response is None and function_name == '__next__':
+            raise HTTPException(status_code=410, detail='Iterator exhausted')
         if function_name == '__iter__':
             return types.ProcessorCallResponse(result='ok')
-        return types.ProcessorCallResponse(result=result)
+        return response or types.ProcessorCallResponse(result=None)

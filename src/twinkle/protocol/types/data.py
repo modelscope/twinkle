@@ -4,16 +4,16 @@
 Strict on declared fields, open on the field set: unknown JSON-native keys are kept and
 re-exported. Unions MUST stay shallowest-first (nesting depth encodes tensor rank; deepest-first
 is ~40x slower on large 2-D inputs) -- ``test_wire_schema.py`` checks the ordering structurally.
-The target shape is a flat ``{dtype, shape, data}`` tensor envelope; do not paper over the
-current debt with hand-written depth checks or extra union branches.
+VLM fields also accept a versioned tensor envelope without traversing individual values.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
-from pydantic import BeforeValidator, Field, StrictBool, StrictInt, model_validator
-from typing import Annotated, Any, List, Literal, Optional, Union
+from pydantic import BeforeValidator, Field, StrictBool, StrictInt, field_validator, model_validator
+from typing import Annotated, Any, Literal, Union
 
 from twinkle.data_format.encoding import ENCODED_INPUT_KEYS
+from twinkle.protocol.tensor_wire import TensorPayload, decode_tensor, encode_tensor
 from twinkle.protocol.types.base import DataModel
 
 # Leaf types: shallowest-first, ``StrictInt`` for tensor ``tolist()`` values (lax int would
@@ -66,6 +66,43 @@ VLM_TENSOR_FIELDS: frozenset[str] = frozenset({
 })
 
 
+def encode_tensor_batch(batch: Any) -> tuple[Any, list[tuple[list[int], str]]]:
+    """Copy batch rows and mark only fields converted by this call."""
+    fields = []
+
+    def encode(item, path):
+        if isinstance(item, (list, tuple)):
+            return [encode(child, [*path, i]) for i, child in enumerate(item)]
+        if not isinstance(item, Mapping) or ('messages' in item
+                                             and all(item.get(k) is None for k in ENCODED_INPUT_KEYS)):
+            return item
+        row = dict(item)
+        for key in VLM_TENSOR_FIELDS.intersection(row):
+            payload = encode_tensor(row[key])
+            if payload is not None:
+                row[key] = payload
+                fields.append((path, key))
+        return row
+
+    return encode(batch, []), fields
+
+
+def decode_tensor_batch(batch: Any, fields: list[tuple[list[int], str]] | None) -> Any:
+    """Restore the marked fields in a freshly deserialized batch."""
+    for path, key in fields or ():
+        if key not in VLM_TENSOR_FIELDS:
+            raise ValueError(f'Unexpected tensor field: {key}')
+        row = batch
+        for i in path:
+            if not isinstance(row, list) or not 0 <= i < len(row):
+                raise ValueError('Invalid tensor batch index')
+            row = row[i]
+        if not isinstance(row, dict) or key not in row:
+            raise ValueError(f'Missing tensor field: {key}')
+        row[key] = decode_tensor(row[key])
+    return batch
+
+
 class WireMessage(DataModel):
     """One conversation turn, as sent over HTTP."""
 
@@ -114,16 +151,23 @@ class WireInputFeature(_WireConversation):
     # Some training templates use images for encoded tensors. Raw trajectories still use media references.
     images: MediaList | Numbers1to4 | None = None
 
-    # VLM tensors: float values are normal here, so no strict-int leaves.
-    pixel_values: Numbers1to4 | None = None
-    image_position_ids: Ints1to3 | None = None
-    image_grid_thw: Numbers1to4 | None = None
-    pixel_values_videos: Numbers1to4 | None = None
-    video_grid_thw: Numbers1to4 | None = None
-    input_features: Numbers1to4 | None = None
-    input_features_mask: Numbers1to4 | None = None
-    feature_attention_mask: Numbers1to4 | None = None
-    grid_thws: Numbers1to4 | None = None
+    pixel_values: TensorPayload | Numbers1to4 | None = None
+    image_position_ids: TensorPayload | Ints1to3 | None = None
+    image_grid_thw: TensorPayload | Numbers1to4 | None = None
+    pixel_values_videos: TensorPayload | Numbers1to4 | None = None
+    video_grid_thw: TensorPayload | Numbers1to4 | None = None
+    input_features: TensorPayload | Numbers1to4 | None = None
+    input_features_mask: TensorPayload | Numbers1to4 | None = None
+    feature_attention_mask: TensorPayload | Numbers1to4 | None = None
+    grid_thws: TensorPayload | Numbers1to4 | None = None
+
+    @field_validator('image_position_ids')
+    @classmethod
+    def validate_image_position_ids(cls, value):
+        if isinstance(value, TensorPayload):
+            if not value.dtype.startswith(('int', 'uint')) or not 1 <= len(value.shape) <= 3:
+                raise ValueError('image_position_ids must be a 1D to 3D integer tensor')
+        return value
 
     @model_validator(mode='after')
     def require_encoded_key(self) -> WireInputFeature:

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
 from twinkle.protocol.types import model as model_types
 from twinkle.protocol.types.component import DataRef
+from twinkle.protocol.types.data import encode_tensor_batch
 from twinkle.protocol.types.lifecycle import UploadProgress
 from twinkle.utils.logger import get_logger
 from twinkle_client._request_builder import build_request, to_wire_value
@@ -73,6 +74,7 @@ class MultiLoraTransformersModel:
         # The server-side component is created lazily on first use rather than in
         # __init__, so constructing the wrapper performs no network I/O.
         self._created = False
+        self._tensor_wire_v1 = False
         self._create_lock = threading.Lock()
         self._completed_step_calls = 0
         self._last_checkpoint = None
@@ -102,8 +104,10 @@ class MultiLoraTransformersModel:
             if self._created:
                 return
             response = self._transport.post(f'{self.server_url}/create', json_data={'training_handles': True})
-            if response.json().get('training_handles') is not True:
+            capabilities = response.json()
+            if capabilities.get('training_handles') is not True:
                 raise RuntimeError('Server does not support training handles; upgrade Twinkle server and SDK together.')
+            self._tensor_wire_v1 = capabilities.get('tensor_wire_v1') is True
             self._created = True
 
     _SEQUENCED_ENDPOINTS = frozenset({
@@ -133,6 +137,8 @@ class MultiLoraTransformersModel:
             if 'seq_id' in values:
                 raise TypeError('seq_id is managed by the client')
             values['seq_id'] = self._next_seq_id()
+        if self._tensor_wire_v1 and 'inputs' in model_cls.model_fields and 'inputs' in values:
+            values['inputs'], _ = encode_tensor_batch(values['inputs'])
         body = build_request(model_cls, **values)
         self._ensure_created()
         url = f'{self.server_url}/{endpoint}'
