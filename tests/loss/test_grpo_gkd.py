@@ -605,3 +605,30 @@ def test_gkd_releases_local_ipc_refs_on_empty_response_early_exit(monkeypatch):
         {'labels': labels}, {'logits': student_local}, teacher_logits=[row], _vocab_parallel_logits=True)['loss']
     assert loss.item() == 0.0
     assert released == [['shard-0']]
+
+
+class TestReferenceKLPerToken:
+    """k3 KL estimator ``expm1(d) - d`` (twinkle.loss.utils.reference_kl_per_token).
+
+    Independent oracle: the Taylor series ``d^2/2 + d^3/6 + d^4/24`` evaluated in float64 from the
+    *actual* fp32 difference ``d = ref_logps - logps`` (the next term is < |d|^5/120, negligible).
+    A naive ``exp(d) - 1 - d`` loses the small difference to fp32 cancellation: at |d|=1e-4 it
+    rounds to exactly 0 while the oracle is ~5e-9, so the 1e-4 row already kills that regression.
+    """
+
+    def test_small_delta_matches_taylor_oracle_and_stays_nonnegative(self):
+        from twinkle.loss.utils import reference_kl_per_token
+        logps = torch.full((1, 6), -2.0, dtype=torch.float32)
+        deltas = torch.tensor([1e-3, -1e-3, 1e-4, -1e-4, 1e-7, 0.0])
+        ref_logps = logps + deltas
+        got = reference_kl_per_token(ref_logps, logps).double()
+        d = (ref_logps - logps).double()[0]
+        torch.testing.assert_close(got[0, :4], d[:4]**2 / 2 + d[:4]**3 / 6 + d[:4]**4 / 24, rtol=2e-3, atol=0)
+        assert torch.all(got >= 0), got  # 1e-7 underflows fp32 subtraction; never negative
+
+    def test_large_delta_is_clamped(self):
+        from twinkle.loss.utils import reference_kl_per_token
+        logps = torch.zeros(1, 2)
+        got = reference_kl_per_token(logps + torch.tensor([30.0, -30.0]), logps)
+        # d clamps to +/-20; expm1(20)-20 and expm1(-20)+20 both exceed the +/-10 output clamp.
+        assert torch.all(got == 10.0)

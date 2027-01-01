@@ -725,3 +725,52 @@ def test_full_model_save_keeps_the_head_in_the_sidecar(tmp_path, monkeypatch):
     assert set(written) == set(expected), (sorted(written), sorted(expected))
     for key, value in written.items():
         torch.testing.assert_close(value, expected[key].detach().cpu())
+
+
+class TestNativeHeadSpecCache:
+    """config-level caching of native_classification_head_spec (twinkle.model.tasks): the cache key
+    must distinguish configs of the same class, and a real tiny config resolves once and is reused."""
+
+    def test_real_tiny_config_resolves_and_is_cached(self, monkeypatch):
+        from transformers import LlamaConfig
+        import twinkle.model.tasks as tasks
+        monkeypatch.setattr(tasks, '_NATIVE_HEAD_SPEC_CACHE', {})
+        config = LlamaConfig(
+            hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+            num_key_value_heads=2, vocab_size=32)
+        spec = tasks.native_classification_head_spec(config)
+        assert spec == {'name': 'score', 'bias': False}
+        # Second call hits the cache: identical object, no second model construction.
+        assert tasks.native_classification_head_spec(config) is spec
+        assert len(tasks._NATIVE_HEAD_SPEC_CACHE) == 1
+
+    def test_unmapped_model_type_returns_none(self, monkeypatch):
+        import twinkle.model.tasks as tasks
+        monkeypatch.setattr(tasks, '_NATIVE_HEAD_SPEC_CACHE', {})
+        assert tasks.native_classification_head_spec(SimpleNamespace(model_type='no_such_family')) is None
+
+    def test_same_class_different_config_does_not_share_cache_entry(self, monkeypatch):
+        # The resolver builds a whole seq_cls model; stub it with a config-dependent spec so the
+        # case isolates the cache-key logic (the changed path), not the model construction.
+        import twinkle.model.tasks as tasks
+        from transformers import LlamaConfig
+        monkeypatch.setattr(tasks, '_NATIVE_HEAD_SPEC_CACHE', {})
+        calls = []
+
+        def fake_resolve(config):
+            calls.append(config.num_labels)
+            return {'name': 'score', 'bias': config.num_labels == 2}
+
+        monkeypatch.setattr(tasks, '_resolve_native_head_spec', fake_resolve)
+        base = dict(hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+                    num_key_value_heads=2, vocab_size=32)
+        config_a = LlamaConfig(num_labels=1, **base)
+        config_b = LlamaConfig(num_labels=2, **base)
+        spec_a = tasks.native_classification_head_spec(config_a)
+        spec_b = tasks.native_classification_head_spec(config_b)
+        assert spec_a == {'name': 'score', 'bias': False}
+        assert spec_b == {'name': 'score', 'bias': True}
+        assert calls == [1, 2]  # resolved separately, not served from a type-only key
+        # Re-requesting config_a is cached (no third resolution).
+        assert tasks.native_classification_head_spec(config_a) is spec_a
+        assert calls == [1, 2]

@@ -294,3 +294,81 @@ def test_delta_update_emits_round_markers(monkeypatch):
     asyncio.run(engine.update_weights_delta(flushes))
     assert requests == [([DELTA_STREAM_START_MARKER, 'a'], LOADER_FQN, False),
                         (['b', DELTA_STREAM_END_MARKER], LOADER_FQN, True)]
+
+
+def _fake_generate_io(monkeypatch, req_cls):
+    names = ['sglang', 'sglang.srt', 'sglang.srt.managers', 'sglang.srt.managers.io_struct']
+    modules = {name: ModuleType(name) for name in names}
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+        if '.' in name:
+            parent, child = name.rsplit('.', 1)
+            setattr(modules[parent], child, module)
+    modules['sglang.srt.managers.io_struct'].GenerateReqInput = req_cls
+    sglang_engine._generate_request_field_names.cache_clear()
+
+
+@dataclass
+class _OldGenerateReqInput:
+    # Pre-return_prompt_token_ids SGLang: the field is absent and unknown kwargs are rejected.
+    sampling_params: dict
+    input_ids: list | None = None
+    text: str | None = None
+    return_logprob: bool = False
+    logprob_start_len: int = -1
+    top_logprobs_num: int = 0
+    stream: bool = False
+    rid: str | None = None
+    image_data: object = None
+    lora_path: str | None = None
+
+
+@dataclass
+class _NewGenerateReqInput(_OldGenerateReqInput):
+    return_prompt_token_ids: bool = False
+
+
+@pytest.mark.parametrize(('req_cls', 'expect_field'), [(_OldGenerateReqInput, False), (_NewGenerateReqInput, True)],
+                         ids=['old_sglang', 'new_sglang'])
+def test_generate_request_gates_return_prompt_token_ids(monkeypatch, req_cls, expect_field):
+    from twinkle.data_format.sampling import SamplingParams
+    _fake_generate_io(monkeypatch, req_cls)
+    try:
+        engine = object.__new__(sglang_engine.SGLangEngine)
+        engine.synced_lora_name = None
+        request = engine._generate_request([1, 2, 3], SamplingParams())
+        assert request.input_ids == [1, 2, 3]
+        if expect_field:
+            assert request.return_prompt_token_ids is True
+        else:
+            # Old SGLang must not receive the unknown field (its dataclass would raise TypeError).
+            assert not hasattr(request, 'return_prompt_token_ids')
+    finally:
+        sglang_engine._generate_request_field_names.cache_clear()
+
+
+def test_prompt_token_ids_resolution_order():
+    """_prompt_token_ids prefers ids SGLang returned, then the requested ids (recovered from the
+    input logprobs when media expanded them), and only tokenizes the prompt when nothing was requested."""
+    engine = object.__new__(sglang_engine.SGLangEngine)
+    outputs = [{'meta_info': {}}]
+    requested_ids = [1, 2, 3]
+
+    async def resolve(outs, requested, first_meta):
+        return await engine._prompt_token_ids(outs, requested, first_meta, 'prompt')
+
+    # New SGLang returns prompt_token_ids directly.
+    assert asyncio.run(resolve([{'prompt_token_ids': [7, 8, 9]}], [1, 2], {})) == [7, 8, 9]
+    # No requested ids and no returned ids -> tokenize the prompt.
+    engine._tokenizer = SimpleNamespace(encode=lambda prompt, add_special_tokens: [9, 9])
+    assert asyncio.run(resolve(outputs, None, {})) == [9, 9]
+    # Old SGLang: the input logprobs reveal media-expanded ids (longer than the requested text ids).
+    expanded_meta = {
+        'input_token_logprobs': [(None, 11, None), (-0.5, 12, 'a'), (-0.1, 13, 'b'), (-0.2, 14, 'c'),
+                                 (-0.3, 15, 'd')]
+    }
+    assert asyncio.run(resolve(outputs, requested_ids, expanded_meta)) == [11, 12, 13, 14, 15]
+    # Same length as requested -> no media expansion; keep the requested ids. No logprobs -> same.
+    same_meta = {'input_token_logprobs': [(None, 1, None), (-0.5, 2, 'a'), (-0.1, 3, 'b')]}
+    assert asyncio.run(resolve(outputs, requested_ids, same_meta)) == requested_ids
+    assert asyncio.run(resolve(outputs, requested_ids, {})) == requested_ids

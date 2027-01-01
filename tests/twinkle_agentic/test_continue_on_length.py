@@ -4,7 +4,11 @@ open turn from ledger state (never re-encodes), and merged echoes follow the sen
 recurrence ``echo_k = strip(echo_{k-1} + piece_k)``, not raw concatenation."""
 from __future__ import annotations
 
+import inspect
+import textwrap
 from types import SimpleNamespace
+
+import pytest
 
 from twinkle.data_format.sampling import SampledSequence, SamplingParams
 from twinkle.template.base import Template
@@ -497,3 +501,43 @@ def test_tool_loop_completion_overflow_ends_truncated_not_crash():
     rollout._tool_step(ep)  # turn 2: completion overflow -> graceful truncation, no raise
     assert ep.truncated and ep.stop_reason == 'length'
     assert engine.calls == 1, 'the overflow turn raised before banking a second generation'
+
+
+# ------------------------------------------- mid-episode appended system (fix1)
+
+SYS = {'role': 'system', 'content': 'new developer instruction'}
+
+
+def test_a6_midepisode_system_appended_opens_fresh_segment_and_reverse_raises(monkeypatch):
+    """fix1: a system message appended after ep.sent (a responses `developer` item the endpoint
+    maps to system) collapses into the head on re-render, so render_delta refuses the append.
+    _serve must read it as a rewrite (extends=False) and open a fresh segment, not crash."""
+    rollout, engine, template, _ = _make([('ok', 'stop'), ('ok2', 'stop')], token_face=True)
+    ep = _ep([U1])
+    _serve(rollout, ep, [U1])  # ep.sent = [U1, ok]; segment 1
+    assert ep.segments == 1 and template.encode_calls == 1
+    reply = _serve(rollout, ep, [U1, _a('ok'), SYS, U2])  # prefix extends, but delta carries system
+    assert reply['message']['content'] == 'ok2'
+    assert ep.segments == 2, 'appended system must swap in a fresh segment, not extend'
+    assert template.encode_calls == 2, 'the fresh segment re-encodes from the head'
+    assert engine.calls == 2
+    assert ep.ledger.messages == [U1, _a('ok'), SYS, U2, _a('ok2')]
+
+    # Reverse control: revert the `and not appended_system` guard in _serve (test-local source
+    # revert, product untouched); the same request then extends and render_delta raises.
+    import twinkle_agentic.rollout.multi_turn as mt
+
+    src = inspect.getsource(mt._AgentProgramMixin._serve)
+    marker = ' and not appended_system'
+    assert marker in src, 'fix1 guard absent from product source; the reverse control cannot be installed'
+    namespace = dict(vars(mt))
+    exec(compile(textwrap.dedent(src.replace(marker, '')), '<reverted _serve>', 'exec'), namespace)
+    reverted = namespace['_serve']
+    monkeypatch.setattr(mt._AgentProgramMixin, '_serve', reverted)
+    assert mt.MultiTurnRollout._serve is reverted, 'reverse control not installed'
+
+    rollout, _, _, _ = _make([('ok', 'stop'), ('ok2', 'stop')], token_face=True)
+    ep = _ep([U1])
+    _serve(rollout, ep, [U1])
+    with pytest.raises(ValueError, match='render_delta cannot append a system message'):
+        _serve(rollout, ep, [U1, _a('ok'), SYS, U2])

@@ -482,12 +482,14 @@ class MegatronStrategy:
 
         return wrapped_models
 
-    def reduce_loss(self, local_loss, local_count, logits, logps):
+    def reduce_loss(self, local_loss, local_count, logits, logps, *, compensate_cp=True):
         count = local_count.clamp(min=1).to(torch.int64)
         cp_size = self.device_mesh.cp_world_size or 1
         # calculate_per_token_loss=True: DDP sums grads unscaled and finalize applies 1/sum(num_tokens),
         # so scaling the loss by cp_size gives an effective 1/count for any count (count=1 sentinels too).
-        backward_loss = local_loss * cp_size if cp_size > 1 else local_loss
+        # Transactional passes pre-scale the loss by 1/global_normalizer and skip the finalize token
+        # division; there the cp replication cancels inside the normalizer itself, so no compensation.
+        backward_loss = local_loss * cp_size if (cp_size > 1 and compensate_cp) else local_loss
         # The dict's 'loss' must be a real copy: mcore scales the FIRST tuple element in place, so a
         # bare detach() shares storage and the reported loss gets silently divided too.
         return backward_loss, count, {
@@ -559,7 +561,8 @@ class MegatronStrategy:
         flags); this strategy decides HOW the hooks bend.
 
         Args:
-            transactional: Scale the loss by ``loss_weight / normalizer / ga_steps``.
+            transactional: Pre-scale the loss by ``loss_weight / global_normalizer`` so each call
+                contributes its own token-mean; the completing finalize then skips token scaling.
             finalize_gradients: False defers: gradients accumulate without syncing.
             completing_pending: True runs the stored finalize with ``num_tokens=None``.
             global_normalizer: Token normalizer the transactional scale divides by.
@@ -572,10 +575,11 @@ class MegatronStrategy:
 
         scale = float(loss_weight)
         if transactional:
-            gradient_accumulation_steps = int(kwargs.get('gradient_accumulation_steps') or 1)
-            if gradient_accumulation_steps < 1:
-                raise ValueError('gradient_accumulation_steps must be positive')
-            scale = scale / global_normalizer.clamp(min=1) / gradient_accumulation_steps
+            # Each call normalizes by its OWN global token count: the normalizer already sums the
+            # call's microbatches, so dividing by gradient_accumulation_steps again would shrink the
+            # gradient by the microbatch count. reduce_loss skips the cp compensation in this mode
+            # (no finalize token division to pair it with), so no cp factor belongs here either.
+            scale = scale / global_normalizer.clamp(min=1)
 
         def transaction_grad_scale(value):
             if original_grad_scale_func is not None:

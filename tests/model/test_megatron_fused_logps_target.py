@@ -37,10 +37,17 @@ def _make_chunk(cls):
         fp8=None,
         fp4=None,
         use_mup=False,
-        mup_output_mult=1.0)
+        mup_output_mult=1.0,
+        # Upstream MegatronModule.__call__ reads this before forward (newer megatron-core
+        # releases); 'none' keeps the plain forward path on every supported version.
+        cuda_graph_impl='none')
     model.post_process = True
     model.share_embeddings_and_output_weights = False
     model.output_layer = torch.nn.Linear(8, 16, bias=False)
+    # The fabricated chunk stands for an output_processor-capable model regardless of the
+    # installed megatron-core version (the class attribute tracks upstream >= 0.21); the
+    # rejection path is covered by test_resolver_rejects_hybrid_without_output_processor_support.
+    model.supports_output_processor = True
     return model
 
 
@@ -115,6 +122,7 @@ def test_resolver_rejects_hybrid_without_output_processor_support():
         supports_output_processor = False
 
     hybrid = _make_chunk(_LegacyHybrid)
+    hybrid.supports_output_processor = False
     resolved, reason = _resolve_megatron_fused_logps_target(hybrid)
     assert resolved is None
     assert reason == 'HybridModel output_processor requires megatron-core >= 0.21'
@@ -171,7 +179,8 @@ def test_real_peft_model_forwards_hook_and_supports_disable_adapter():
                 fp8=None,
                 fp4=None,
                 use_mup=False,
-                mup_output_mult=1.0)
+                mup_output_mult=1.0,
+                cuda_graph_impl='none')
             self.post_process = True
             self.share_embeddings_and_output_weights = False
             self.output_layer = torch.nn.Linear(8, 16, bias=False)

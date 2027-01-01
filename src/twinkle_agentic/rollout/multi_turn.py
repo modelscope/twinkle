@@ -507,8 +507,13 @@ class _AgentProgramMixin:
         noise = None
         if self.harness is not None and not merged_extends:
             noise = self.harness.noise_reply(request.messages, request.tools, request.params)
+        # A system message appended after the first turn (e.g. a responses `developer` item the
+        # endpoint maps to system) collapses into the head and re-renders the history from its first
+        # token, so render_delta refuses to append it; treat it as a rewrite and open a fresh segment
+        # rather than letting the ValueError stop the driver.
+        appended_system = bool(ep.sent) and any(m[0] == 'system' for m in canonical[len(ep.sent):])
         extends = merged_extends or (ledger is not None and tools_key == ep.tools_key and len(canonical) > len(ep.sent)
-                                     and canonical[:len(ep.sent)] == ep.sent)
+                                     and canonical[:len(ep.sent)] == ep.sent and not appended_system)
         if noise is not None:
             # Housekeeping traffic: the harness's reply answers verbatim, costs no sampling,
             # and rides the account masked.

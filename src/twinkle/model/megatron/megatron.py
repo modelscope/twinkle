@@ -1185,7 +1185,9 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     # Later gathered: SUM loss -> global_num_tokens; PER-TOKEN-MEAN loss ->
                     # gradient_accumulation_steps * world_size; grad is divided by the gathered value.
                     counts = torch.tensor(1, device=losses.device)
-            reduced = self.strategy.reduce_loss(losses, counts, reported_logits, logps)
+            # Transactional pre-scales by 1/global_normalizer and skips the finalize token division, so
+            # the cp compensation that pairs with that division must be skipped here as well.
+            reduced = self.strategy.reduce_loss(losses, counts, reported_logits, logps, compensate_cp=not transactional)
             if reported_loss is not None:
                 reduced[2]['loss'] = reported_loss.detach().clone()
             # Report the ORIGINAL num_tokens (0 for MEAN-contract losses) so the aggregator averages;
@@ -2943,6 +2945,32 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
                     _model = get_peft_model(_model, config, adapter_name=adapter_name)  # noqa
             _models.append(_model)
         self.model = _models
+
+        # Audit LoRA mounts so a MoE all-linear adapter cannot silently drop its experts: count the
+        # expert LoraParallelLinear wrappers and fail loudly if all-linear was requested on a model
+        # with fused experts (TEGroupedLinear) yet none were mounted (the attention-only silent miss).
+        from mcore_bridge.tuners.lora import LoraParallelLinear
+        from megatron.core.extensions.transformer_engine import TEGroupedLinear
+        total_lora = expert_mounts = 0
+        grouped_present = False
+        for chunk in self.model:
+            # named_modules visits a wrapper's base_layer too, so one pass sees both the mounts and
+            # the grouped experts left unmounted.
+            for module in chunk.modules():
+                if isinstance(module, LoraParallelLinear):
+                    total_lora += 1
+                    expert_mounts += int(module.is_expert)
+                elif isinstance(module, TEGroupedLinear):
+                    grouped_present = True
+        logger.info(f'LoRA mount audit adapter={adapter_name}: total={total_lora} expert={expert_mounts} '
+                    f'fused_moe_present={grouped_present}')
+        requested_all_linear = (
+            original_target_modules == 'all-linear'
+            or (isinstance(original_target_modules, (list, tuple)) and 'all-linear' in original_target_modules))
+        if requested_all_linear and grouped_present and expert_mounts == 0:
+            raise ValueError(f'all-linear LoRA requested on a fused-MoE model but no expert LoRA mounted '
+                             f'(total={total_lora}, expert=0). The expert target expansion silently missed; '
+                             'refusing to train an attention-only adapter.')
 
         # peft's mark-only-adapters-as-trainable sweep froze the attached task readout head;
         # re-activation rules live on the task's spec (no-op without that task's component).
