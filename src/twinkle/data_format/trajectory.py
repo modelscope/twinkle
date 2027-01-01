@@ -258,10 +258,12 @@ def trainable_runs(encoded: Dict[str, Any]) -> List[List[int]]:
     The ledger records a whole generation as trainable and every observation as
     masked, so the runs alternate one-to-one with the assistant turns.
     """
-    input_ids = list(encoded.get('input_ids') or [])
-    labels = list(encoded.get('labels') or [])
+    input_ids = encoded.get('input_ids')
+    labels = encoded.get('labels')
     completion_mask = encoded.get('completion_mask')
-    positions = _trainable_positions(input_ids, labels, completion_mask)
+    # NumPy arrays and torch tensors cannot be tested for truthiness.
+    positions = _trainable_positions(list(input_ids) if input_ids is not None else [],
+                                     list(labels) if labels is not None else [], completion_mask)
     runs: List[List[int]] = []
     for j in positions:
         if runs and j == runs[-1][-1] + 1:
