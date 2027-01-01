@@ -67,10 +67,12 @@ def _filter_engine_config(
     enable_sampling_replay: bool,
 ):
     valid_args = set(valid_args)
+    if enable_sampling_replay:
+        engine_config = dict(engine_config, return_sampling_mask=True, logprobs_mode='processed_logprobs')
     invalid_args = set(engine_config) - valid_args
-    if enable_sampling_replay and 'enable_return_sampling_mask' in invalid_args:
+    if enable_sampling_replay and {'return_sampling_mask', 'logprobs_mode'} & invalid_args:
         raise RuntimeError('Sampling replay requires a vLLM build whose AsyncEngineArgs accepts '
-                           'enable_return_sampling_mask')
+                           'return_sampling_mask and logprobs_mode')
     filtered_engine_config = {key: value for key, value in engine_config.items() if key in valid_args}
     return filtered_engine_config, invalid_args
 
@@ -398,9 +400,6 @@ class VLLMEngine(BaseSamplerEngine):
                                                 require_vllm_delta_support)
             require_vllm_delta_support()
             register_twinkle_delta_hccl_weight_transfer_engine()
-        if self.enable_sampling_replay:
-            engine_config['enable_return_sampling_mask'] = True
-            engine_config['logprobs_mode'] = 'processed_logprobs'
         _set_ascend_weight_layout(engine_config, backend)
         valid_args = inspect.signature(AsyncEngineArgs).parameters.keys()
         # engine_kwargs are the caller's escape hatch: a key the installed vLLM does not know must

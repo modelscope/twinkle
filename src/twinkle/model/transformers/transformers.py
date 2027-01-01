@@ -1596,6 +1596,23 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             # tuple rides dispatch untouched: a list would be sliced as a batch dimension.
             kwargs['output_fields'] = tuple(output_fields)
         response_rows = self._capture_response_rows(inputs)
+        if response_rows is not None and kwargs.get('task', 'causal_lm') == 'causal_lm':
+            rows = inputs if isinstance(inputs, list) else [inputs]
+            masks = [row.get('sampling_masks') for row in rows]
+            if any(mask is not None for mask in masks):
+                from twinkle.utils.torch_utils import values_agree
+                if kwargs.get('sampling_masks') is not None and not values_agree(kwargs['sampling_masks'], masks):
+                    raise ValueError('sampling_masks on the trajectories disagree with the explicit argument')
+                kwargs['sampling_masks'] = masks
+            # Check each trajectory before packing or slicing can hide a missing or shifted mask.
+            if kwargs.get('sampling_masks') is not None:
+                from twinkle.data_format.trajectory import assert_response_frame
+                if len(kwargs['sampling_masks']) != len(rows):
+                    raise ValueError('sampling_masks must contain one mask per trajectory')
+                for row, mask in zip(rows, kwargs['sampling_masks']):
+                    if mask is None:
+                        raise ValueError('sampling mask is missing for a trajectory')
+                    assert_response_frame(dict(row, sampling_masks=mask), 'sampling_masks')
         inputs, kwargs = self._rollout_features(inputs, kwargs, lift=False)
         if response_rows is not None:
             # Row identity for the response projection, captured before the feature split.
@@ -1713,7 +1730,10 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             processor: InputProcessor = optimizer_config.processor
             assert isinstance(processor, InputProcessor), 'Set InputProcessor correctly before forwarding'
             loss_instance = optimizer_config.get_loss(loss_key)
-            enable_sampling_replay = getattr(loss_instance, 'enable_sampling_replay', False)
+            # Independent references may have no replay loss. Score on the same support as the policy.
+            enable_sampling_replay = (
+                getattr(loss_instance, 'enable_sampling_replay', False)
+                or (task == 'causal_lm' and sampling_masks is not None))
             if enable_sampling_replay:
                 if sampling_masks is None:
                     raise ValueError('sampling_masks are required when sampling replay is enabled')
