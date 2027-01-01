@@ -511,6 +511,8 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         from megatron.core import mpu
         return mpu.is_pipeline_last_stage()
 
+    _task_head_builder_name: str = 'megatron_build_task_head'
+
     def _attach_task_head(self, task, task_head_loader=None, num_labels=None) -> None:
         """Build the readout task's head worker-side and attach it to the last-PP chunk.
 

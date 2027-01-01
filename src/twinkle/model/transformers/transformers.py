@@ -1351,6 +1351,8 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
             return self.strategy.readout_forward(self.model, inputs)
         spec_obj = get_task_spec_obj(task)
         if getattr(unwrapped_model, 'task_forward', None) is not None:
+            if getattr(unwrapped_model, 'task_heads', None) is not None:
+                inputs = {**inputs, 'decision_head': spec_obj.head_for(unwrapped_model, adapter_name)}
             return self.strategy.readout_forward(self.model, inputs)
         if not spec_obj.carries_task_head(unwrapped_model):
             # A readout row without an attached head: loud failure for decision; the seq_cls family
@@ -3604,22 +3606,33 @@ class TransformersModel(TrainableModel, PreTrainedModel, CheckpointEngineMixin, 
         return Platform.is_master()
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
-    def save_scoring_head_sidecar(self, checkpoint_dir: str, save_weights: bool = True) -> bool:
+    def save_scoring_head_sidecar(
+        self,
+        checkpoint_dir: str,
+        save_weights: bool = False,
+        adapter_name: Optional[str] = None,
+    ) -> bool:
         """Persist the attached decision scoring head beside a checkpoint, worker-side.
 
         The driver's Ray proxy has no ``_modules`` tree, so head discovery, save_pretrained AND the
         write lease run here (a driver-side lease stages on the wrong machine and the upload finds
-        nothing). Only the master rank writes. Returns whether this rank found a head to write.
+        nothing). Only the master rank writes. Defaults to metadata-only because ``save`` already
+        persists trained weights in ``task_head.safetensors`` / model weights. Returns whether this
+        rank found a head to write.
         """
         if not self._task_head_is_master():
             return False
         host = self._task_head_host()
-        head = None
-        for name, module in host.named_modules():
-            if name in ('scoring_head', 'task_head') or name.endswith(('.scoring_head', '.task_head')):
-                head = module
-                break
-        if head is None:
+        if getattr(host, 'task_heads', None) is not None:
+            head = self._attached_head(adapter_name or self._get_default_group())
+        else:
+            head = self._attached_head(None)
+            if head is None:
+                for name, module in host.named_modules():
+                    if name in ('scoring_head', 'task_head') or name.endswith(('.scoring_head', '.task_head')):
+                        head = module
+                        break
+        if head is None or not callable(getattr(head, 'save_pretrained', None)):
             return False
         from twinkle.utils.storage import write_dir
 

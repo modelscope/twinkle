@@ -110,3 +110,112 @@ def _fsdp_value_backward(rank, directory, attached):
 @pytest.mark.parametrize('attached', [False, True], ids=['score', 'attached-head'])
 def test_fsdp_value_readout_backward_after_inference(tmp_path, attached):
     torch.multiprocessing.spawn(_fsdp_value_backward, args=(str(tmp_path), attached), nprocs=2)
+
+
+def test_task_forward_receives_active_adapter_head():
+    seen = []
+
+    class _TaskForwardHost(torch.nn.Module):
+        def __init__(self, heads):
+            super().__init__()
+            self.task_forward = self.forward
+            if heads is not None:
+                self.task_heads = heads
+
+        def forward(self, **kwargs):
+            seen.append(dict(kwargs))
+            return {'head': kwargs.get('decision_head')}
+
+    head_a = torch.nn.Linear(4, 2)
+    head_b = torch.nn.Linear(4, 2)
+    host = _TaskForwardHost({'a': head_a, 'b': head_b})
+    wrapper = SimpleNamespace(model=host)
+    wrapper._strip_encoder_position_ids = TransformersModel._strip_encoder_position_ids.__get__(wrapper)
+    wrapper._clamp_padded_position_ids = TransformersModel._clamp_padded_position_ids.__get__(wrapper)
+    wrapper.strategy = SimpleNamespace(readout_forward=TransformerStrategyBase.readout_forward.__get__(wrapper))
+
+    sample = {'input_ids': torch.ones(1, 2, dtype=torch.long)}
+    out_a = TransformersModel._forward_with_task_readout(wrapper, host, 'decision', sample, adapter_name='a')
+    out_b = TransformersModel._forward_with_task_readout(wrapper, host, 'decision', sample, adapter_name='b')
+    assert out_a['head'] is head_a
+    assert out_b['head'] is head_b
+    assert 'decision_head' not in sample
+    with pytest.raises(ValueError, match='missing'):
+        TransformersModel._forward_with_task_readout(wrapper, host, 'decision', sample, adapter_name='missing')
+
+    plain_host = _TaskForwardHost(None)
+    wrapper.model = plain_host
+    seen.clear()
+    out_plain = TransformersModel._forward_with_task_readout(wrapper, plain_host, 'decision', sample)
+    assert out_plain['head'] is None
+    assert 'decision_head' not in seen[0]
+
+
+def test_save_scoring_head_sidecar_uses_active_adapter_head(tmp_path):
+    calls = []
+
+    class _StubHead(torch.nn.Module):
+        def __init__(self, tag):
+            super().__init__()
+            self.tag = tag
+
+        def save_pretrained(self, save_dir, save_weights=True):
+            calls.append((self.tag, save_weights))
+
+    inner = torch.nn.Module()
+    inner.scoring_head = _StubHead('base')
+    host = torch.nn.Module()
+    host.base_model = inner
+    host.task_heads = {'default': _StubHead('default'), 'alt': _StubHead('alt')}
+
+    tm = TransformersModel.__new__(TransformersModel)
+    torch.nn.Module.__init__(tm)
+    tm.model = host
+    tm.optimizer_group = {'default': SimpleNamespace(), 'alt': SimpleNamespace()}
+    tm.active_group = 'default'
+    tm.strategy = SimpleNamespace(unwrap_model=lambda m: m)
+    tm._task_head_is_master = lambda: True
+
+    assert tm.save_scoring_head_sidecar(str(tmp_path / 'c1')) is True
+    assert tm.save_scoring_head_sidecar(str(tmp_path / 'c2'), adapter_name='alt') is True
+    assert tm.save_scoring_head_sidecar(str(tmp_path / 'c3'), save_weights=True, adapter_name='alt') is True
+    assert calls == [('default', False), ('alt', False), ('alt', True)]
+
+    host.task_heads['linear'] = torch.nn.Linear(4, 2)
+    assert tm.save_scoring_head_sidecar(str(tmp_path / 'c4'), adapter_name='linear') is False
+
+
+def test_build_task_head_respects_backend_builder_protocol(monkeypatch):
+    import sys
+    import types
+    from twinkle.model.megatron.megatron import MegatronModel
+
+    class _FakeLoader:
+
+        @classmethod
+        def build_task_head(cls, model_dir, config, processor):
+            return ('transformers', model_dir)
+
+        @classmethod
+        def megatron_build_task_head(cls, model_dir, config, processor):
+            raise NotImplementedError('Transformers-only family')
+
+    mod = types.ModuleType('_fake_decision_loader_mod')
+    mod._FakeLoader = _FakeLoader
+    monkeypatch.setitem(sys.modules, '_fake_decision_loader_mod', mod)
+
+    tm = TransformersModel.__new__(TransformersModel)
+    tm._default_tokenizer = object()
+    tm.hf_config = object()
+    tm.model_id = '/tmp/model'
+    assert tm._build_task_head('decision', ('_fake_decision_loader_mod', '_FakeLoader')) == (
+        'transformers',
+        '/tmp/model',
+    )
+
+    mm = MegatronModel.__new__(MegatronModel)
+    mm._default_tokenizer = object()
+    mm.hf_config = object()
+    mm._model_path = '/tmp/model'
+    with pytest.raises(NotImplementedError, match='Transformers-only'):
+        mm._build_task_head('decision', ('_fake_decision_loader_mod', '_FakeLoader'))

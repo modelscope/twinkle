@@ -47,7 +47,16 @@ def _strip_lora_only_ctor_kwargs(cls: type, kw: dict[str, Any]) -> None:
         kw.pop(key, None)
 
 
-def _validate_model_task(kw: dict[str, Any]) -> None:
+def _decision_head_factory(loader: Any, *, megatron: bool = False):
+    """Return the loader's task-head factory for the target backend, or None."""
+    if getattr(loader, 'task_type', None) != 'decision':
+        return None
+    head_factory = (getattr(loader, 'megatron_task_head_loader', None) if megatron else None) or getattr(
+        loader, 'task_head_loader', None)
+    return head_factory if callable(head_factory) else None
+
+
+def _validate_model_task(kw: dict[str, Any], *, backend: str | None = None) -> None:
     """Resolve the declared ``task_type`` once, before choosing a backend.
 
     Checkpoints with a persisted classification head (``*ForSequenceClassification``)
@@ -59,9 +68,8 @@ def _validate_model_task(kw: dict[str, Any]) -> None:
     if task_type is None:
         return
     if task_type == 'decision':
-        loader = kw.get('model_loader')
-        head_factory = getattr(loader, 'task_head_loader', None)
-        if getattr(loader, 'task_type', None) != 'decision' or not callable(head_factory):
+        head_factory = _decision_head_factory(kw.get('model_loader'), megatron=(backend == 'megatron'))
+        if head_factory is None:
             raise ValueError('decision requires a family model_loader with task_head_loader()')
         kw['task'] = 'decision'
         kw['task_head_loader'] = head_factory()
@@ -104,17 +112,18 @@ def _validate_model_task(kw: dict[str, Any]) -> None:
         raise ValueError('causal_lm cannot use a classification checkpoint')
 
 
-def _resolve_decision_factory(kw: dict[str, Any]) -> None:
+def _resolve_decision_factory(kw: dict[str, Any], *, megatron: bool = False) -> None:
     """Name the family head a multi-LoRA deployment pre-allocates, when the deployment did not.
 
     Loaders whose head is not an attachable module raise NotImplementedError from
-    ``task_head_loader``; they keep their native model path and get no decision leaf.
+    ``task_head_loader`` (or ``megatron_task_head_loader`` on Megatron); they keep their native
+    model path and get no decision leaf.
     """
     if kw.get('task_head_loader') is not None:
         return
     loader = kw.get('model_loader')
-    head_factory = getattr(loader, 'task_head_loader', None)
-    if getattr(loader, 'task_type', None) != 'decision' or not callable(head_factory):
+    head_factory = _decision_head_factory(loader, megatron=megatron)
+    if head_factory is None:
         return
     try:
         kw['task_head_loader'] = head_factory()
@@ -197,7 +206,7 @@ def _make_megatron_model(kw: dict[str, Any]) -> Any:
             kw.pop(key, None)
         return TwinkleCompatFullMegatronModel(**kw)
     from .backends.megatron_model import TwinkleCompatMegatronModel
-    _resolve_decision_factory(kw)
+    _resolve_decision_factory(kw, megatron=True)
     return TwinkleCompatMegatronModel(**kw)
 
 
@@ -328,7 +337,7 @@ class ModelManagement(TrainingRuntime, TaskQueueMixin):
         if self.device_mesh is not None:
             ctor_kwargs['device_mesh'] = self.device_mesh
         if backend != 'mock':
-            await asyncio.to_thread(_validate_model_task, ctor_kwargs)
+            await asyncio.to_thread(_validate_model_task, ctor_kwargs, backend=backend)
         self.model = MODEL_SELECTOR.construct(backend, ctor_kwargs)
         await self.wait_for_training_workers()
         if self.train_mode == 'lora' and not callable(getattr(self.model, 'remove_adapter', None)):
