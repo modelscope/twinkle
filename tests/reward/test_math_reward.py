@@ -72,6 +72,56 @@ class TestCompareConsecutive:
         assert MathReward.compare_consecutive('abc', 'abc') is True
         assert MathReward.compare_consecutive('abc', 'abd') is False
 
+    # Each pair is two different answers that read the same once every brace is deleted.
+    DIFFERENT = [
+        (r'\frac{1}{12}', r'\frac{11}{2}'),
+        (r'\frac{1}{23}', r'\frac{12}{3}'),
+        (r'\dfrac{2}{15}', r'\dfrac{21}{5}'),
+        (r'\sqrt{2}3', r'\sqrt{23}'),
+        (r'2^{3}4', r'2^{34}'),
+        (r'x^{2y}', r'x^{2}y'),
+        (r'\frac{1}{\sqrt{2}3}', r'\frac{1}{\sqrt{23}}'),
+        (r'\frac1{12}', r'\frac{11}{2}'),
+    ]
+    SAME = [
+        (r'\frac{1}{2}', r'\frac12'),
+        (r'\frac{11}{2}', r'\frac{11}2'),
+        (r'\frac{1}{12}', r'\frac1{12}'),
+        (r'{7}', r'7'),
+        (r'{{12}}', r'12'),
+        (r'{12}+{34}', r'12+34'),
+        (r'10^{12}', r'10^12'),
+        (r'x^{2}', r'x^2'),
+        (r'\sqrt{{23}}', r'\sqrt{23}'),
+        (r'\(\frac{3}{4}\)', r'\frac{3}{4}'),
+        (r'\{1,2\}', r'\{1,2\}'),
+        (r'12}', r'12'),
+        (r'{12', r'12'),
+    ]
+
+    @pytest.mark.parametrize('first, second', DIFFERENT)
+    def test_different_answers_stay_different_as_text(self, first, second, monkeypatch):
+        # What decides when sympy cannot parse LaTeX, as with antlr4 4.13: its parser accepts only 4.11.
+        monkeypatch.setattr(MathReward, 'parse_expression', staticmethod(lambda latex: None))
+        assert not MathReward.compare_consecutive(first, second)
+        assert not MathReward.compare_consecutive(second, first)
+
+    @pytest.mark.parametrize('first, second', SAME)
+    def test_spellings_of_one_answer_match_as_text(self, first, second, monkeypatch):
+        monkeypatch.setattr(MathReward, 'parse_expression', staticmethod(lambda latex: None))
+        assert MathReward.compare_consecutive(first, second)
+
+    def test_the_parser_reads_the_whole_fraction(self):
+        parse = pytest.importorskip('sympy.parsing.latex').parse_latex
+        try:
+            parse('x+x')
+        except ImportError:
+            pytest.skip('antlr4 runtime version incompatible with sympy parse_latex')
+        # Without its braces 12/5 was read as 1/2 times 5: 2.5 passed and 2.4 failed.
+        assert MathReward.compare_consecutive('2.4', r'\frac{12}{5}')
+        assert not MathReward.compare_consecutive('2.5', r'\frac{12}{5}')
+        assert not MathReward.compare_consecutive(r'\frac{1}{12}', r'\frac{11}{2}')
+
 
 class TestBoxedMathAccuracyReward:
     """The boxed gate and Decimal thousands-separator equality."""
@@ -84,6 +134,12 @@ class TestBoxedMathAccuracyReward:
         reward = BoxedMathAccuracyReward()
         assert reward([_traj('\\boxed{1,000}', gt_key='ground_truth', gt='1000')]) == [1.0]
         assert reward([_traj('\\boxed{1,000}', gt_key='ground_truth', gt='1001')]) == [0.0]
+
+    def test_a_wrong_fraction_scores_zero(self):
+        reward = BoxedMathAccuracyReward()
+        gold = r'\frac{11}{2}'
+        assert reward([_traj(r'\boxed{\frac{11}{2}}', gt_key='ground_truth', gt=gold)]) == [1.0]
+        assert reward([_traj(r'\boxed{\frac{1}{12}}', gt_key='ground_truth', gt=gold)]) == [0.0]
 
     def test_boxed_decimal_mismatch_zero(self):
         reward = BoxedMathAccuracyReward()
