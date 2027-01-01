@@ -4,62 +4,71 @@
 
 ## 环境要求
 
-以下为基础训练环境示例。使用 vLLM 推理时，请先查看第 3 步的版本组合。
+Twinkle 支持 Python `>=3.11,<3.14`。基础训练建议用 Python 3.11，使用 Megatron 或 vLLM 时建议先建 Python 3.12 环境。
 
-| 组件 | 版本要求 | 说明 |
-|------|---------|------|
-| Python | >= 3.11, < 3.14 | Twinkle 框架要求 |
-| 昇腾固件驱动（HDK） | 推荐最新版本 | 硬件驱动和固件 |
-| CANN 工具包 | 8.5.1 或更高 | 异构计算架构 |
-| PyTorch | 2.7.1 | 深度学习框架 |
-| torch_npu | 2.7.1 | 昇腾 PyTorch 适配插件 |
+| 组件 | 基础训练建议下限 | 训练安装示例 | 昇腾 A2（910B3）vLLM 测试环境 |
+| --- | --- | --- | --- |
+| Python | 3.11 | 3.11 | 3.12 |
+| CANN | 8.5.1 | 按 torch_npu 配套选择 | 9.2.1 |
+| PyTorch | 2.7.1 | 2.10.0 | 2.10.0 |
+| torch_npu | 2.7.1.post4 | 2.10.0.post4 | 2.10.0.post7 |
+| vLLM | 可选 | — | 0.30.0 |
+| vLLM-Ascend | 可选 | — | 0.30.0.post2 |
 
-**重要说明**：
-- 请按 torch_npu 的版本配套说明选择 PyTorch
-- 推荐使用 Python 3.11 以获得最佳兼容性
-- CANN 工具包需要约 10GB+ 磁盘空间
+请按 [Ascend PyTorch 版本配套表](https://gitcode.com/Ascend/pytorch) 选择驱动、固件、CANN、PyTorch 和 torch_npu。各组件满足下限后仍需检查配套关系，torch_npu 的 `.postN` 表示补丁版本。
 
 ## 支持的硬件
 
-Twinkle 当前支持以下昇腾 NPU 设备：
-
-- 昇腾 910 系列
-- 其他兼容的昇腾加速卡
+本文以昇腾 910 系列为例。vLLM-Ascend 的 pip 安装步骤仅适用于 A2，其他设备请按官方指南选择镜像或源码安装。
 
 ## 安装步骤
 
-### 1. 安装 NPU 环境（驱动、CANN、torch_npu）
+### 1. 安装昇腾运行环境
 
-NPU 环境的安装包括昇腾驱动、CANN 工具包、PyTorch 和 torch_npu。
+按 [CANN 安装指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/softwareinst/instg/instg_0000.html) 安装驱动、固件、Toolkit、对应芯片的算子包和按需使用的 NNAL。每次启动新终端时，按实际安装路径加载环境。以下以 CANN 9.2 和 NNAL 为例。
 
-**📖 完整安装教程**：[torch_npu 官方安装指南](https://gitcode.com/Ascend/pytorch/overview)
+```bash
+source /usr/local/Ascend/cann/set_env.sh
+source /usr/local/Ascend/nnal/atb/set_env.sh
+```
 
-该文档包含：
-- 昇腾驱动（HDK）安装步骤
-- CANN 工具包安装步骤
-- PyTorch 和 torch_npu 安装步骤
-- 版本配套说明
+基础训练可使用下面的组合。复现上表的 A2 推理环境时，将 `torch_npu` 换为 `2.10.0.post7`，并使用 CANN 9.2.1。
 
-**基础训练环境示例**
-- Python: 3.11
-- PyTorch: 2.7.1
-- torch_npu: 2.7.1
-- CANN: 8.5.1 或更高
+```bash
+python -m pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
+  --index-url https://download.pytorch.org/whl/cpu
+python -m pip install torch_npu==2.10.0.post4 decorator \
+  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+```
 
 ### 2. 安装 Twinkle
-
-NPU 环境配置完成后，从源码安装 Twinkle 框架：
 
 ```bash
 git clone https://github.com/modelscope/twinkle.git
 cd twinkle
-pip install -e ".[transformers,ray]"
+python -m pip install -e .
 ```
 
 ### 3. 安装 vLLM 和 vLLM-Ascend（可选）
 
-使用 `vLLMSampler` 时，请按 [vLLM-Ascend 发布说明](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) 安装匹配的 vLLM 和 vLLM-Ascend。
-昇腾 910B3 上的测试使用了 vLLM 0.30.0、vLLM-Ascend 0.30.0.post2、CANN 9.2.1、PyTorch 2.10.0 和 torch_npu 2.10.0.post7。
+使用 `vLLMSampler` 时，Twinkle 的 `vllm` 可选依赖要求 `>=0.29.0,<0.36.0`。以下以 [vLLM-Ascend 0.30.0.post2](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.30.0.post2) 为例。请先按 [vLLM-Ascend 0.30.0 官方安装指南](https://docs.vllm.ai/projects/ascend/en/v0.30.0/getting_started/installation.html) 准备系统依赖，再构建不含 CUDA 的 vLLM 核心包，由插件提供昇腾支持。
+
+> **已知依赖冲突**
+>
+> vLLM 0.30.0 要求 `fastapi>=0.133,<0.137`，插件要求 `fastapi<0.124`。A2 测试环境中的 `triton-ascend==3.6.0.post2` 要求 `numpy==1.26.4`，Twinkle 要求 `numpy>=2,<2.3`。
+>
+> A2 短测使用了 `fastapi==0.136.3` 和 `numpy==2.2.6`，仍有依赖冲突。请在独立环境中执行以下命令，安装插件时 pip 可能降级这两个包。安装后用 `pip check` 和 `pip show` 核对结果。
+
+```bash
+VLLM_TARGET_DEVICE=empty VLLM_VERSION_OVERRIDE=0.30.0 \
+  python -m pip install --no-binary vllm vllm==0.30.0 \
+  --extra-index-url https://download.pytorch.org/whl/cpu/
+python -m pip install vllm-ascend==0.30.0.post2 \
+  --extra-index-url https://download.pytorch.org/whl/cpu/ \
+  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
+python -m pip show fastapi numpy
+python -m pip check
+```
 
 在昇腾上启用休眠模式或使用 `twinkle_delta_hccl` 增量同步时，Twinkle 默认将 `additional_config.weight_nz_mode` 设为 `0`。
 用户显式设置的值优先。vLLM-Ascend 0.30 在唤醒或开始更新权重时会拒绝非零值。
@@ -94,87 +103,75 @@ if torch.npu.is_available():
 python verify_npu.py
 ```
 
-如果输出显示 `NPU available: True` 且没有报错，说明安装成功！
-
-**注意**：目前 Twinkle 暂未提供 NPU 的 Docker 镜像，建议使用手动安装方式。如需容器化部署，请参考昇腾社区的官方镜像。
-
-### 5. 安装 Megatron 后端依赖
-
-**推荐组合**：
-- Megatron-LM: `v0.15.3`
-- MindSpeed: `core_r0.15.3`
-- mcore-bridge: 主分支或当前 Twinkle 验证过的版本
-
-**安装步骤**：
+输出 `NPU available: True` 和计算结果说明 PyTorch 可以在 NPU 上运行。安装了 vLLM 的用户还可以检查版本和插件是否识别到 `npu`。
 
 ```bash
-# 1. 获取 Megatron-LM，并切到 Twinkle 兼容版本
-git clone https://github.com/NVIDIA/Megatron-LM.git
-cd Megatron-LM
-git checkout v0.15.3
-cd ..
+python - <<'PY'
+from importlib.metadata import version
+from vllm.platforms import current_platform
 
-# 2. 获取并安装 MindSpeed
-git clone https://gitcode.com/Ascend/MindSpeed.git
-cd MindSpeed
-git checkout core_r0.15.3
-pip install -e .
-cd ..
-
-# 3. 获取并安装 mcore-bridge
-git clone https://github.com/modelscope/mcore-bridge.git
-cd mcore-bridge
-pip install -e .
-cd ..
-
-# 4. 安装 Twinkle（如果还没有安装）
-cd twinkle
-pip install -e ".[transformers,ray]"
+print(version("vllm"), version("vllm-ascend"), current_platform.device_type)
+assert current_platform.device_type == "npu"
+PY
 ```
 
-**运行前环境变量**：
+### 5. 安装 Megatron 后端依赖（可选）
+
+以下示例采用 [MegatronAdaptor 官方配套版本](https://gitcode.com/Ascend/MegatronAdaptor/blob/core_r0.18.0/docs/zh/release_notes_ma.md)，使用 Python 3.12、CANN 9.2.x 和 PyTorch 2.10.0。按 [MegatronAdaptor 安装指南](https://gitcode.com/Ascend/MegatronAdaptor/blob/core_r0.18.0/docs/zh/install_guide.md) 和 [TransformerEngineNPU 安装指南](https://gitcode.com/Ascend/TransformerEngineNPU/blob/26.2.0_release_v2.17/docs/zh/install_guide.md) 准备编译依赖和 Triton-Ascend 3.6.0。
+
+- 与 vLLM-Ascend 0.30.0.post2 共用环境时，保留插件指定的 `triton-ascend==3.6.0.post2`。
+- 使用 TransformerEngineNPU 时，请勿同时安装提供同名模块的 NVIDIA Transformer Engine。
+- Twinkle 优先加载 MegatronAdaptor，仅在找不到它时回退到旧版 MindSpeed。
+
+从源码安装 Megatron-Core 0.18.2 和配套组件。
 
 ```bash
-export PYTHONPATH=$PYTHONPATH:<path/to/Megatron-LM>
-export MEGATRON_LM_PATH=</path/to/Megatron-LM>
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+mkdir -p "$HOME/twinkle-npu"
+pushd "$HOME/twinkle-npu"
+git clone -b core_r0.18.0 https://gitcode.com/Ascend/MegatronAdaptor.git
+git clone -b 26.2.0_release_v2.17 https://gitcode.com/Ascend/TransformerEngineNPU.git
+git clone -b core_v0.18.2 https://github.com/NVIDIA/Megatron-LM.git
+git clone -b main https://github.com/modelscope/mcore-bridge.git
+
+python -m pip install -e ./MegatronAdaptor
+python -m pip install 'setuptools>=69.5.1' 'packaging>=26.2' einops nvdlfw_inspect
+python -m pip install --no-build-isolation -e ./TransformerEngineNPU
+python -m pip install -e ./Megatron-LM -e ./mcore-bridge
+
+export MEGATRON_LM_PATH="$PWD/Megatron-LM"
+export PYTHONPATH="$MEGATRON_LM_PATH${PYTHONPATH:+:$PYTHONPATH}"
+popd
 ```
 
-**验证方式**：
-
-先跑一个最小导入检查，确认 MindSpeed / Megatron-LM 可以被当前环境找到：
+按加载顺序检查模块路径，确认使用了上面的源码。
 
 ```bash
-python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron.utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
+python - <<'PY'
+import megatron_adaptor
+import megatron.core
+import transformer_engine
+import mcore_bridge
+
+for module in (megatron_adaptor, megatron.core, transformer_engine, mcore_bridge):
+    print(module.__name__, module.__file__)
+PY
 ```
-### 6. Qwen3.5/3.6 FLA 与 Triton-Ascend 版本配套
 
-**FLA 开启条件**
+### 6. 为 Qwen3.5/3.6/3.8/4.0 安装 FLA 和 Triton-Ascend
 
-Qwen3.5/3.6 在 transformers 后端使用 FLA（Flash Linear Attention）时，需要满足以下条件：
+在 Transformers 后端，可使用 FLA（Flash Linear Attention）加速 Qwen3.5/3.6/3.8/4.0 模型中的 GatedDeltaNet（GDN）层。启用 `packing` 或 `padding_free` 时，GDN 层需要 NPU 版 FLA 算子。
 
-- 安装 `triton-ascend`
-- 安装 `flash-linear-attention` >= 0.5.2（fla 自带 Ascend 后端 dispatch `fla/backends/triton_ascend`，无需 MindSpeed 或厂商自有 Triton kernel）
+请参考 [FLA 官方安装指南](https://github.com/fla-org/flash-linear-attention/blob/main/INSTALL.md#ascend-npu)，选择与 CANN、PyTorch 和 torch_npu 配套的 Triton-Ascend。已安装兼容版本时，跳过第一条命令。
 
 ```bash
-pip install flash-linear-attention>=0.5.2
+python -m pip install triton-ascend --extra-index-url https://triton-ascend.osinfra.cn/pypi/simple
+
+mkdir -p "$HOME/twinkle-npu"
+pushd "$HOME/twinkle-npu"
+git clone -b main https://github.com/fla-org/flash-linear-attention.git
+python -m pip install -e ./flash-linear-attention
+popd
 ```
-
-Twinkle 将 Qwen3.5 FLA 直接委托给 fla 原生算子（`fla.modules.convolution.causal_conv1d` 与 `fla.ops.gated_delta_rule.chunk_gated_delta_rule`）。在 NPU 上 fla 的 backend dispatch 会自动路由到 `triton_ascend` 后端。这与 ms-swift 的做法一致（`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` 用上游 fla 的 `chunk_gated_delta_rule` 替换 MegatronAdaptor/MindSpeed 的 GDN 实现）。
-
-**Triton-Ascend 版本与 CANN 配套**
-
-| triton-ascend | CANN | 额外依赖 |
-| --- | --- | --- |
-| 3.2.0 | 8.5.x | 不需要安装 `triton` |
-| 3.2.1 | 9.0.0 | 需要安装 `triton` |
-
-> **注意**：如环境中安装了多个 fla 版本（例如旧的常规安装遮蔽了 editable 安装），请确保带 `triton_ascend` 后端的版本（>= 0.5.2）优先加载。可通过以下命令验证：
-> ```python
-> import fla; print(fla.__file__)  # 应指向 0.5.2+ 的安装
-> from fla.ops.gated_delta_rule.backends import gdr_registry
-> print([b.backend_type for b in gdr_registry._get_sorted_backends()])  # 应包含 'triton_ascend'
-> ```
 
 ### 7. NPU Patch 环境变量配置
 
@@ -182,13 +179,13 @@ Twinkle 在 NPU 环境下默认启用模型层补丁，可通过以下环境变�
 
 | 环境变量 | 说明 | 默认值 |
 | --- | --- | --- |
-| `TWINKLE_NPU_FLA` | 启用 Qwen3.5 Flash Linear Attention；设为 `0` 强制回退到 torch 实现 | `1`（启用） |
+| `TWINKLE_NPU_FLA` | 设为 `0` 可关闭 Qwen3.5/3.6/3.8/4.0 中 GDN 层的 NPU FLA 补丁。使用 `packing` 或 `padding_free` 时请保持启用 | `1`（启用） |
 | `TWINKLE_NPU_GATED_RMSNorm_FP32` | 仅对 NPU 上的普通 RMSNorm（`rms_norm`）启用 FP32 计算 | `0`（关闭） |
 
 **使用示例**：
 
 ```bash
-# 仅关闭 FLA，保留其他融合算子
+# 仅在未使用 packing 和 padding_free 时关闭 FLA 补丁
 export TWINKLE_NPU_FLA=0
 
 # 强制 NPU 的 rms_norm 算子使用 FP32 计算
@@ -197,7 +194,7 @@ export TWINKLE_NPU_GATED_RMSNorm_FP32=1
 
 ## 快速开始
 
-仓库提供了 [`cookbook/megatron/ascend/`](https://github.com/modelscope/twinkle/tree/main/cookbook/megatron/ascend) 下的 Megatron NPU smoke 示例。进入该目录运行稠密模型示例：
+仓库提供了 [`cookbook/megatron/ascend/`](https://github.com/modelscope/twinkle/tree/main/cookbook/megatron/ascend) 下的 Megatron NPU smoke 示例。从 Twinkle 仓库根目录执行以下命令，运行稠密模型示例。
 
 ```bash
 cd cookbook/megatron/ascend
@@ -238,29 +235,12 @@ Twinkle 在 NPU 上目前支持以下**经过验证**的并行策略：
 
 ### 1. torch_npu 版本不匹配
 
-**问题**：安装 torch_npu 后出现版本不兼容警告或错误。
-
-**解决方案**：
-- 确保 torch 和 torch_npu 版本完全一致
-- 检查 CANN 版本是否与 torch_npu 兼容
+先检查当前环境的包版本和依赖，再按 [Ascend PyTorch 配套表](https://gitcode.com/Ascend/pytorch) 核对 CANN、PyTorch 和 torch_npu。
 
 ```bash
-# 查看当前版本
-python -c "import torch; import torch_npu; print(torch.__version__, torch_npu.__version__)"
-
-# 重新安装匹配版本
-pip uninstall torch torch_npu -y
-pip install torch==2.7.1
-pip install torch_npu-2.7.1-cp311-cp311-linux_aarch64.whl
+python -m pip show torch torch-npu
+python -m pip check
 ```
-
-### 2. CANN 工具包版本问题
-
-**问题**：CANN 版本与 torch_npu 不兼容。
-
-**解决方案**：
-- 参考 [昇腾社区版本配套表](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0015.html)
-- 安装对应版本的 CANN 工具包
 
 ## 功能支持情况
 
@@ -303,7 +283,7 @@ pip install torch_npu-2.7.1-cp311-cp311-linux_aarch64.whl
 ## 参考资源
 
 - [昇腾社区官网](https://www.hiascend.com/)
-- [CANN 软件安装指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/80RC1alpha002/softwareinstall/instg/atlasdeploy_03_0001.html)
+- [CANN 软件安装指南](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/920/softwareinst/instg/instg_0000.html)
 - [torch_npu GitHub](https://github.com/Ascend/pytorch)
 - [Twinkle GitHub](https://github.com/modelscope/twinkle)
 - [Twinkle 文档](https://twinkle.readthedocs.io/)
