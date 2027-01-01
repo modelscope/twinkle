@@ -26,6 +26,7 @@ class MegatronModel:
         align_grad_reduce: bool = True,
         nccl_comm_warmup: bool = False,
         attn_impl: Optional[str] = None,
+        fused_log_probs: bool = False,
         **kwargs,
     ):
         ...
@@ -46,6 +47,7 @@ class MegatronModel:
 - align_grad_reduce: `True` by default; gradient reduction is aligned per bucket and overlapped with computation. When `False`, `grad_sync_func` is cleared and reduction falls back to the unaligned form
 - nccl_comm_warmup: `False` by default. When enabled, one dummy all-reduce is run on each NCCL communication group so that the first real step does not pay the connection setup cost
 - attn_impl: the attention implementation; `None` uses the Megatron default
+- fused_log_probs: `False` by default; when enabled, per-token logps (and entropy) are computed by token-chunked projection, avoiding the memory peak of materializing `[tokens, vocab/TP]` logits
 - kwargs:
   - All Megatron initialization arguments, that is, every configuration item of [`TransformersConfig`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/transformer_config.py#L34), can be passed through kwargs.
   - `variable_seq_lengths`: `True` by default; the token channel of each microbatch is organized by its own length. Setting it to `False` requires all rows to have the same length, otherwise an error is raised. `padding_free=True` must stay `True` (after packing, the batch dimension is 1, so fixed-length splitting is not possible).

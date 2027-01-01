@@ -29,6 +29,7 @@ class TransformersModel:
                  init_strategy: Optional[str] = None,
                  use_liger_kernel: bool = False,
                  liger_kernel_config: Optional[Dict[str, Any]] = None,
+                 fused_log_probs: bool = False,
                  kernels: Optional[List[str]] = None,
                  **kwargs):
         ...
@@ -51,6 +52,7 @@ class TransformersModel:
 - new_special_tokens: 新增的特殊 token，构造时扩展词表与 embedding
 - init_strategy: 对从 config 初始化、尚未加载权重的参数做重新初始化（只处理尺度非有限或大于 1e7 的参数）
 - use_liger_kernel / liger_kernel_config: 用 Liger Kernel 替换部分算子
+- fused_log_probs: 默认 `False`；开启后按 token 分块投影直接计算 per-token logps（及 entropy），避免物化 `[tokens, vocab]` logits 的显存峰值
 - kernels: 按 `DEFAULT_KERNEL_CONFIG` 中的 op 名安装 kernel，例如昇腾 FLA 用 `['fla']`；当前设备不支持的 op 保留原实现
 - ddp_config: strategy 为 `accelerate` 时的 DDP 配置，参见：[DDPKwargs](https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/dataclasses.py#L155)
 - fsdp_config: strategy 为 `accelerate` 时的 FSDP 配置，参见：[FSDPConfig](https://github.com/huggingface/accelerate/blob/main/src/accelerate/utils/dataclasses.py#L1566)。strategy 为 `native_fsdp` 时额外支持 `mixed_precision` 子配置（独立精度配置，字段对应 FSDP2 的 [MixedPrecisionPolicy](https://docs.pytorch.org/docs/stable/distributed.fsdp.fully_shard.html#torch.distributed.fsdp.MixedPrecisionPolicy)）：

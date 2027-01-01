@@ -26,6 +26,7 @@ class MegatronModel:
         align_grad_reduce: bool = True,
         nccl_comm_warmup: bool = False,
         attn_impl: Optional[str] = None,
+        fused_log_probs: bool = False,
         **kwargs,
     ):
         ...
@@ -46,6 +47,7 @@ class MegatronModel:
 - align_grad_reduce: 默认 `True`，梯度归约按 bucket 对齐并与计算重叠；`False` 时清掉 `grad_sync_func`，退回不对齐的归约
 - nccl_comm_warmup: 默认 `False`；开启后对每个 NCCL 通信组做一次 dummy all-reduce，使首个真实 step 不承担建连开销
 - attn_impl: 注意力实现，`None` 用 Megatron 默认
+- fused_log_probs: 默认 `False`；开启后按 token 分块投影直接计算 per-token logps（及 entropy），避免物化 `[tokens, vocab/TP]` logits 的显存峰值
 - kwargs:
   - 所有 Megatron 初始化的参数，即 [`TransformersConfig`](https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/transformer_config.py#L34) 的配置均可以传递到 kwargs 中。
   - `variable_seq_lengths`：默认 `True`，各 microbatch 的 token 通道按自身长度组织。设为 `False` 要求全部行等长，否则报错；`padding_free=True` 必须保持 `True`（打包后 batch 维为 1，定长切分无法进行）。
