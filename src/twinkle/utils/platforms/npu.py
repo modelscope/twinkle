@@ -134,6 +134,12 @@ def ensure_npu_backend() -> None:
 class NPU(Platform):
 
     @staticmethod
+    def bootstrap() -> None:
+        from ._megatron_hook import install
+
+        install()
+
+    @staticmethod
     def is_ipc_supported() -> bool:
         """Return whether HDK and CANN meet the NPU device-IPC requirement."""
         try:
@@ -348,23 +354,18 @@ class NPU(Platform):
 
     @staticmethod
     def synthesizes_causal_mask() -> bool:
-        # MindSpeed's flash-attention kernels synthesize their own causal mask.
+        # Ascend's flash-attention kernels synthesize their own causal mask.
         return True
 
     @staticmethod
     def packs_padded_cu_seqlens() -> bool:
-        # MindSpeed's PackedSeqParams consumer reads the padded cu_seqlens fields.
+        # Ascend's PackedSeqParams consumer reads the padded cu_seqlens fields.
         return True
 
     @staticmethod
     def aligns_param_dtype_to_base() -> bool:
         # FSDP2 on Ascend requires every parameter to share the base dtype.
         return True
-
-    @staticmethod
-    def configure_model_config(config) -> None:
-        from twinkle.model.megatron.utils import _mindspeed_runtime
-        _mindspeed_runtime.configure_mindspeed_runtime_args(config)
 
     @staticmethod
     def resolve_object_collective_group(device_mesh):

@@ -150,14 +150,14 @@ def megatron_model(monkeypatch):
 def test_megatron_batch_context_losses_reach_schedule_setup(
     megatron_model, monkeypatch, factory, forward_only, input_count,
 ):
-    from twinkle.model.megatron import megatron
+    from twinkle.model.megatron.moe import router_replay
 
     class ScheduleSetupReached(Exception):
         pass
 
     # Reaching this point proves both one and multiple micro-batches are accepted.
     setup = Mock(side_effect=ScheduleSetupReached)
-    monkeypatch.setattr(megatron, 'RouterReplay', setup)
+    monkeypatch.setattr(router_replay, 'RouterReplay', setup)
     model, forward_backward = megatron_model
     model.optimizer_group['default'].loss_instance = factory()
     model.optimizer_group['default'].gradient_accumulation_steps = 4

@@ -61,8 +61,6 @@ class _RecordingConfig:
 
 
 def test_configure_model_config_default_noop(monkeypatch):
-    """GPU must not touch a Megatron ModelConfig; NPU cannot be exercised without
-    MindSpeed, so only the default side is asserted here."""
     config = _RecordingConfig()
     GPU.configure_model_config(config)
     assert config.use_flash_attn is False

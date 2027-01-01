@@ -110,6 +110,11 @@ class MegatronStrategy:
         **kwargs,
     ):
         from megatron.core import mpu
+
+        # Resolve names only after the model process has initialized its runtime.
+        if isinstance(kwargs.get('attention_backend'), str):
+            from megatron.core.transformer.enums import AttnBackend
+            kwargs['attention_backend'] = AttnBackend[kwargs['attention_backend']]
         self.device_mesh = device_mesh
         self.use_distributed_optimizer = use_distributed_optimizer
         self.mixed_precision = mixed_precision

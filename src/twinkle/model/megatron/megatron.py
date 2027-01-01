@@ -52,14 +52,13 @@ from twinkle.template.utils import construct_template
 from twinkle.utils import (construct_class, get_logger, pad_and_stack_tensors, seed_from_env, selective_log_softmax,
                            token_logps_from_logits)
 from twinkle.utils.ipc import materialize_transport_kwargs
+from twinkle.utils.megatron_adaptor import finalize_megatron_npu_patches, initialize_megatron_adaptor
 from twinkle.utils.storage import WriteLease, is_remote_url, to_local
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from twinkle.utils.transformers_utils import unwrap_tokenizer
 from twinkle.utils.vocab_parallel import vocab_parallel_context
-from .moe.router_replay import RouterReplay
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
-from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 from .utils.utils import _find_embedding, _find_layers
 
 logger = get_logger()
@@ -328,6 +327,7 @@ _default_adapter_name = ''
 @remote_class(execute='all')
 class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrainerMixin, MegatronDeltaBackend):
 
+    _twinkle_megatron_worker = True
     _mcore_async_queue = None
 
     def __repr__(self) -> str:
@@ -369,6 +369,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
 
         enable_expandable_segments_if_requested()
         requires('megatron_core')
+        initialize_megatron_adaptor()
         nn.Module.__init__(self)
         from twinkle.patch.megatron_peft import MegatronPeft
 
@@ -392,9 +393,6 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
-        # MindSpeed must patch before mcore_bridge imports its patcher, otherwise
-        # mcore_bridge pulls in megatron.core/TE too early on NPU.
-        ensure_mindspeed_adaptor_patched()
         requires('mcore_bridge')
         import mcore_bridge  # noqa: F401
         finalize_megatron_npu_patches()
@@ -635,6 +633,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         enabled; deferred so non-MoE or replay-disabled runs never touch it."""
         if not self._router_replay_enabled or self._router_replay_applied:
             return
+        from .moe.router_replay import RouterReplay
         RouterReplay.apply_router_replay_patch()
         self._router_replay_applied = True
 
@@ -1041,6 +1040,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         _, tp_rank, tp_size = vocab_parallel_context()
         # MoE routing replay orchestration of this call (a null object when disabled or mode-less);
         # the per-microbatch dance lives in forward_step_func (pre_mb / post_mb).
+        from .moe.router_replay import RouterReplay
         rr = RouterReplay(
             enabled=self._router_replay_enabled,
             mode=router_replay_mode,
@@ -2977,7 +2977,7 @@ class MegatronModel(TrainableModel, nn.Module, CheckpointEngineMixin, DeltaTrain
         decision_spec = get_task_spec_obj('decision')
         for chunk in self.model:
             decision_spec.reactivate(chunk)
-        from mcore_bridge.utils import clear_frozen_quant_init_stash  # lazy: MindSpeed patch ordering
+        from mcore_bridge.utils import clear_frozen_quant_init_stash  # lazy: NPU patch ordering
         clear_frozen_quant_init_stash(self.model, logger=logger)
 
         # Create optimizer group for adapter

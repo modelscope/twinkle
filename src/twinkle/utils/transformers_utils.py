@@ -233,6 +233,19 @@ def is_flash_linear_attention_available() -> bool:
     return available()
 
 
+def load_fla_kernels():
+    """Load FLA's native convolution and delta rule across its module layouts."""
+    try:
+        from fla.modules.causal_conv1d import causal_conv1d
+    except ModuleNotFoundError as exc:
+        if exc.name != 'fla.modules.causal_conv1d':
+            raise
+        from fla.modules.convolution import causal_conv1d
+    from fla.ops.gated_delta_rule import chunk_gated_delta_rule
+
+    return causal_conv1d, chunk_gated_delta_rule
+
+
 def is_flash_attention_implementation(attn_implementation: Any) -> bool:
     """Return whether an attention backend belongs to the FlashAttention family."""
     if not isinstance(attn_implementation, str):

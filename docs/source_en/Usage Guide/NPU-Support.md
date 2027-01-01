@@ -101,81 +101,43 @@ If the output shows `NPU available: True` and no error is raised, the installati
 
 ### 5. Install the Megatron backend dependencies
 
-**Recommended combination**:
-- Megatron-LM: `v0.15.3`
-- MindSpeed: `core_r0.15.3`
-- mcore-bridge: main branch or the version that Twinkle has currently verified
-
-**Installation steps**:
+Use standalone MegatronAdaptor on every training node. Keep MindSpeed out of this environment because MegatronAdaptor automatically loads it when present and both patch sets would run. Follow the [MegatronAdaptor instructions](https://gitcode.com/Ascend/MegatronAdaptor) for PyTorch, torch_npu, Triton-Ascend and TransformerEngineNPU. This example targets the MCore 0.18 release line.
 
 ```bash
-# 1. Get Megatron-LM and switch to the Twinkle-compatible version
-git clone https://github.com/NVIDIA/Megatron-LM.git
-cd Megatron-LM
-git checkout v0.15.3
-cd ..
-
-# 2. Get and install MindSpeed
-git clone https://gitcode.com/Ascend/MindSpeed.git
-cd MindSpeed
-git checkout core_r0.15.3
-pip install -e .
-cd ..
-
-# 3. Get and install mcore-bridge
+git clone -b core_v0.18.2 https://github.com/NVIDIA/Megatron-LM.git
+git clone -b core_r0.18.0 https://gitcode.com/Ascend/MegatronAdaptor.git
 git clone https://github.com/modelscope/mcore-bridge.git
-cd mcore-bridge
-pip install -e .
-cd ..
-
-# 4. Install Twinkle (if not installed yet)
-cd twinkle
-pip install -e ".[transformers,ray]"
+pip install -e ./MegatronAdaptor
+pip install --no-deps -e ./Megatron-LM
+pip install -e ./mcore-bridge
+export MEGATRON_LM_PATH="$PWD/Megatron-LM"
+export ASCEND_RT_VISIBLE_DEVICES=0,1
 ```
 
-**Environment variables to set before running**:
+On Ascend, importing `twinkle.utils` registers a one-shot import hook. Twinkle initializes MegatronAdaptor before the first import of `megatron.core` or `mcore_bridge`. Install the same dependencies on the Ray driver if it imports these modules during config validation or model construction. Availability checks alone do not load the adaptor. Verify in a fresh process.
 
 ```bash
-export PYTHONPATH=$PYTHONPATH:<path/to/Megatron-LM>
-export MEGATRON_LM_PATH=</path/to/Megatron-LM>
-export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+python -c "import sys, twinkle.utils, megatron.core, mcore_bridge; assert 'megatron_adaptor' in sys.modules"
 ```
 
-**How to verify**:
-
-Run a minimal import check first to confirm that the current environment can find MindSpeed / Megatron-LM:
-
-```bash
-python -c "import mindspeed.megatron_adaptor; from twinkle.model.megatron.utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched; ensure_mindspeed_adaptor_patched(); print('✓ Megatron backend imports are ready')"
-```
 ### 6. Qwen3.5/3.6 FLA and Triton-Ascend version pairing
 
-**Conditions for enabling FLA**
-
-Qwen3.5/3.6 need the following to use FLA (Flash Linear Attention) on the transformers backend:
-
-- Install `triton-ascend`
-- Install `flash-linear-attention` >= 0.5.2 (fla ships its own Ascend backend dispatch `fla/backends/triton_ascend`; no MindSpeed or vendor-specific Triton kernel is needed)
+For Qwen3.5/3.6 linear attention on Ascend, install matching FLA and Triton-Ascend packages on training nodes and the Ray driver. This example uses FLA 0.6.2 and triton-ascend 3.6.0 with a compatible PyTorch and torch_npu installation.
 
 ```bash
-pip install flash-linear-attention>=0.5.2
+python -m pip install "flash-linear-attention==0.6.2" "triton-ascend==3.6.0"
 ```
 
-Twinkle delegates Qwen3.5 FLA directly to the native fla operators (`fla.modules.convolution.causal_conv1d` and `fla.ops.gated_delta_rule.chunk_gated_delta_rule`). On NPU, the fla backend dispatch routes to the `triton_ascend` backend automatically. This matches what ms-swift does (`swift.model.npu_patch.megatron_gdn.patch_megatron_gdn` replaces the GDN implementation of MegatronAdaptor/MindSpeed with the upstream fla `chunk_gated_delta_rule`).
+FLA 0.6.2 uses new import paths for causal convolution and L2 normalization. When older MCore or mcore-bridge releases miss these imports, Twinkle binds the missing references to native FLA operators. Check the active installation with the following commands.
 
-**Triton-Ascend version and CANN pairing**
+```python
+import fla
+from fla.modules.causal_conv1d import causal_conv1d
+from fla.modules.norm.l2norm import l2norm
+from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
-| triton-ascend | CANN | Extra dependency |
-| --- | --- | --- |
-| 3.2.0 | 8.5.x | No need to install `triton` |
-| 3.2.1 | 9.0.0 | `triton` needs to be installed |
-
-> **Note**: If several fla versions are installed in the environment (for example, an old regular install shadows an editable install), make sure the version with the `triton_ascend` backend (>= 0.5.2) is loaded first. Verify with:
-> ```python
-> import fla; print(fla.__file__)  # should point to a 0.5.2+ install
-> from fla.ops.gated_delta_rule.backends import gdr_registry
-> print([b.backend_type for b in gdr_registry._get_sorted_backends()])  # should contain 'triton_ascend'
-> ```
+print(fla.__version__, fla.__file__)
+```
 
 ### 7. NPU patch environment variables
 

@@ -13,9 +13,7 @@ DATASET_SLICE = range(128)
 BATCH_SIZE = 2
 MAX_STEPS = 10
 
-# Keep the original 8-card MoE + CP layout so we can verify the default
-# megatron_cp_algo path after repatching TEDotProductAttention back to the
-# older MindSpeedCPDotProductAttention.
+# Eight-card MoE and context-parallel layout.
 device_mesh = DeviceMesh.from_sizes(dp_size=1, tp_size=2, pp_size=2, cp_size=2, ep_size=2, device_type='npu')
 twinkle.initialize(mode='local', global_device_mesh=device_mesh)
 

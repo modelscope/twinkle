@@ -23,6 +23,7 @@ from twinkle.metric import Metric
 from twinkle.module.scheduler import restore_opt_param_scheduler
 from twinkle.processor import InputProcessor
 from twinkle.utils import get_logger, seed_from_env
+from twinkle.utils.megatron_adaptor import finalize_megatron_npu_patches, initialize_megatron_adaptor
 from twinkle.utils.safetensors import load_state_dict, save_state_dict
 from twinkle.utils.trainer_state import dump_trainer_state, load_trainer_state, resume_timeout_s
 from ..base import ModelLoaderProtocol, accept_head_modules_to_save, split_head_adapter_key
@@ -31,7 +32,6 @@ from ..tasks import ALL_HEAD_MODULE_NAMES, get_task_spec_obj
 from .megatron import MegatronModel, MegatronOptimizerGroup
 from .mtp.mtp import MtpTrainingState
 from .strategy import MegatronStrategy
-from .utils._mindspeed_runtime import ensure_mindspeed_adaptor_patched, finalize_megatron_npu_patches
 
 logger = get_logger()
 
@@ -117,17 +117,18 @@ class MultiLoraMegatronModel(MegatronModel):
         max_num_labels: int = 100,
         **kwargs,
     ):
+        new_special_tokens = kwargs.pop('new_special_tokens', None)
+        if new_special_tokens:
+            # Tenants share one frozen base tokenizer/embedding, so the vocab cannot be grown here;
+            # pre-grow the tokenizer or use the single-tenant MegatronModel.
+            raise ValueError('new_special_tokens is not supported on the multi-LoRA model.')
         # Set before importing the backend or creating a CUDA context.
         if MegatronStrategy.uses_fsdp(ddp_config):
             os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '32'
         else:
             os.environ.setdefault('CUDA_DEVICE_MAX_CONNECTIONS', '1')
         requires('megatron_core')
-        new_special_tokens = kwargs.pop('new_special_tokens', None)
-        if new_special_tokens:
-            # Tenants share one frozen base tokenizer/embedding, so the vocab cannot be grown here;
-            # pre-grow the tokenizer or use the single-tenant MegatronModel.
-            raise ValueError('new_special_tokens is not supported on the multi-LoRA model.')
+        initialize_megatron_adaptor()
         nn.Module.__init__(self)
         from twinkle.patch.megatron_peft import MegatronPeft
 
@@ -161,7 +162,6 @@ class MultiLoraMegatronModel(MegatronModel):
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
-        ensure_mindspeed_adaptor_patched()
         requires('mcore_bridge')
         import mcore_bridge  # noqa: F401
         finalize_megatron_npu_patches()

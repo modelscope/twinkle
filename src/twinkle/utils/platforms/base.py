@@ -300,8 +300,7 @@ class Platform(ABC):
     def configure_model_config(config: Any) -> None:
         """Mutate a Megatron ``ModelConfig`` in place before model construction.
 
-        Platforms whose mcore stack needs specific flags (e.g. MindSpeed's patched
-        TE attention) apply them here; the default is no-op.
+        Platforms can set runtime-specific flags here. The default is a no-op.
         """
 
     @staticmethod

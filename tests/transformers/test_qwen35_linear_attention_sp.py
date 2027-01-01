@@ -15,6 +15,7 @@ from twinkle.loss import CrossEntropyLoss
 from twinkle.model.transformers.strategy.sequence_parallel import SequenceParallelStrategy
 from twinkle.model.transformers.strategy.sequence_parallel.linear_attention_sp import Qwen3_5GatedDeltaNetUlyssesPatch
 from twinkle.utils import DeviceMesh, selective_log_softmax
+from twinkle.utils.transformers_utils import load_fla_kernels
 
 try:
     from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
@@ -35,8 +36,7 @@ except Exception:
     _HAS_QWEN35_MOE = False
 
 if is_flash_linear_attention_available():
-    from fla.modules.convolution import causal_conv1d as _FLA_CAUSAL_CONV1D_FN
-    from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _FLA_CHUNK_GATED_DELTA_RULE
+    _FLA_CAUSAL_CONV1D_FN, _FLA_CHUNK_GATED_DELTA_RULE = load_fla_kernels()
 else:
     _FLA_CAUSAL_CONV1D_FN = None
     _FLA_CHUNK_GATED_DELTA_RULE = None

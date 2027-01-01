@@ -787,7 +787,7 @@ class MultiLora:
                         result, bias = self.base_layer(x, *args, **kwargs)
                     else:
                         self.base_layer.return_layernorm_output = True
-                        # On NPU the MindSpeed-patched TELayerNormColumnParallelLinear returns
+                        # On NPU the TELayerNormColumnParallelLinear returns
                         # (result, bias); test the platform, not torch_npu presence (CUDA boxes differ).
                         if Platform.device_prefix() == 'npu':
                             result, bias = self.base_layer(x, *args, **kwargs)
