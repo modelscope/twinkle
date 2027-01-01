@@ -23,6 +23,7 @@ class TransformersModel:
                  vit_gradient_checkpointing: Optional[bool] = None,
                  vit_gradient_checkpointing_kwargs: Optional[Dict[str, Any]] = None,
                  model_arch: Optional[Dict[str, Any]] = None,
+                 language_model_only: bool = False,
                  neftune_noise_alpha: Optional[float] = None,
                  acc_strategy: str = 'token',
                  new_special_tokens: Optional[List[str]] = None,
@@ -45,7 +46,11 @@ class TransformersModel:
 - deepspeed_config: the DeepSpeed configuration when `strategy='deepspeed'`
 - model_loader: a custom loader (`ModelLoaderProtocol`: `build_config` / `build_processor` / `build_model` plus `process_*` hooks) that takes over model construction. When not passed, config is loaded with `AutoConfig`, and the code shipped with the checkpoint is executed with `trust_remote_code=True`. Only do this with trusted checkpoints
 - gradient_checkpointing: gradient checkpointing is enabled by default; `gradient_checkpointing_kwargs` is passed through to `model.gradient_checkpointing_enable`. `vit_gradient_checkpointing(_kwargs)` controls the vision tower separately
-- model_arch: the list of module names for each model-structure role `{'language_model', 'vision_tower', 'aligner'}`, used by parameter grouping and per-role freezing
+- model_arch: the list of module names for each model-structure role `{'language_model', 'vision_tower', 'aligner'}`, used by parameter grouping and per-role freezing. Required for `language_model_only`
+- language_model_only: opt in to text-only training on a natively multimodal checkpoint (e.g. Qwen3.5). The `vision_tower` / `aligner` modules named by `model_arch` are frozen after loading but kept in the model: full-parameter training and full checkpoints stay valid, and the default multimodal template keeps working. Text-only batches skip the fake-image tower pass when the visual path has no trainable parameters; image inputs still run the frozen tower, and a vision adapter that re-enables trainable parameters keeps the dummy pass.
+  - `model_arch` must name the tower prefixes. If the model carries a vision module while no prefix is declared, construction raises instead of silently leaving the tower trainable;
+  - sequence parallel is supported because the tower stays in place; no special text-only SP path is installed;
+  - `vit_gradient_checkpointing` is not enabled on a frozen tower, which would only emit the "does not expose input embeddings" warning.
 - neftune_noise_alpha: the NEFTune noise coefficient; `None` disables it
 - acc_strategy: how the default `Accuracy` metric is accumulated
 - new_special_tokens: new special tokens; the vocabulary and embedding are extended at construction time

@@ -263,3 +263,39 @@ def test_native_st_guard_uses_resolved_directory(tmp_path, monkeypatch, model_cl
         with pytest.raises(ValueError, match='native sentence-transformers checkpoint requires model_cls'):
             _validate_model_task(kwargs)
         assert not config_reads
+
+
+def test_language_model_only_transformers_requires_model_loader():
+    from twinkle_server.config.training import ModelArgs
+
+    base = {'model_id': 'tiny', 'device_group': {}, 'device_mesh': {}, 'backend': 'transformers'}
+    with pytest.raises(ValidationError, match='requires model_loader'):
+        ModelArgs(**base, language_model_only=True)
+
+    config = ModelArgs(**base, language_model_only=True, model_loader='module:loader')
+    assert config.language_model_only is True
+
+
+def test_full_mode_accepts_language_model_only(monkeypatch):
+    """The tower is kept, so full-parameter training still writes a complete checkpoint."""
+    from twinkle_server.model import app
+    from twinkle_server.model.backends import transformers_model
+
+    received = {}
+    monkeypatch.setattr(transformers_model, 'TwinkleCompatFullTransformersModel',
+                        lambda **kwargs: received.update(kwargs))
+    app._make_transformers_model({'model_id': 'unused', 'train_mode': 'full',
+                                  'language_model_only': True})
+    assert received['language_model_only'] is True
+
+
+def test_lora_mode_accepts_language_model_only(monkeypatch):
+    from twinkle_server.model import app
+    from twinkle_server.model.backends import transformers_model
+
+    received = {}
+    monkeypatch.setattr(transformers_model, 'TwinkleCompatTransformersModel',
+                        lambda **kwargs: received.update(kwargs))
+    app._make_transformers_model({'model_id': 'unused', 'train_mode': 'lora',
+                                  'language_model_only': True})
+    assert received['language_model_only'] is True
