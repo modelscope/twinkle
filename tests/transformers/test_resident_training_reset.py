@@ -155,11 +155,14 @@ def _megatron_dpo_loss_callback(*,
         # single-rank (no CP / no TP) case the isolated callback exercises. _gather_vocab_parallel
         # is the identity at TP=1 (its real form lives in the megatron module this test avoids importing).
         'cp_size': 1, 'tp_size': 1, 'num_microbatches': 1,
+        # The isolated callback runs the regular finalize path, never the transactional pre-scaling one.
+        'transactional': False,
         'materialize_transport_kwargs': materialize_transport_kwargs,
         '_gather_vocab_parallel': lambda tensor: tensor,
         'loss_extra_kwargs_per_mb': [{} if ref_logps is None else {'ref_logps': ref_logps}],
         'self': SimpleNamespace(strategy=SimpleNamespace(
-            reduce_loss=lambda loss, count, logits, logps: [loss, count, {'logits': logits, 'logps': logps}])),
+            reduce_loss=lambda loss, count, logits, logps, compensate_cp=True: [
+                loss, count, {'logits': logits, 'logps': logps}])),
     }
     exec(compile(ast.Module(body=[compute_loss, callback], type_ignores=[]), str(path), 'exec'), namespace)
     return namespace['post_loss_function']

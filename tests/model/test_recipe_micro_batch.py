@@ -242,7 +242,7 @@ def test_native_megatron_mean_losses_keep_existing_micro_batch_reduction(
             sequence_parallel=False,
             unwrap_model=lambda model: model,
             transactional_grad_schedule=lambda *args, **kwargs: nullcontext(),
-            reduce_loss=lambda loss, count, logits, logps: (
+            reduce_loss=lambda loss, count, logits, logps, compensate_cp=True: (
                 loss, count, {
                     "loss": loss.detach(),
                     "logps": logps.detach() if logps is not None else None,
@@ -397,7 +397,7 @@ def test_megatron_gkd_vocab_parallel_training_skips_full_vocab_gather(monkeypatc
             sequence_parallel=False,
             unwrap_model=lambda model: model,
             transactional_grad_schedule=lambda *args, **kwargs: nullcontext(),
-            reduce_loss=lambda loss, count, logits, logps: (loss, count, {
+            reduce_loss=lambda loss, count, logits, logps, compensate_cp=True: (loss, count, {
                 'loss': loss.detach(),
                 'logits': logits.detach() if logits is not None else None,
                 'logps': logps.detach() if logps is not None else None,
